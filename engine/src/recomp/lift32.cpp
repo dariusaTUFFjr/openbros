@@ -433,7 +433,7 @@ void Ctx::flush() {
     for (int i = 0; i < 8; ++i) {
         B.CreateStore(gpr32(i), state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U));
     }
-    for (int i = 0; i < kFlagCount; ++i) {
+    for (int i = image.private_flags ? static_cast<int>(DF) : 0; i < kFlagCount; ++i) {
         B.CreateStore(B.CreateZExt(flag(static_cast<Flag>(i)), B.getInt8Ty()),
                       state_ptr(kFlagOffset[i]));
     }

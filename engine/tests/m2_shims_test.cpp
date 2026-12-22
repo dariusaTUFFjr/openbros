@@ -10,11 +10,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 
 #include "obs/platform/big_stack_thread.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/native_crt.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/seh32.h"
 #include "obs/recomp/shim_ucrt32.h"
@@ -177,6 +179,55 @@ void fake_wnd_proc(obs::recomp::CpuState* s) {
     if (msg == 0x0405U) ++g_wnd_messages;
     s->gpr[0] = msg == 0x0405U ? rt->stack_arg32(*s, 2U) + 1U : 0U;
     rt->return_from_import(*s, 16U);  // stdcall, 4 arguments
+}
+
+void test_native_crt() {
+    obs::recomp::GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    obs::recomp::Runtime rt(arena);
+    const std::uint32_t mem = arena.alloc_region(65536U, &err);
+    const std::uint32_t top = mem + 60000U;
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    const std::unordered_map<std::string, std::uint32_t> names = {
+        {"memcpy", 0x10101000U}, {"memmove", 0x10101010U}, {"memset", 0x10101020U}, {"memchr", 0x10101030U},
+        {"strchr", 0x10101040U}, {"strrchr", 0x10101050U}, {"strstr", 0x10101060U}, {"memcmp", 0x10101070U},
+        {"_purecall", 0x10101080U}};
+    obs::recomp::native_crt::install(rt, names);
+    CHECK(rt.function_count() == 8U);
+    const obs::recomp::FnRow later{0x10101000U, 0U, &fake_guest_seh_handler};
+    rt.add_table(&later, 1U);  // the translated version must not replace the native one
+    const auto call = [&](const char* name, std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        cpu.gpr[4] = top;
+        arena.write<std::uint32_t>(top, 0x00401234U);
+        arena.write<std::uint32_t>(top + 4U, a);
+        arena.write<std::uint32_t>(top + 8U, b);
+        arena.write<std::uint32_t>(top + 12U, c);
+        cpu.hooks->dispatch(&cpu, names.at(name));
+        CHECK(cpu.eip == 0x00401234U && cpu.gpr[4] == top + 4U);
+        return cpu.gpr[0];
+    };
+    const char text[] = "banner, brother, battle";
+    std::memcpy(arena.guest_ptr(mem), text, sizeof(text));
+    CHECK(call("memcpy", mem + 100U, mem, sizeof(text)) == mem + 100U);
+    CHECK(arena.read_cstr(mem + 100U) == text);
+    CHECK(call("memmove", mem + 102U, mem + 100U, 6U) == mem + 102U);
+    CHECK(arena.read_cstr(mem + 100U, 8U) == "babanner");
+    CHECK(call("memcpy", 0U, 0U, 0U) == 0U);
+    CHECK(call("memset", mem + 200U, 0x1FFU, 5U) == mem + 200U);
+    CHECK(arena.read<std::uint32_t>(mem + 201U) == 0xFFFFFFFFU && arena.read<std::uint8_t>(mem + 205U) == 0U);
+    CHECK(call("memchr", mem, 'r', 10U) == mem + 5U);
+    CHECK(call("memchr", mem, 'z', 10U) == 0U);
+    CHECK(call("strchr", mem, ',', 0U) == mem + 6U);
+    CHECK(call("strchr", mem, 0U, 0U) == mem + sizeof(text) - 1U);
+    CHECK(call("strrchr", mem, 'b', 0U) == mem + 17U);
+    CHECK(call("strrchr", mem, 'z', 0U) == 0U);
+    arena.write<std::uint32_t>(mem + 300U, 0x00746162U);  // "bat"
+    CHECK(call("strstr", mem, mem + 300U, 0U) == mem + 17U);
+    CHECK(call("memcmp", mem, mem + 8U, 3U) == 0xFFFFFFFFU);
+    CHECK(call("memcmp", mem, mem, 9U) == 0U);
 }
 
 void test_window_procedure() {
@@ -373,6 +424,7 @@ void test_big_stack_thread() {
 int main() {
     test_big_stack_thread();
     test_heap_and_ucrt_and_seh();
+    test_native_crt();
     test_window_procedure();
     test_win32_fs_and_window_wgl();
     test_pe_tls_and_indirect_iat_stub();

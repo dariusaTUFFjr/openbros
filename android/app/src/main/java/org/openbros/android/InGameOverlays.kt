@@ -184,6 +184,14 @@ fun QuickOptionsOverlay(
     }
 }
 
+/** Until the game's first page is there, which takes several seconds. */
+@Composable
+fun GameLoadingOverlay() {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text("Loading the game...", color = GoldAccent, fontSize = 18.sp)
+    }
+}
+
 /** The game ended by itself. [details] is for a bug report. */
 @Composable
 fun GameStoppedOverlay(details: String, onLeave: () -> Unit) {

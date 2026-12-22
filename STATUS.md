@@ -1,5 +1,28 @@
 # OpenBros Status Ledger
 
+## Now: early development, first real use on a phone
+Tested on one phone only (OPPO CPH2599, Android 16). The lists further down record what was built and
+which automated checks it passed; they do not mean that everything works well in play.
+
+| Area | State |
+| :--- | :--- |
+| Start, main menu, options | Works on the phone. |
+| Scenario battle | Played and won on the phone, with portraits and icons shown. |
+| New campaign | Works, but creating the world took about 8 minutes. Several speed-ups since; not timed again yet. |
+| Touch: camera drag, item drag, map marker, pinch | Reworked; not tested on the phone yet. |
+| Leaving and returning | Reworked after a black screen; not tested on the phone yet. |
+| Sound | Implemented; not confirmed by ear yet. |
+| Automatic keyboard for text fields | Implemented; not tested on the phone yet. |
+
+### Speed
+- Calls through pointers use a flat lookup table instead of hash maps, a lock and a copied `std::function`.
+- `native_crt.h`: `memcpy`, `memmove`, `memset`, `memchr`, `strchr`, `strrchr` and `strstr` run as native
+  code instead of translated DLL code. Number and text formatting makes fewer copies.
+- Translated code no longer stores CPU flags at calls and returns. `flags_cross_calls` looks for code that would
+  need them; every hit in the GOG 1.5.1.8 files was reviewed (data tables, crash reports). Other files with hits
+  keep the slower form. **Needs a newly prepared zip**; an old one keeps working.
+- `prepare_for_phone.ps1` translates several parts at once (`-Jobs`).
+
 ## Current Milestone: **M0–M7 Complete** (Full OpenBros Host, Recompiler, GLES 3.2, CoherentUIGT, Audio/Input, Launcher/Mods/Saves, & Performance/Release Architecture Verified)
 
 ### Completed in M0 & M1

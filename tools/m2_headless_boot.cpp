@@ -20,6 +20,12 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "code_loader.h"
 #include "discover32.h"
 #include "lift32.h"
@@ -28,6 +34,7 @@
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/native_crt.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
@@ -89,12 +96,14 @@ int main(int argc, char** argv) {
     bool real_gl = false;
     bool emit_only = false;
     bool target_arm64 = false;
+    std::size_t jobs = 1U;
     std::string dump_frame_path;
     std::size_t max_frames = 0U;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cache" && i + 1 < argc) cache_dir = argv[++i];
         else if (a == "--opt" && i + 1 < argc) opt_level = std::atoi(argv[++i]);
+        else if (a == "--jobs" && i + 1 < argc) jobs = static_cast<std::size_t>(std::clamp(std::atoi(argv[++i]), 1, 32));
         else if (a == "--trace") trace_imports = true;
         else if (a == "--past-wgl") past_wgl = true;
         else if (a == "--real-gl") real_gl = true;
@@ -346,6 +355,41 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<obs::recomp::LoadedCode>> loaded_batches;
     constexpr std::size_t kBatchSize = 512U;
 
+    obs::recomp::native_crt::install(rt, pes[2].exports_by_name);
+
+    // Whether any function of the three images reads flags across a call. Only needed to translate.
+    // For the GOG 1.5.1.8 files every hit was looked at: tables mistaken for code, `pushfd` in crash
+    // reports, and `_chkesp`, which only debug builds call. Other files must have no hit at all.
+    constexpr std::uint64_t kReviewedFlagReaders = 0x6FF61319CBFBE18AULL;
+    int flags_private = -1;
+    const auto private_flags = [&]() {
+        if (flags_private >= 0) return flags_private != 0;
+        std::size_t crossing = 0U;
+        std::uint64_t fingerprint = 0xCBF29CE484222325ULL;
+        const auto mix = [&fingerprint](std::uint64_t v) { fingerprint = (fingerprint ^ v) * 0x100000001B3ULL; };
+        for (auto& lp : pes) {
+            mix(lp.content_hash);
+            auto [tlo, thi] = obs::recomp::text_range32(lp.img, lp.base);
+            obs::recomp::ImageView32 view(lp.mapped.data(), lp.base, lp.mapped.size(), tlo, thi);
+            std::set<std::uint32_t> interior;
+            const auto entries = obs::recomp::collect_function_entries32(view, lp.img, lp.base, &interior);
+            std::set<std::uint32_t> all = entries;
+            all.insert(interior.begin(), interior.end());
+            obs::recomp::Discoverer32 disc(view);
+            for (const std::uint32_t va : all) {
+                if (!obs::recomp::flags_cross_calls(disc.discover(va, entries))) continue;
+                ++crossing;
+                mix(va);
+            }
+        }
+        flags_private = crossing == 0U || fingerprint == kReviewedFlagReaders ? 1 : 0;
+        std::printf("[flags] %zu possible reader(s) across calls, fingerprint 0x%016llx: %s\n", crossing,
+                    static_cast<unsigned long long>(fingerprint),
+                    flags_private != 0 ? "flags stay private" : "not reviewed, flags are stored at calls");
+        std::fflush(stdout);
+        return flags_private != 0;
+    };
+
     for (auto& lp : pes) {
         const std::string done_marker =
             cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + ".done";
@@ -410,9 +454,38 @@ int main(int argc, char** argv) {
         info.iat_begin = lp.base + lp.img.dirs[12].rva;
         info.iat_end = info.iat_begin + lp.img.dirs[12].size;
         info.fast_nan = true;
+        info.private_flags = private_flags();
 
         obs::recomp::Discoverer32 disc(view);
+#if !defined(_WIN32)
+        // Batches do not depend on each other: with `--jobs`, each child translates every n-th one
+        // and the loop below then only finds finished files.
+        std::vector<pid_t> children;
+        std::size_t share = 0U;
+        bool child = false;
+        for (std::size_t j = 0U; jobs > 1U && j < jobs && !child; ++j) {
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                child = true;
+                share = j;
+            } else if (pid > 0) {
+                children.push_back(pid);
+            }
+        }
+        if (!child) {
+            bool failed = false;
+            for (const pid_t pid : children) {
+                int status = 0;
+                failed |= ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+            }
+            if (failed) std::fprintf(stderr, "WARN: a translation job stopped early; finishing its files here\n");
+        }
+#else
+        constexpr std::size_t share = 0U;
+        constexpr bool child = false;
+#endif
         for (std::size_t bi = 0; bi < num_batches; ++bi) {
+            if (child && bi % jobs != share) continue;
             const std::string so_path =
                 cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + "_" + std::to_string(bi) + ".so";
             if (!std::filesystem::exists(so_path)) {
@@ -440,10 +513,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "ERROR: lld %s batch %zu: %s\n", lp.tag.c_str(), bi, link_log.c_str());
                     return 4;
                 }
+#if !defined(_WIN32)
+                // On disk before it gets its name: a sudden shutdown must not leave a damaged file.
+                if (const int fd = ::open(tmp_so.c_str(), O_RDONLY); fd >= 0) {
+                    const bool synced = ::fsync(fd) == 0;
+                    ::close(fd);
+                    if (!synced) return 4;
+                }
+#endif
                 std::filesystem::rename(tmp_so, so_path);
                 std::filesystem::remove(obj_path);
             }
-            if (emit_only) {
+            if (emit_only || child) {
                 continue;
             }
             auto lc = std::make_unique<obs::recomp::LoadedCode>();
@@ -458,6 +539,9 @@ int main(int argc, char** argv) {
             }
             loaded_batches.push_back(std::move(lc));
         }
+#if !defined(_WIN32)
+        if (child) ::_exit(0);
+#endif
         std::ofstream(done_marker) << "ok\n";
     }
     if (emit_only) {

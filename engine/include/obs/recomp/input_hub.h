@@ -49,6 +49,7 @@ struct Win32Msg {
 struct HexGestureConfig {
     std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
     float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
+    std::uint32_t drag_delay_ms = 60U;      // Time for a second finger to land: a pinch must not start as a drag
     float pinch_wheel_sensitivity = 1.0f;   // Pinch distance -> WM_MOUSEWHEEL delta multiplier
 };
 
@@ -315,7 +316,8 @@ public:
             const float dist = std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_);
             const std::int32_t ix = static_cast<std::int32_t>(std::lround(p0_x_));
             const std::int32_t iy = static_cast<std::int32_t>(std::lround(p0_y_));
-            if (gesture_ == GestureState::pending_tap && dist >= hex_cfg_.drag_threshold_px) {
+            if (gesture_ == GestureState::pending_tap && dist >= hex_cfg_.drag_threshold_px &&
+                now_ms >= p0_down_ms_ + hex_cfg_.drag_delay_ms) {
                 gesture_ = GestureState::panning;
                 emit_mouse_btn_locked(kDragButton, true, static_cast<std::int32_t>(std::lround(p0_start_x_)),
                                       static_cast<std::int32_t>(std::lround(p0_start_y_)),
@@ -362,6 +364,7 @@ public:
         const std::int32_t ix = static_cast<std::int32_t>(std::lround(gx));
         const std::int32_t iy = static_cast<std::int32_t>(std::lround(gy));
 
+        if (pointer_id != p0_id_ && pointer_id != p1_id_) return;  // a third finger
         if (active_pointers_ == 2) {
             if (!pinch_moved_) {
                 // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
@@ -384,7 +387,8 @@ public:
         }
 
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
-            if (gesture_ == GestureState::pending_tap) {
+            const float dist = std::hypot(gx - p0_start_x_, gy - p0_start_y_);
+            if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px) {
                 queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
                 emit_mouse_btn_locked(0, true, ix, iy, static_cast<std::uint32_t>(now_ms));
                 emit_mouse_btn_locked(0, false, ix, iy, static_cast<std::uint32_t>(now_ms));

@@ -367,8 +367,8 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         CHECK(h.begin_frame());
         while (h.peek_message(m, true)) CHECK(m.message == obs::recomp::shim::wm::kMouseMove);
         h.on_touch_down(0, 100.0f, 100.0f, 30U);
-        h.on_touch_move(0, 160.0f, 100.0f, 40U);
-        h.on_touch_cancel(50U);
+        h.on_touch_move(0, 160.0f, 100.0f, 95U);
+        h.on_touch_cancel(99U);
         int down = 0, up = 0;
         CHECK(!h.begin_frame());
         while (h.peek_message(m, true)) {
@@ -377,6 +377,25 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         }
         CHECK(down == 1 && up == 1);
         CHECK(h.begin_frame() && h.peek_message(m, true) && m.over_page);
+        // The first finger of a pinch moves before the second one lands, and a quick flick: no click.
+        h.on_touch_down(0, 100.0f, 100.0f, 200U);
+        h.on_touch_move(0, 130.0f, 100.0f, 220U);
+        h.on_touch_down(1, 300.0f, 100.0f, 240U);
+        h.on_touch_move(1, 360.0f, 100.0f, 260U);
+        h.on_touch_up(2, 0.0f, 0.0f, 265U);  // a finger that is not part of it
+        h.on_touch_up(1, 360.0f, 100.0f, 280U);
+        h.on_touch_up(0, 130.0f, 100.0f, 290U);
+        h.on_touch_down(0, 100.0f, 100.0f, 400U);
+        h.on_touch_up(0, 180.0f, 100.0f, 430U);
+        int wheel = 0;
+        for (int frame = 0; frame < 8; ++frame) {
+            (void)h.begin_frame();
+            while (h.peek_message(m, true)) {
+                CHECK(m.message == obs::recomp::shim::wm::kMouseMove || m.message == obs::recomp::shim::wm::kMouseWheel);
+                wheel += m.message == obs::recomp::shim::wm::kMouseWheel ? 1 : 0;
+            }
+        }
+        CHECK(wheel == 1 && h.pending_count() == 0U);
         h.push_char(0x1F43AU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xD83DU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xDC3AU);

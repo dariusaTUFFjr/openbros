@@ -290,6 +290,54 @@ std::pair<std::uint32_t, std::uint32_t> text_range32(const Pe32Image& img, std::
     return {lo, hi};
 }
 
+bool flags_cross_calls(const DFunction32& fn) {
+    constexpr std::uint32_t kStatus = ZYDIS_CPUFLAG_CF | ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_AF |
+                                      ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF | ZYDIS_CPUFLAG_OF;
+    std::map<std::uint32_t, std::uint32_t> live;  // flags still to be read, before each instruction
+    const auto live_at = [&](std::uint32_t va) {
+        const auto it = live.find(va);
+        return it == live.end() ? 0U : it->second;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto it = fn.insns.rbegin(); it != fn.insns.rend(); ++it) {
+            const DInsn32& d = it->second;
+            const auto category = d.ins.meta.category;
+            const bool jump = category == ZYDIS_CATEGORY_UNCOND_BR;
+            std::uint32_t after = jump || category == ZYDIS_CATEGORY_RET ? 0U : live_at(d.next());
+            if (category == ZYDIS_CATEGORY_CALL) {
+                if (after != 0U) return true;
+            } else if (jump || category == ZYDIS_CATEGORY_COND_BR) {
+                ZyanU64 target = 0;
+                if (d.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.va, &target))) {
+                    after |= live_at(static_cast<std::uint32_t>(target));
+                }
+                for (const JumpTable32& jt : fn.jump_tables) {
+                    if (jt.jmp_va != d.va) continue;
+                    for (const std::uint32_t t : jt.targets) after |= live_at(t);
+                }
+            }
+            std::uint32_t before = after;
+            if (const ZydisAccessedFlags* f = d.ins.cpu_flags; f != nullptr) {
+                // A shift by zero and a `rep` with ecx = 0 leave the flags as they were.
+                const bool shift = category == ZYDIS_CATEGORY_SHIFT || category == ZYDIS_CATEGORY_ROTATE;
+                const auto& count = d.ops[d.ins.operand_count_visible > 0U ? d.ins.operand_count_visible - 1U : 0U];
+                const bool fixed_count = count.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && (count.imm.value.u & 31U) != 0U;
+                const bool may_keep = (shift && !fixed_count) || category == ZYDIS_CATEGORY_STRINGOP;
+                if (!may_keep) before &= ~(f->modified | f->set_0 | f->set_1);
+                before |= f->tested & kStatus;
+            }
+            std::uint32_t& slot = live[d.va];
+            if (slot != before) {
+                slot = before;
+                changed = true;
+            }
+        }
+    }
+    return live_at(fn.entry) != 0U;
+}
+
 std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, const Pe32Image& img,
                                                    std::uint32_t loaded_base,
                                                    std::set<std::uint32_t>* interior) {

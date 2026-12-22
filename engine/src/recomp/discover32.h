@@ -107,6 +107,12 @@ std::string format_insn32(const DInsn32& d);
 bool insn32_is_trap(const DInsn32& d);
 const char* insn32_gated_ext(const DInsn32& d);
 
+// True if the function may read a CF/PF/AF/ZF/SF/OF value that was set before it was entered, or by a
+// function it called. Compilers never do that, but data mistaken for code and `pushfd` in crash reports
+// look like it. When no real function does, translated code need not store these flags at calls and
+// returns (`ImageInfo32::private_flags`).
+[[nodiscard]] bool flags_cross_calls(const DFunction32& fn);
+
 // Collects all reachable PE32 function entries from entry point, exports, TLS callbacks,
 // `.reloc` `.text` pointer seeds, and recursive direct calls.
 // `interior` receives address-taken code inside those functions: thunk targets reached first through

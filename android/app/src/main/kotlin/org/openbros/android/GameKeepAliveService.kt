@@ -3,6 +3,7 @@ package org.openbros.android
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -37,6 +38,9 @@ class GameKeepAliveService : Service() {
             .setContentTitle("OpenBros is running")
             .setContentText("Keeping your game in memory")
             .setOngoing(true)
+            .setContentIntent(packageManager.getLaunchIntentForPackage(packageName)?.let {
+                PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
+            })
             .build()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

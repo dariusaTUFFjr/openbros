@@ -38,7 +38,7 @@ bool link_shared_object(const std::vector<std::string>& objects, const std::stri
                         std::string* log = nullptr);
 
 // Raise when the generated code changes, so that cached modules are rebuilt.
-inline constexpr std::uint32_t kTranslatorVersion = 2U;
+inline constexpr std::uint32_t kTranslatorVersion = 3U;
 
 struct ImageInfo32 {
     std::uint32_t base = 0U;
@@ -46,6 +46,7 @@ struct ImageInfo32 {
     std::uint32_t iat_begin = 0U;
     std::uint32_t iat_end = 0U;
     bool fast_nan = false;  // false for bit-exact differential tests; true optional for release
+    bool private_flags = false;  // no function reads flags across a call: see `flags_cross_calls`
 };
 
 struct LiftReport32 {

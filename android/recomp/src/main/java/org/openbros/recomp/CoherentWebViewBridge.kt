@@ -31,10 +31,15 @@ class CoherentWebViewBridge(
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
     private val onTextFocus: (focused: Boolean) -> Unit,
+    private val onReady: () -> Unit,
 ) {
     /** Layout width of the page in CSS pixels: the width the game renders at. */
     @Volatile
     var logicalWidth: Int = 1920
+        set(value) {
+            field = value
+            webView.post { applyPageSettings() }
+        }
 
     /** True while an HTML text field has the focus: key presses then belong to the page. */
     @Volatile
@@ -125,6 +130,7 @@ class CoherentWebViewBridge(
         pageReady = true
         applyPageSettings()
         while (waiting.isNotEmpty()) webView.evaluateJavascript(waiting.removeFirst(), null)
+        onReady()
     }
 
     private fun applyPageSettings() {
@@ -211,7 +217,9 @@ class CoherentWebViewBridge(
     }
 
     companion object {
-        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}"
+        // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
+        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
+            ".ui-control.button-4>.label{margin-top:0.8rem!important}"
         const val VIRTUAL_HOST = "coui.openbros.local"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
@@ -491,7 +499,7 @@ class CoherentWebViewBridge(
                         clearTimeout(timer);
                         // A vertical swipe scrolls a list, unless it starts on something to drag.
                         if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
-                            !pressTarget.closest('[draggable], .ui-control.item, .aciScrollBar') ) {
+                            !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciScrollBar') ) {
                             scroller = pressTarget.closest('.scroll-container, .list-container, .ui-control.list');
                             if (scroller) release(pressTarget, x, y, button, false);
                         }

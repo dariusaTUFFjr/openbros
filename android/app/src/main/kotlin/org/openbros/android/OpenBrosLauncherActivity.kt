@@ -1,6 +1,7 @@
 package org.openbros.android
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
@@ -96,7 +98,10 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openbros.android.launcher.BBConfigCodec
 import org.openbros.android.launcher.BBDlcStatus
@@ -170,8 +175,34 @@ class OpenBrosLauncherActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private var startingGame = false
+
+    /** The game needs a fresh process: the one of a game that was just left may still be closing. */
+    private fun startGame(intent: Intent) {
+        if (startingGame) return
+        startingGame = true
+        lifecycleScope.launch {
+            val manager = getSystemService(ActivityManager::class.java)
+            fun oldGame() = manager.runningAppProcesses?.firstOrNull { it.processName == "$packageName:recomp" }
+            for (attempt in 0 until 50) {
+                if (oldGame() == null) break
+                delay(100)
+            }
+            oldGame()?.let {
+                Process.killProcess(it.pid)
+                delay(300)
+            }
+            startActivity(intent)
+            startingGame = false
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            finish() // some home screens start a second launcher on top of a running game: show the game
+            return
+        }
         enableEdgeToEdge(SystemBarStyle.dark(AndroidColor.TRANSPARENT), SystemBarStyle.dark(AndroidColor.TRANSPARENT))
         setContent {
             OpenBrosLauncherScreen(
@@ -185,7 +216,7 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                         putExtra("combat_haptics", cfg.combatHaptics)
                         putExtra("ironman_crash_backup", cfg.ironmanCrashBackup)
                     }
-                    startActivity(intent)
+                    startGame(intent)
                 },
                 onQuit = { finish() }
             )

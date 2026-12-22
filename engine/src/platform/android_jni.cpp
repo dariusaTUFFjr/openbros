@@ -313,7 +313,12 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     std::string err;
     bool gl_ok = false;
     {
-        std::lock_guard<std::mutex> lock(st.mu);
+        // The user may have left already: start when the window is back.
+        std::unique_lock<std::mutex> lock(st.mu);
+        st.window_changed = false;
+        st.window_cv.notify_all();
+        st.window_cv.wait(lock, [&st] { return st.window != nullptr || st.stop.load(std::memory_order_acquire); });
+        if (st.stop.load(std::memory_order_acquire)) return;
         st.window_changed = false;
         gl_ok = st.window != nullptr && st.gles.init(st.width, st.height, 1.0f, st.window, &err);
     }

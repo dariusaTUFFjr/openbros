@@ -82,6 +82,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
     private var stopReason by mutableStateOf<String?>(null)
+    private var loading by mutableStateOf(true)
 
     internal companion object {
         /** Game screens that exist in this process. */
@@ -96,6 +97,12 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         openScreens.incrementAndGet()
+        if (savedInstanceState != null) {
+            // Android ended the process in the background and reopens this screen, but the game is gone.
+            // Back to the launcher instead of a new game that looks like a lost one.
+            finish()
+            return
+        }
 
         requestedFpsCap = intent.getIntExtra("fps_cap", 60)
         ironmanBackup = intent.getBooleanExtra("ironman_crash_backup", true)
@@ -153,7 +160,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     OpenBrosNative.nativeOnCoherentCall(callId, name, argsJson)
                 }
             },
-            onTextFocus = ::showSoftKeyboard
+            onTextFocus = ::showSoftKeyboard,
+            onReady = { loading = false }
         )
         coherentBridge.attach()
 
@@ -199,6 +207,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         overlayContainer = FrameLayout(this)
         val composeHud = ComposeView(this).apply {
             setContent {
+                if (loading && stopReason == null) GameLoadingOverlay()
                 stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                 if (showQuickOptions) {
                     QuickOptionsOverlay(
@@ -290,8 +299,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             // The next run starts in a fresh process, unless its screen is here already.
             if (screensLeft == 0 && openScreens.get() == 0) Process.killProcess(Process.myPid())
         }.start()
-        rootContainer.removeView(coherentWebView)
-        coherentWebView.destroy()
+        if (::coherentWebView.isInitialized) {
+            rootContainer.removeView(coherentWebView)
+            coherentWebView.destroy()
+        }
         super.onDestroy()
     }
 

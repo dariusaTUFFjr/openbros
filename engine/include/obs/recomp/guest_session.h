@@ -35,6 +35,7 @@
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
+#include "obs/recomp/native_crt.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
@@ -279,6 +280,10 @@ public:
         if (unbound != 0U) {
             if (error) *error = "Unbound PE32 IAT imports: " + std::to_string(unbound);
             return false;
+        }
+
+        for (const auto& lp : pes_) {
+            if (lp.base == 0x10100000U) native_crt::install(*rt_, lp.exports_by_name);
         }
 
         // 7. Load pre-compiled `.so` batches from `cfg.recomp_cache_dir` (if directory exists).
