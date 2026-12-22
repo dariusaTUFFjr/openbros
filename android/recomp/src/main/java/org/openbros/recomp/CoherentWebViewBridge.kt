@@ -213,6 +213,7 @@ class CoherentWebViewBridge(
         }
 
         fun guessMimeType(path: String): String {
+            if (path.startsWith("procedural/")) return "image/png" // drawn by the game
             return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {
                 "html", "htm" -> "text/html"
                 "js" -> "application/javascript"
@@ -313,12 +314,28 @@ class CoherentWebViewBridge(
                 document.addEventListener('focusin', function(e) { window.OpenBrosNative.textFocus(isTextField(e.target)); });
                 document.addEventListener('focusout', function() { window.OpenBrosNative.textFocus(false); });
 
-                // 2. `elementFromPoint` skips `pointer-events: none`, which the game's CSS sets on its
-                // see-through containers.
+                // 2. The battle and the world map lie under see-through elements that fill the screen, so
+                // only an element that shows something counts.
+                function isDrawn(el) {
+                    if (/^(IMG|INPUT|TEXTAREA|BUTTON|CANVAS|VIDEO)$/.test(el.tagName)) return true;
+                    var style = getComputedStyle(el);
+                    if (style.backgroundImage !== 'none' || style.borderImageSource !== 'none') return true;
+                    if (!/^(transparent|rgba\(.*, 0\))$/.test(style.backgroundColor)) return true;
+                    for (var n = el.firstChild; n; n = n.nextSibling) {
+                        if (n.nodeType === 3 && n.nodeValue.trim()) return true;
+                    }
+                    return false;
+                }
+                function isFaded(el) {
+                    for (; el && el !== document.body; el = el.parentElement) {
+                        if (getComputedStyle(el).opacity === '0') return true;
+                    }
+                    return false;
+                }
                 window.__obsHitTest = function(fx, fy) {
-                    var el = document.elementFromPoint(fx * window.innerWidth, fy * window.innerHeight);
-                    return !!el && el !== document.body && el !== document.documentElement &&
-                        !el.classList.contains('root-screen');
+                    return document.elementsFromPoint(fx * window.innerWidth, fy * window.innerHeight).some(function(el) {
+                        return el !== document.body && el !== document.documentElement && isDrawn(el) && !isFaded(el);
+                    });
                 };
 
                 // 3. Mouse events

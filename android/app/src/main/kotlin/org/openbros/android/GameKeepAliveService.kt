@@ -47,6 +47,11 @@ class GameKeepAliveService : Service() {
         } catch (_: Exception) {
             stopSelf()
         }
+        // Android may restart the service alone after a crash: there is no game to keep then.
+        if (RecompGameActivity.openScreens.get() == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 

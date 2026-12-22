@@ -7,11 +7,11 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
-import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -25,7 +25,6 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.widget.FrameLayout
-import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.compose.runtime.getValue
@@ -38,6 +37,7 @@ import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
 import org.openbros.recomp.CoherentWebViewBridge
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -62,7 +62,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private lateinit var overlayContainer: FrameLayout
     private lateinit var inputRouter: GameInputRouter
     private lateinit var padCursor: View
-    private lateinit var statusBanner: TextView
 
     private var requestedFpsCap: Int = 60
     private var activeProfile: String = "Vanilla"
@@ -82,6 +81,12 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
+    private var stopReason by mutableStateOf<String?>(null)
+
+    internal companion object {
+        /** Game screens that exist in this process. */
+        val openScreens = AtomicInteger()
+    }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
@@ -90,6 +95,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        openScreens.incrementAndGet()
 
         requestedFpsCap = intent.getIntExtra("fps_cap", 60)
         ironmanBackup = intent.getBooleanExtra("ironman_crash_backup", true)
@@ -115,6 +121,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         rootContainer.setBackgroundColor(Color.BLACK)
         onBackPressedDispatcher.addCallback(this) {
             when {
+                stopReason != null -> finish()
                 showQuickOptions -> showQuickOptions = false
                 // Escape closes a dialog of the game or opens its own menu.
                 nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
@@ -167,7 +174,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 virtualCursorX = x
                 virtualCursorY = y
                 padCursor.visibility = View.GONE
-            }
+            },
+            onPageTouched = { x, y -> if (OpenBrosNative.loaded) OpenBrosNative.nativeOnMouseMove(x, y) }
         )
         rootContainer.addView(
             inputRouter,
@@ -191,6 +199,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         overlayContainer = FrameLayout(this)
         val composeHud = ComposeView(this).apply {
             setContent {
+                stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                 if (showQuickOptions) {
                     QuickOptionsOverlay(
                         state = quickOptionsState,
@@ -209,21 +218,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             )
         )
 
-        statusBanner = TextView(this).apply {
-            setBackgroundColor(Color.argb(210, 20, 17, 14))
-            setTextColor(Color.rgb(212, 168, 83))
-            textSize = 14f
-            setPadding(28, 18, 28, 18)
-            visibility = View.GONE
-        }
-        overlayContainer.addView(
-            statusBanner,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-        )
         rootContainer.addView(
             overlayContainer,
             FrameLayout.LayoutParams(
@@ -294,15 +288,25 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         if (OpenBrosNative.loaded) OpenBrosNative.nativeSetAudioPaused(false)
     }
 
+    override fun onRestart() {
+        super.onRestart()
+        if (stopReason != null) finish() // the game is gone: back to the launcher, not to a dead screen
+    }
+
     override fun onDestroy() {
         // The next game screen may exist already: leave its callback and session alone.
         if (OpenBrosNative.callback === this) OpenBrosNative.callback = null
         val session = nativeSession
         nativeSession = 0
-        if (session != 0) Thread { OpenBrosNative.nativeStopSession(session) }.start()
+        val screensLeft = openScreens.decrementAndGet()
+        if (screensLeft == 0) GameKeepAliveService.stop(this) // before the process ends below
+        Thread {
+            if (session != 0) OpenBrosNative.nativeStopSession(session)
+            // The next run starts in a fresh process, unless its screen is here already.
+            if (screensLeft == 0 && openScreens.get() == 0) Process.killProcess(Process.myPid())
+        }.start()
         rootContainer.removeView(coherentWebView)
         coherentWebView.destroy()
-        GameKeepAliveService.stop(this)
         super.onDestroy()
     }
 
@@ -310,10 +314,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun onLoadUrl(url: String) {
         Log.i("OpenBros", "Coherent LoadURL: $url")
-        runOnUiThread {
-            statusBanner.visibility = View.GONE
-            coherentBridge.loadCouiUrl(url)
-        }
+        runOnUiThread { coherentBridge.loadCouiUrl(url) }
     }
 
     override fun onTriggerEvent(name: String, argsJson: String) {
@@ -351,8 +352,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             report.appendText("GuestSession stopped: $reason\n")
         }
         runOnUiThread {
-            statusBanner.text = "OpenBros: $reason"
-            statusBanner.visibility = View.VISIBLE
+            stopReason = reason
+            GameKeepAliveService.stop(this)
         }
     }
 

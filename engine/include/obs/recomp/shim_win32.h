@@ -1101,11 +1101,13 @@ public:
                 return reg_std(2, [](CpuState&) { return 0U; });
             }
             if (name == "SetForegroundWindow" || name == "SetFocus" ||
-                name == "SetCapture" || name == "SetCursor" || name == "LoadCursorFromFileA" ||
+                name == "SetCapture" || name == "SetCursor" ||
                 name == "DestroyIcon" || name == "FlashWindowEx" ||
                 name == "TrackMouseEvent" || name == "TranslateMessage") {
                 return reg_std(1, [](CpuState&) { return 0U; });
             }
+            // Without a system cursor the game would draw one itself, which a touch screen does not need.
+            if (name == "LoadCursorFromFileA") return reg_std(1, [](CpuState&) { return 0x00030001U; });
             if (name == "DispatchMessageW") {
                 return reg_std(1, [this](CpuState& s) {
                     const GuestAddr m = rt_.stack_arg32(s, 0U);

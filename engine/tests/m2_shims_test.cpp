@@ -76,6 +76,20 @@ void test_heap_and_ucrt_and_seh() {
     CHECK(p2 != 0U && arena.read<std::uint32_t>(p2) == 0xCAFEBABEU);
     heap.free(p2);
 
+    // A freed list node keeps its contents for a while, and is reused in the end.
+    const auto node = heap.alloc(16U);
+    arena.write<std::uint32_t>(node, 0x1234U);
+    heap.free(node);
+    for (int i = 0; i < 1000; ++i) heap.free(heap.alloc(16U));
+    CHECK(arena.read<std::uint32_t>(node) == 0x1234U);
+    bool reused = false;
+    for (int i = 0; i < 10000 && !reused; ++i) {
+        const auto p = heap.alloc(16U);
+        reused = p == node;
+        heap.free(p);
+    }
+    CHECK(reused && arena.read<std::uint32_t>(node) == 0U);
+
     // UCRT SSE2 libm (`_libm_sse2_sin_precise`) + x87 `_CIatan2` + `__stdio_common_vsprintf`.
     CHECK(ucrt.bind(0x00600000U, "_libm_sse2_sin_precise"));
     CHECK(ucrt.bind(0x00600004U, "_CIatan2"));

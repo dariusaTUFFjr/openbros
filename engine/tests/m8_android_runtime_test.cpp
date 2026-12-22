@@ -1,6 +1,7 @@
 // M8 Android Runtime, `CouiAssetArchive` (STORED + DEFLATE), Bidirectional Coherent JS <-> C++
 // `ArgumentsBinder` / `Binder::Read` (+0x44), and `GuestSession` Test Suite.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -408,6 +409,49 @@ void test_coherent_bidirectional_js_call_marshaling() {
     rt.hooks()->dispatch(&cpu, adv_fn);
     CHECK(g_read == "3:-3:onQuery:{a=[1;{b='x';};[];];c=yes;d=null;e={};}");
     CHECK(resolved_id == 8 && resolved_json == "5");
+
+    // A picture drawn by the game: `ResourceHandler::OnResourceRequest`, called as at 0x54c640.
+    constexpr std::uint32_t kResourceVa = 0x0054C370U;
+    const obs::recomp::FnRow on_request{kResourceVa, 0U, +[](obs::recomp::CpuState* s) {
+        const std::uint32_t request = g_rt->stack_arg32(*s, 0U);
+        const std::uint32_t response = g_rt->stack_arg32(*s, 1U);
+        const std::uint32_t esp = s->gpr[4];
+        const std::string url = g_arena->read_cstr(call(s, request, 0x00U, {}));
+        if (url == "coui://procedural/tacticalentity(7)") {
+            call(s, response, 0x04U, {200U});
+            call(s, response, 0x08U, {4U, 0U});
+            call(s, response, 0x10U, {g_heap->alloc_cstr("image/png")});
+            call(s, response, 0x14U, {g_heap->alloc_cstr("PNG!"), 4U, 0U});
+            call(s, response, 0x1CU, {});
+        } else {
+            call(s, response, 0x20U, {});
+        }
+        call(s, response, 0x24U, {});
+        CHECK(s->gpr[4] == esp);
+        g_rt->return_from_import(*s, 8U);
+    }};
+    rt.add_table(&on_request, 1U);
+    const std::uint32_t r_vtbl = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(r_vtbl + 0x04U, kResourceVa);
+    const std::uint32_t r_obj = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(r_obj, r_vtbl);
+    const std::uint32_t info = heap.alloc(32U, true);
+    arena.write<std::uint32_t>(info + 0x0CU, r_obj);
+    for (std::uint32_t a : {0U, heap.alloc_cstr("coui://ui/main.html"), info}) {
+        cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a);
+    }
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, create_view_fn);
+    const auto good = coherent.request_resource("coui://procedural/tacticalentity(7)");
+    const auto bad = coherent.request_resource("coui://procedural/other");
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, adv_fn);
+    std::vector<std::uint8_t> picture;
+    CHECK(good->wait(std::chrono::milliseconds(0), picture));
+    CHECK(std::string(picture.begin(), picture.end()) == "PNG!");
+    CHECK(!bad->wait(std::chrono::milliseconds(0), picture));
 }
 
 void test_guest_session_clean_validation() {

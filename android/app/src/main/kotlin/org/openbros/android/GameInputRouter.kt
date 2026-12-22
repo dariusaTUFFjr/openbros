@@ -20,6 +20,7 @@ class GameInputRouter(
     private val bridge: CoherentWebViewBridge,
     private val toGame: (MotionEvent) -> Unit,
     private val onCursorMoved: (x: Float, y: Float) -> Unit,
+    private val onPageTouched: (x: Float, y: Float) -> Unit,
 ) : View(context) {
     private enum class Target { NONE, ASKING, PAGE, GAME }
 
@@ -85,7 +86,11 @@ class GameInputRouter(
 
     private fun deliver(event: MotionEvent) {
         when (target) {
-            Target.PAGE -> sendToPage(event)
+            Target.PAGE -> {
+                // The game places its tooltips at its own cursor.
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) onPageTouched(event.x, event.y)
+                sendToPage(event)
+            }
             Target.GAME -> toGame(event)
             else -> Unit
         }

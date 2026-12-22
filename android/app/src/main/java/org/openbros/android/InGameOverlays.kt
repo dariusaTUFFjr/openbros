@@ -174,3 +174,32 @@ fun QuickOptionsOverlay(
         }
     }
 }
+
+/** The game ended by itself. [details] is for a bug report. */
+@Composable
+fun GameStoppedOverlay(details: String, onLeave: () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color(0xCC000000)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(color = IronBg) {
+            Column(
+                modifier = Modifier.padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("The game has stopped", color = GoldAccent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("Your last save is safe.", color = BoneText)
+                Spacer(Modifier.height(8.dp))
+                Text(details, color = MutedText, fontSize = 11.sp)
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = onLeave,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF992222)),
+                ) {
+                    Text("Back to the main menu", color = Color.White)
+                }
+            }
+        }
+    }
+}

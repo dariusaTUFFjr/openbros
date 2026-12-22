@@ -490,7 +490,18 @@ Java_org_openbros_android_OpenBrosNative_nativeReadCouiAsset(
     JNIEnv* env, jclass, jstring j_virtual_path) {
     const std::string vpath = jstr_to_utf8(env, j_virtual_path);
     std::vector<std::uint8_t> bytes;
-    if (!state().coui_archive.read_asset(vpath, bytes)) {
+    if (vpath.rfind("procedural/", 0U) == 0U) {
+        std::shared_ptr<obs::recomp::shim::ResourceRequest> request;
+        {
+            auto& st = state();
+            std::lock_guard<std::mutex> lock(st.mu);
+            if (st.session) request = st.session->request_resource("coui://" + vpath);
+        }
+        if (!request || !request->wait(std::chrono::seconds(10), bytes)) {
+            __android_log_print(ANDROID_LOG_WARN, "OpenBros", "No picture for %s", vpath.c_str());
+            return nullptr;
+        }
+    } else if (!state().coui_archive.read_asset(vpath, bytes)) {
         return nullptr;
     }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));

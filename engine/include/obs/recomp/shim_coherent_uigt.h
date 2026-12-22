@@ -22,7 +22,9 @@
 
 #pragma once
 
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,7 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -82,12 +85,52 @@ inline std::string coherent_json_escape(const std::string& s) {
     return out;
 }
 
+// A picture that the game draws itself (`coui://procedural/...`), requested by the page.
+class ResourceRequest {
+public:
+    explicit ResourceRequest(std::string u) : url(std::move(u)) {}
+
+    void finish(bool ok, std::vector<std::uint8_t> data) {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            if (done_) return;
+            done_ = true;
+            ok_ = ok;
+            data_ = std::move(data);
+        }
+        cv_.notify_all();
+    }
+
+    // Any thread but the game's. False if the game failed, ended or did not answer in time.
+    [[nodiscard]] bool wait(std::chrono::milliseconds timeout, std::vector<std::uint8_t>& out) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!cv_.wait_for(lock, timeout, [this] { return done_; }) || !ok_) return false;
+        out = std::move(data_);
+        return true;
+    }
+
+    const std::string url;
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    bool ok_ = false;
+    std::vector<std::uint8_t> data_;
+};
+
 class CoherentUigtShim {
 public:
     static constexpr std::uint32_t kMaxVtableSlots = 72U;  // Covers up to +0x11C (View+0x100)
 
     CoherentUigtShim(Runtime& rt, GuestHeap& heap)
         : rt_(rt), arena_(rt.arena()), heap_(heap) {}
+
+    ~CoherentUigtShim() {
+        for (const auto& r : pending_resources_) r->finish(false, {});
+    }
+    CoherentUigtShim(const CoherentUigtShim&) = delete;
+    CoherentUigtShim& operator=(const CoherentUigtShim&) = delete;
 
     // Host/Android WebView hooks:
     std::function<void(const std::string& url)> on_load_url;
@@ -101,6 +144,14 @@ public:
     void enqueue_js_call(int call_id, std::string name, std::string args_json) {
         std::lock_guard<std::mutex> lock(call_queue_mu_);
         pending_js_calls_.push_back({call_id, std::move(name), std::move(args_json)});
+    }
+
+    // Any thread. The game answers during its next frame.
+    std::shared_ptr<ResourceRequest> request_resource(std::string url) {
+        auto request = std::make_shared<ResourceRequest>(std::move(url));
+        std::lock_guard<std::mutex> lock(call_queue_mu_);
+        pending_resources_.push_back(request);
+        return request;
     }
 
     // One value of the JSON arguments of `engine.call`. The numbers are Coherent's own type codes
@@ -561,6 +612,9 @@ private:
                 listener_va = arena_.read<std::uint32_t>(info_va + 0x10U);
             }
             view_listener_va_ = listener_va;
+            if (info_va != 0U && arena_.is_committed(info_va + 0x0CU, 4U)) {
+                resource_handler_va_ = arena_.read<std::uint32_t>(info_va + 0x0CU);
+            }
             ready_for_bindings_fired_ = false;
             if (url_va != 0U) {
                 current_url_ = arena_.read_cstr(url_va);
@@ -594,20 +648,75 @@ private:
             }
             // Drain any pending JS -> C++ `engine.call` invocations safely on the game thread.
             std::deque<PendingJsCall> batch;
+            std::deque<std::shared_ptr<ResourceRequest>> resources;
             {
                 std::lock_guard<std::mutex> lock(call_queue_mu_);
                 batch.swap(pending_js_calls_);
+                resources.swap(pending_resources_);
             }
             for (const auto& call : batch) {
                 if (s.unwind_esp != 0U) break;
                 const std::string res = dispatch_js_call(s, call.name, call.args_json);
                 if (on_resolve_call) on_resolve_call(call.call_id, res);
             }
+            for (const auto& request : resources) {
+                if (s.unwind_esp == 0U) serve_resource(s, *request);
+                request->finish(false, {});  // no-op if it was answered
+            }
             rt_.return_from_import(s, 0U);
         };
 
         ui_system_va_ = alloc_vtable_object("UISystem", slots);
         return ui_system_va_;
+    }
+
+    // `ResourceHandler::OnResourceRequest(const ResourceRequestUIGT*, ResourceResponseUIGT*)` (+0x04,
+    // 0x54c370). It answers before it returns.
+    void serve_resource(CpuState& s, ResourceRequest& request) {
+        if (resource_handler_va_ == 0U || !arena_.is_committed(resource_handler_va_, 4U)) return;
+        const GuestAddr vtbl = arena_.read<std::uint32_t>(resource_handler_va_);
+        if (!arena_.is_committed(vtbl, 8U)) return;
+        ensure_resource_objects();
+        resource_url_va_ = heap_.alloc_cstr(request.url);
+        resource_data_.clear();
+        resource_ok_ = false;
+        (void)invoke_guest_thiscall(s, resource_handler_va_, arena_.read<std::uint32_t>(vtbl + 4U),
+                                    {resource_request_va_, resource_response_va_});
+        heap_.free(resource_url_va_);
+        resource_url_va_ = 0U;
+        request.finish(resource_ok_ && !resource_data_.empty(), std::move(resource_data_));
+        resource_data_ = {};
+    }
+
+    void ensure_resource_objects() {
+        if (resource_request_va_ != 0U) return;
+        std::unordered_map<std::uint32_t, Runtime::ImportShim> request;
+        // Request +0x00 (0x54c3f3): const char* GetURL()
+        request[0x00U] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = resource_url_va_;
+            rt_.return_from_import(s, 0U);
+        };
+        resource_request_va_ = alloc_vtable_object("ResourceRequest", request);
+
+        std::unordered_map<std::uint32_t, Runtime::ImportShim> response;
+        // Response +0x14 (0x54c678): ReceiveData(const void* data, uint64 size)
+        response[0x14U] = [this](CpuState& s, GuestArena&) {
+            const GuestAddr data = rt_.stack_arg32(s, 0U);
+            const std::uint32_t size = rt_.stack_arg32(s, 1U);
+            if (size != 0U && arena_.is_committed(data, size)) {
+                const auto* bytes = static_cast<const std::uint8_t*>(arena_.guest_ptr(data));
+                resource_data_.insert(resource_data_.end(), bytes, bytes + size);
+            }
+            rt_.return_from_import(s, 12U);
+        };
+        // Response +0x1C (0x54c67f): SignalSuccess()
+        response[0x1CU] = [this](CpuState& s, GuestArena&) {
+            resource_ok_ = true;
+            rt_.return_from_import(s, 0U);
+        };
+        // +0x04 SetStatus(int), +0x08 SetExpectedLength(uint64), +0x10 SetMimeType(const char*),
+        // +0x20 SignalFailure(), +0x24 Release()
+        resource_response_va_ = alloc_vtable_object("ResourceResponse", response, {0, 4, 8, 0, 4, 12, 0, 0, 0, 0});
     }
 
     GuestAddr ensure_system_renderer() {
@@ -937,6 +1046,12 @@ private:
     GuestAddr binder_va_ = 0U;
     GuestAddr arguments_binder_va_ = 0U;
     GuestAddr view_listener_va_ = 0U;
+    GuestAddr resource_handler_va_ = 0U;
+    GuestAddr resource_request_va_ = 0U;
+    GuestAddr resource_response_va_ = 0U;
+    GuestAddr resource_url_va_ = 0U;
+    std::vector<std::uint8_t> resource_data_;
+    bool resource_ok_ = false;
     bool ready_for_bindings_fired_ = false;
     std::string current_url_;
     std::string pending_event_name_;
@@ -956,6 +1071,7 @@ private:
     std::vector<GuestAddr> temp_arg_allocs_;
     std::mutex call_queue_mu_;
     std::deque<PendingJsCall> pending_js_calls_;
+    std::deque<std::shared_ptr<ResourceRequest>> pending_resources_;
     std::unordered_map<std::string, CoherentBoundHandler> bound_handlers_;
     std::vector<CoherentTriggeredEvent> triggered_events_;
 };

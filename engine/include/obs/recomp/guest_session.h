@@ -428,6 +428,11 @@ public:
         if (coherent_) coherent_->enqueue_js_call(call_id, std::move(name), std::move(args_json));
     }
 
+    // Null before `prepare`. See `CoherentUigtShim::request_resource`.
+    std::shared_ptr<shim::ResourceRequest> request_resource(std::string url) {
+        return coherent_ ? coherent_->request_resource(std::move(url)) : nullptr;
+    }
+
     [[nodiscard]] std::size_t function_count() const noexcept { return rt_ ? rt_->function_count() : 0U; }
     [[nodiscard]] std::size_t presented_frames() const noexcept { return presented_frames_.load(std::memory_order_acquire); }
     [[nodiscard]] CouiAssetArchive& coui_archive() noexcept { return coui_archive_; }
