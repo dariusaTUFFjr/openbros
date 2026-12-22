@@ -124,7 +124,7 @@ class CoherentWebViewBridge(
         val scale = String.format(Locale.US, "%.3f", uiScale)
         webView.evaluateJavascript(
             "window.__obsHoverMs = $hoverHoldMs;" +
-                "window.__obsTrigger('setUIScale', [$scale]);",
+                "window.__obsSetScale($scale);",
             null
         )
     }
@@ -152,9 +152,9 @@ class CoherentWebViewBridge(
         runScript(js)
     }
 
-    /** Main thread. [scale] is the game's own CSS zoom (`ui/screens.js: setUIScale`). */
+    /** Main thread. [scale] is the size of the game's menus: 1 is the largest that fits the screen. */
     fun setPageSettings(scale: Float, hoverHoldMs: Int) {
-        uiScale = scale.coerceIn(0.75f, 2.0f)
+        uiScale = scale.coerceIn(0.6f, 1f)
         this.hoverHoldMs = hoverHoldMs
         applyPageSettings()
     }
@@ -290,8 +290,19 @@ class CoherentWebViewBridge(
                 };
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
+                    if (name === 'setUIScale' && !scaling) return; // the size below fits this screen
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
+                // The tallest menus (character, town) need 784 lines. `ui/screens.js` sets its zoom on both
+                // `html` and `body`, which multiplies it: hence the square root.
+                var scale = 1, scaling = false;
+                window.__obsSetScale = function(value) {
+                    scale = value;
+                    scaling = true;
+                    window.__obsTrigger('setUIScale', [Math.sqrt(scale * window.innerHeight / 784)]);
+                    scaling = false;
+                };
+                window.addEventListener('resize', function() { window.__obsSetScale(scale); });
                 // Installed before jQuery's own handler: the page's scripts have run, `ready` has not.
                 document.addEventListener('DOMContentLoaded', function() { window.OpenBrosNative.pageReady(); });
 

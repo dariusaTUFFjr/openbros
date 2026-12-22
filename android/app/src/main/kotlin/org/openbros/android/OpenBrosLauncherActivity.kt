@@ -1016,7 +1016,7 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                     value = scale,
                     onValueChange = { scale = it },
                     onValueChangeFinished = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) },
-                    valueRange = 75f..175f,
+                    valueRange = 60f..100f,
                     colors = SliderDefaults.colors(
                         thumbColor = colors.accent,
                         activeTrackColor = colors.accentDim,

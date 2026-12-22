@@ -38,7 +38,7 @@ import kotlin.math.roundToInt
  * Battle Brothers live in-game Quick Options state (adapted from OpenWSE2 `InGameOverlays.kt`).
  */
 data class QuickOptionsState(
-    val uiScale: Float = 1.0f,                  // 0.75f .. 1.75f (Coherent `setUIScale`)
+    val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
     val fpsCap: Int = 60,                       // 30 or 60 FPS
     val hoverHoldMs: Int = 250,                 // 150 .. 400 ms long-press hover tooltip delay
     val masterVolume: Float = 1.0f,
@@ -107,7 +107,7 @@ fun QuickOptionsOverlay(
                         Slider(
                             value = state.uiScale,
                             onValueChange = { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
-                            valueRange = 0.75f..1.75f,
+                            valueRange = 0.6f..1f,
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

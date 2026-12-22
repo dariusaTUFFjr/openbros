@@ -95,7 +95,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         ironmanBackup = intent.getBooleanExtra("ironman_crash_backup", true)
         activeProfile = intent.getStringExtra("profile").orEmpty().ifBlank { "Vanilla" }
         quickOptionsState = (QuickOptionsStore.load(filesDir) ?: QuickOptionsState()).copy(
-            uiScale = intent.getIntExtra("ui_scale_percent", 125).coerceIn(75, 175) / 100f,
+            uiScale = intent.getIntExtra("ui_scale_percent", 100).coerceIn(60, 100) / 100f,
             fpsCap = requestedFpsCap,
             hapticsEnabled = intent.getBooleanExtra("combat_haptics", true)
         )
