@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -67,6 +68,49 @@ public:
     [[nodiscard]] std::size_t draw_call_count() const noexcept { return draw_call_count_; }
 
 private:
+#if defined(OBS_HAS_GLES32)
+    // GLES only reads back RGBA; desktop GL also hands out single channels, RGB and BGRA.
+    static void read_pixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
+                            std::uint8_t* out) {
+        std::array<std::uint8_t, 4> channel{};
+        std::size_t channels = 0U;
+        switch (format) {
+            case 0x1903U /* GL_RED */: channel = {0U}; channels = 1U; break;
+            case 0x1904U /* GL_GREEN */: channel = {1U}; channels = 1U; break;
+            case 0x1905U /* GL_BLUE */: channel = {2U}; channels = 1U; break;
+            case 0x1906U /* GL_ALPHA */: channel = {3U}; channels = 1U; break;
+            case 0x1907U /* GL_RGB */: channel = {0U, 1U, 2U}; channels = 3U; break;
+            case 0x80E0U /* GL_BGR */: channel = {2U, 1U, 0U}; channels = 3U; break;
+            case 0x80E1U /* GL_BGRA */: channel = {2U, 1U, 0U, 3U}; channels = 4U; break;
+            default: break;
+        }
+        const bool bytes = type == GL_UNSIGNED_BYTE || type == 0x8035U || type == 0x8367U;
+        if (channels == 0U || !bytes || w <= 0 || h <= 0) {
+            glReadPixels(x, y, w, h, format, type, out);
+            return;
+        }
+        GLint align = 4, row_length = 0;
+        glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+        glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+        const std::size_t width = static_cast<std::size_t>(w);
+        std::vector<std::uint8_t> rgba(width * static_cast<std::size_t>(h) * 4U);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+
+        const std::size_t a = static_cast<std::size_t>(align);
+        const std::size_t row = (row_length > 0 ? static_cast<std::size_t>(row_length) : width) * channels;
+        const std::size_t stride = (row + a - 1U) / a * a;
+        for (std::size_t r = 0U; r < static_cast<std::size_t>(h); ++r) {
+            for (std::size_t c = 0U; c < width; ++c) {
+                for (std::size_t k = 0U; k < channels; ++k) {
+                    out[r * stride + c * channels + k] = rgba[(r * width + c) * 4U + channel[k]];
+                }
+            }
+        }
+    }
+#endif
+
     struct MappedBuffer {
         GuestAddr guest_buf = 0U;
         std::intptr_t offset = 0;
@@ -446,12 +490,12 @@ private:
                 if (out == 0U) return;
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles()) {
-                    glReadPixels(static_cast<GLint>(rt_.stack_arg32(s, 0U)),
-                                 static_cast<GLint>(rt_.stack_arg32(s, 1U)),
-                                 static_cast<GLsizei>(rt_.stack_arg32(s, 2U)),
-                                 static_cast<GLsizei>(rt_.stack_arg32(s, 3U)),
-                                 rt_.stack_arg32(s, 4U), rt_.stack_arg32(s, 5U),
-                                 arena_.guest_ptr(out));
+                    read_pixels(static_cast<GLint>(rt_.stack_arg32(s, 0U)),
+                                static_cast<GLint>(rt_.stack_arg32(s, 1U)),
+                                static_cast<GLsizei>(rt_.stack_arg32(s, 2U)),
+                                static_cast<GLsizei>(rt_.stack_arg32(s, 3U)),
+                                rt_.stack_arg32(s, 4U), rt_.stack_arg32(s, 5U),
+                                static_cast<std::uint8_t*>(arena_.guest_ptr(out)));
                 }
 #endif
             });

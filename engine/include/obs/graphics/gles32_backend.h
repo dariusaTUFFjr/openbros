@@ -138,10 +138,7 @@ public:
             return false;
         }
 
-        // Bind a default VAO because GLES 3.x requires a valid VAO for vertex attribute state
-        // when Battle Brothers uses desktop GL 3.3 compat (VAO 0) paths.
-        glGenVertexArrays(1, &default_vao_);
-        glBindVertexArray(default_vao_);
+        // Vertex array 0 stays the default: it is the only one that may read client memory in GLES.
         glViewport(0, 0, static_cast<GLsizei>(scaler_.metrics().physical_width),
                    static_cast<GLsizei>(scaler_.metrics().physical_height));
         ready_ = true;
@@ -213,10 +210,6 @@ public:
     void shutdown() noexcept {
 #if defined(OBS_HAS_GLES32)
         if (display_ != EGL_NO_DISPLAY) {
-            if (ready_ && default_vao_ != 0U) {
-                glDeleteVertexArrays(1, &default_vao_);
-                default_vao_ = 0U;
-            }
             eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             if (context_ != EGL_NO_CONTEXT) eglDestroyContext(display_, context_);
             if (surface_ != EGL_NO_SURFACE) eglDestroySurface(display_, surface_);
@@ -331,7 +324,7 @@ public:
         bound_vao_ = vao;
 #if defined(OBS_HAS_GLES32)
         if (!ready_) return;
-        glBindVertexArray(vao == 0U ? default_vao_ : vao);
+        glBindVertexArray(vao);
 #endif
     }
 
@@ -630,7 +623,6 @@ private:
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLSurface surface_ = EGL_NO_SURFACE;
     EGLContext context_ = EGL_NO_CONTEXT;
-    GLuint default_vao_ = 0U;
 #endif
     std::uint32_t bound_vao_ = 0U;
     std::uint32_t bound_array_buffer_ = 0U;

@@ -483,10 +483,25 @@ void test_end_to_end_guest_gles32_render() {
         CHECK(g >= 158U && g <= 162U);
         CHECK(b >= 38U && b <= 42U);
         CHECK(a == 255U);
+        // Read-back formats that GLES itself refuses.
+        call_stdcall_va(rt, cpu, s_glReadPix, true, {64U, 32U, 1U, 1U, 0x80E1U /*BGRA*/, 0x1401U, pix_va});
+        CHECK(arena.read<std::uint8_t>(pix_va) == b && arena.read<std::uint8_t>(pix_va + 2U) == r);
+        arena.write<std::uint32_t>(pix_va, 0U);
+        call_stdcall_va(rt, cpu, s_glReadPix, true, {64U, 32U, 1U, 1U, 0x1906U /*ALPHA*/, 0x1401U, pix_va});
+        CHECK(arena.read<std::uint32_t>(pix_va) == 0xFFU);
         std::printf("[m3] real GLES 3.2 guest render pixel=(%u, %u, %u, %u) expected=(120, 160, 40, 255)\n",
                     r, g, b, a);
     }
     if (gl.has_real_gles()) {
+        // Vertices straight from client memory, as desktop GL allows on the default vertex array.
+        while (glGetError() != GL_NO_ERROR) {}
+        static const float triangle[] = {-1.0F, -1.0F, 3.0F, -1.0F, -1.0F, 3.0F};
+        gl.bind_vertex_array(0U);
+        gl.bind_buffer(0x8892U /* GL_ARRAY_BUFFER */, 0U);
+        gl.vertex_pointer(2, GL_FLOAT, 0, triangle);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK(glGetError() == GL_NO_ERROR);
+
         // The app leaves the screen and comes back: the context and its objects survive.
         CHECK(gl.set_native_window(nullptr));
         CHECK(glIsBuffer(vbo) == GL_TRUE);
