@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -235,34 +236,26 @@ public:
             return true;
         }
         if (name.find("URLParse@UIGT@Coherent") != std::string::npos) {
-            // cdecl: bool URLParse(const char* url, URLComponent* scheme, URLComponent* host, URLComponent* path)
-            // URLComponent layout: { int32 begin; int32 len; }
+            // cdecl: bool URLParse(const char* url, URLComponent* scheme, URLComponent* path, URLComponent* query)
+            // URLComponent layout: { const char* begin; int32 len; }, pointing into `url`. As in the DLL
+            // (0x10091330): "coui://", then host and path up to '?' or '#', then the rest.
             rt_.register_import(slot_va, [this](CpuState& s, GuestArena&) {
-                const std::string url = arena_.read_cstr(rt_.stack_arg32(s, 0U));
-                const GuestAddr scheme_va = rt_.stack_arg32(s, 1U);
-                const GuestAddr host_va = rt_.stack_arg32(s, 2U);
-                const GuestAddr path_va = rt_.stack_arg32(s, 3U);
+                const GuestAddr url_va = rt_.stack_arg32(s, 0U);
+                const std::string url = url_va != 0U ? arena_.read_cstr(url_va) : std::string{};
                 const std::size_t sep = url.find("://");
-                if (sep == std::string::npos) {
-                    s.gpr[0] = 0U;
-                } else {
-                    if (scheme_va != 0U) {
-                        arena_.write<std::int32_t>(scheme_va + 0U, 0);
-                        arena_.write<std::int32_t>(scheme_va + 4U, static_cast<std::int32_t>(sep));
-                    }
-                    const std::size_t host_beg = sep + 3U;
-                    const std::size_t slash = url.find('/', host_beg);
-                    const std::size_t host_end = (slash == std::string::npos) ? url.size() : slash;
-                    if (host_va != 0U) {
-                        arena_.write<std::int32_t>(host_va + 0U, static_cast<std::int32_t>(host_beg));
-                        arena_.write<std::int32_t>(host_va + 4U, static_cast<std::int32_t>(host_end - host_beg));
-                    }
-                    if (path_va != 0U) {
-                        const std::size_t p_beg = (slash == std::string::npos) ? url.size() : slash;
-                        arena_.write<std::int32_t>(path_va + 0U, static_cast<std::int32_t>(p_beg));
-                        arena_.write<std::int32_t>(path_va + 4U, static_cast<std::int32_t>(url.size() - p_beg));
-                    }
-                    s.gpr[0] = 1U;
+                s.gpr[0] = sep != std::string::npos ? 1U : 0U;
+                if (sep != std::string::npos) {
+                    const std::size_t path = sep + 3U;
+                    const std::size_t query = std::min(url.find_first_of("?#", path), url.size());
+                    const auto put = [&](std::uint32_t arg, std::size_t begin, std::size_t end) {
+                        const GuestAddr out = rt_.stack_arg32(s, arg);
+                        if (out == 0U) return;
+                        arena_.write<std::uint32_t>(out + 0U, url_va + static_cast<std::uint32_t>(begin));
+                        arena_.write<std::uint32_t>(out + 4U, static_cast<std::uint32_t>(end - begin));
+                    };
+                    put(1U, 0U, path);
+                    put(2U, path, query);
+                    put(3U, query, url.size());
                 }
                 rt_.return_from_import(s, 0U);
             });
