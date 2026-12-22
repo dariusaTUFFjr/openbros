@@ -7,9 +7,8 @@ and tablets. No streaming, and no Windows emulator running underneath: the game'
 to ARM64 ahead of time on your PC, then started from a launcher built for touch screens.
 
 > [!WARNING]
-> **Early development: not playable on a phone yet.** The launcher is usable. The game itself has only
-> been recorded booting and drawing its first frames in a Linux test build. There is no confirmed
-> gameplay on a real Android device. See [Project status](#project-status).
+> **Early development.** The game starts on a real phone, and a full scenario battle has been played and won
+> there. Expect crashes, long loading and missing pieces. See [Project status](#project-status).
 
 ## The game
 
@@ -26,17 +25,17 @@ testing. The Steam executable is DRM-protected and is refused.
 
 ## The launcher
 
-The launcher looks like Battle Brothers' own main menu: a painted background, the hanging red banner with
-the logo, and a column of buttons that open wooden dialogs. The pictures and fonts are read from **your**
-copy of the game after you import it. OpenBros ships none of them, so before that you see the same menu in
-plain colours. It works with touch, a gamepad or a keyboard, upright or sideways.
+On first start, OpenBros asks for your copy of the game. Once it is imported, you get a menu styled after
+Battle Brothers' own main menu: a painted background, a hanging red banner, the OpenBros shield, and a column
+of buttons that open wooden dialogs. The pictures and fonts are read from **your** copy of the game; OpenBros
+ships none of them. It works with touch, a gamepad or a keyboard, always in landscape.
 
 | Button | What it does |
 | --- | --- |
-| **Play** | Starts the game, or opens Game Files if something is still missing. |
+| **Play** | Starts the game. |
 | **Saved Games** | Import, export, delete and restore saves. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
-| **Options** | Game menu size, frame rate, screen shape, vibration, hotkey buttons and save backups. |
+| **Options** | Game menu size, frame rate, screen shape, vibration and save backups. |
 | **Game Files** | Import your GOG folder and the prepared zip, and see whether both are in place. |
 | **Storage** | See and clear caches and old save backups. |
 
@@ -52,13 +51,13 @@ of your choice.
 > Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Export anything
 > you care about first.
 
-**In-game menu.** Open it with the on-screen **Menu** button, Back, Start on a gamepad, or F11. It has UI
-scale, a 30 FPS battery saver, volume, vibration and a hotkey dock with separate Battle and World
-buttons. Exiting to the launcher does not save your game.
+**Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
+fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
+field. Start on a gamepad or F11 opens quick options for menu size, frame rate, volume and vibration.
 
 ## Trying it out
 
-This is for testers and developers. Expect it not to work.
+This is for testers and developers. Expect problems, and export saves you care about.
 
 **You need**
 
@@ -93,11 +92,13 @@ build the project in `android/`.
 **3. Import and launch**
 
 1. Copy the Battle Brothers folder and `openbros-prepared.zip` to your device.
-2. In **Game Files**, tap **Choose Folder** and pick the folder that contains `win32` and `data`.
-3. Tap **Import Zip** and choose `openbros-prepared.zip`.
-4. When both steps show as done, go back and tap **Play**.
+2. Open the launcher, tap **Choose Folder** and pick the folder that contains `win32` and `data`. If the zip
+   is in that folder, it is imported too. Otherwise, tap **Import Zip** and choose it.
+3. When the menu appears, tap **Play**.
 
-After a game update, sync the folder again, then prepare and import a new zip.
+After a game update, prepare a new zip, then sync the folder again in **Game Files**.
+
+The app from a CI run is called **OpenBros Test** and installs next to a release version, with its own data.
 
 > [!CAUTION]
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
@@ -105,18 +106,19 @@ After a game update, sync the folder again, then prepare and import a new zip.
 
 ## Project status
 
-Nothing below has been confirmed on a real Android device yet.
+Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.1.8.
 
 | Area | State |
 | --- | --- |
-| Launcher, mod switches, save manager | Usable |
-| Translating the game's code to ARM64 | Builds |
-| Booting and drawing first frames | Recorded on Linux only |
-| Game menus and touch on Android | Written; checked against the game's menu pages in a desktop browser only |
-| Mouse, keyboard and gamepad in the game | Written, untested. The actions behind the hotkey buttons are unconfirmed |
-| Sound effects and music | Written, untested on Android |
+| Launcher, importing the game, mod switches, save manager | Usable |
+| Starting the game and its main menu | Works on the test phone |
+| Scenario battles | One played from start to victory on the test phone |
+| New campaign | The world is created, but slowly: about 8 minutes before the latest speed-up |
+| Touch controls | Tapping works; map dragging and item dragging were just reworked and need testing |
+| Mouse, keyboard and gamepad in the game | Written, untested |
+| Sound effects and music | Written, not yet confirmed on Android |
 | Automatic save backups | Written, tested on Linux |
-| Leaving the app and coming back | Meant to keep the game running; untested |
+| Leaving the app and coming back | Showed a black screen before; reworked and needs testing |
 | Large mods such as Legends and Reforged | Untested |
 
 ## How it works
