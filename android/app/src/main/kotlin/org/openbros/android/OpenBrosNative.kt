@@ -1,0 +1,133 @@
+package org.openbros.android
+
+import android.view.Surface
+
+/**
+ * Bidirectional JNI bridge to `libopenbros_jni.so` (`engine/src/platform/android_jni.cpp`).
+ *
+ * Gracefully reports `loaded = false` on pure JVM unit tests or environments where the native
+ * ARM64 library is not loaded yet so Kotlin launcher/save/UI code remains fully testable.
+ */
+object OpenBrosNative {
+    interface NativeCallback {
+        fun onLoadUrl(url: String)
+        fun onTriggerEvent(name: String, argsJson: String)
+        fun onResolveCall(callId: Int, resultJson: String)
+        fun onHapticPulse(durationMs: Int, amplitude: Int)
+        fun onGameStopped(reason: String)
+    }
+
+    @Volatile
+    var loaded: Boolean = false
+        private set
+
+    @Volatile
+    var callback: NativeCallback? = null
+
+    init {
+        loaded = runCatching {
+            System.loadLibrary("openbros_jni")
+            true
+        }.getOrDefault(false)
+    }
+
+    // --- Upcalls from C++ (`android_jni.cpp`) -> Kotlin (`RecompGameActivity`) ---
+
+    @JvmStatic
+    fun dispatchLoadUrl(url: String) {
+        callback?.onLoadUrl(url)
+    }
+
+    @JvmStatic
+    fun dispatchTriggerEvent(name: String, argsJson: String) {
+        callback?.onTriggerEvent(name, argsJson)
+    }
+
+    @JvmStatic
+    fun dispatchResolveCall(callId: Int, resultJson: String) {
+        callback?.onResolveCall(callId, resultJson)
+    }
+
+    @JvmStatic
+    fun dispatchHapticPulse(durationMs: Int, amplitude: Int) {
+        callback?.onHapticPulse(durationMs, amplitude)
+    }
+
+    @JvmStatic
+    fun dispatchGameStopped(reason: String) {
+        callback?.onGameStopped(reason)
+    }
+
+    // --- Downcalls from Kotlin -> C++ (`libopenbros_jni.so`) ---
+
+    @JvmStatic
+    external fun nativeInitSurface(
+        surface: Surface,
+        width: Int,
+        height: Int,
+        uiScale: Float,
+        fpsCap: Int,
+        installDir: String,
+        userDocsDir: String,
+        recompCacheDir: String
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeResizeSurface(width: Int, height: Int)
+
+    @JvmStatic
+    external fun nativeDestroySurface()
+
+    @JvmStatic
+    external fun nativeReadCouiAsset(virtualPath: String): ByteArray?
+
+    @JvmStatic
+    external fun nativeOnCoherentCall(callId: Int, name: String, argsJson: String)
+
+    @JvmStatic
+    external fun nativeSetAudioPaused(paused: Boolean)
+
+    @JvmStatic
+    external fun nativeUpdateRuntimeSettings(
+        fpsCap: Int,
+        hoverHoldMs: Int,
+        rightClickMode: Boolean,
+        masterVolume: Float
+    )
+
+    @JvmStatic
+    external fun nativeOnTouchEvent(
+        action: Int,
+        pointerId: Int,
+        physX: Float,
+        physY: Float,
+        timeMs: Long
+    )
+
+    @JvmStatic
+    external fun nativeOnKeyEvent(win32Vk: Int, down: Boolean)
+
+    @JvmStatic
+    external fun nativeOnCharEvent(codepoint: Int)
+
+    @JvmStatic
+    external fun nativeOnMouseMove(physX: Float, physY: Float)
+
+    @JvmStatic
+    external fun nativeOnMouseButton(button: Int, down: Boolean, physX: Float, physY: Float)
+
+    @JvmStatic
+    external fun nativeOnMouseWheel(delta: Int, physX: Float, physY: Float)
+
+    @JvmStatic
+    external fun nativeSetHiddenMods(hiddenPaths: Array<String>)
+
+    @JvmStatic
+    external fun nativeInspectSave(path: String): String
+
+    @JvmStatic
+    external fun nativeScanModControls(installDir: String): String
+
+    @JvmStatic
+    external fun nativeGetSmapsSummary(): String
+}

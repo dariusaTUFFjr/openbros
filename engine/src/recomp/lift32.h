@@ -1,0 +1,81 @@
+// PE32 (32-bit x86) -> LLVM 18 IR -> ELF object translator (adapted from OpenWSE2 `lift_r1.h`).
+//
+// Every translated function has the uniform ABI `void obs_fn_<va>(obs::recomp::CpuState*)` and
+// routes all guest memory operations through `CpuState::arena_base` (`ADD Xd, Xbase, Waddr, UXTW`).
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "discover32.h"
+
+namespace obs::recomp {
+
+struct TranslateTimings {
+    double lift_ms = 0.0;
+    double optimize_ms = 0.0;
+    double codegen_ms = 0.0;
+    std::size_t object_bytes = 0;
+};
+
+struct CodeTarget {
+    std::string triple;
+    std::string cpu;
+    std::string features;
+};
+
+CodeTarget portable_android_target();
+void set_code_target(const CodeTarget& target);
+
+// Links ELF objects into an import-free shared object using embedded LLD (`ld.lld -shared -z defs`).
+bool link_shared_object(const std::vector<std::string>& objects, const std::string& output,
+                        std::string* log = nullptr);
+
+struct ImageInfo32 {
+    std::uint32_t base = 0U;
+    std::uint32_t iat_begin = 0U;
+    std::uint32_t iat_end = 0U;
+    bool fast_nan = false;  // false for bit-exact differential tests; true optional for release
+};
+
+struct LiftReport32 {
+    std::size_t attempted = 0U;
+    std::size_t lifted = 0U;
+    std::size_t traps = 0U;
+    std::map<std::string, std::size_t> unsupported;
+    std::map<std::string, std::size_t> gated;
+};
+
+class Pe32Translator {
+public:
+    explicit Pe32Translator(const ImageInfo32& image);
+    ~Pe32Translator();
+    Pe32Translator(const Pe32Translator&) = delete;
+    Pe32Translator& operator=(const Pe32Translator&) = delete;
+
+    [[nodiscard]] const std::string& init_error() const noexcept;
+
+    void declare(const std::vector<std::uint32_t>& entries);
+    bool lift(const DFunction32& fn, std::string* why = nullptr);
+
+    bool emit_object(int opt_level, std::vector<char>& object, TranslateTimings* timings = nullptr,
+                     std::string* error = nullptr, std::string* ir_hash = nullptr);
+
+    [[nodiscard]] const LiftReport32& report() const noexcept;
+    void discard();
+    [[nodiscard]] double total_lift_ms() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+[[nodiscard]] std::string fn32_symbol(std::uint32_t va);
+
+}  // namespace obs::recomp

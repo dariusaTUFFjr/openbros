@@ -1,0 +1,38 @@
+# Build outputs and generated translation artifacts
+/build/
+build-*/
+engine/build/
+*.o
+*.obj
+*.so
+*.a
+*.exe
+*.dll
+*.pdb
+*.lib
+lifted_*.c
+lifted_*.ll
+
+# Local game data / analysis captures (never commit copyrighted game files)
+game_data/
+extracted/
+*.dat
+*.bin
+*.cnut
+*.brush
+*.apitrace
+*.rdc
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Android Gradle & NDK build outputs
+android/.gradle/
+android/local.properties
+android/app/.cxx/
+android/app/build/
+android/app/libs/*.aar
+android/.idea/
+*.iml

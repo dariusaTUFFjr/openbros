@@ -1,0 +1,350 @@
+// M8 Android Runtime, `CouiAssetArchive` (STORED + DEFLATE), Bidirectional Coherent JS <-> C++
+// `ArgumentsBinder` / `Binder::Read` (+0x44), and `GuestSession` Test Suite.
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "obs/audio/stereo_mixer.h"
+#include "obs/graphics/gles32_backend.h"
+#include "obs/platform/vfs.h"
+#include "obs/recomp/coherent_coui_loader.h"
+#include "obs/recomp/cpu_state.h"
+#include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_heap.h"
+#include "obs/recomp/guest_session.h"
+#include "obs/recomp/input_hub.h"
+#include "obs/recomp/runtime.h"
+#include "obs/recomp/shim_coherent_uigt.h"
+#include "obs/recomp/teb32.h"
+
+#if defined(OBS_HAS_ZLIB)
+#include <zlib.h>
+#endif
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+// Minimal single-entry ZIP writer supporting both STORED (method 0) and DEFLATE (method 8).
+std::vector<std::uint8_t> make_zip(const std::string& entry_name,
+                                   const std::string& payload,
+                                   bool deflate) {
+    std::vector<std::uint8_t> comp(payload.begin(), payload.end());
+    std::uint16_t method = 0U;
+#if defined(OBS_HAS_ZLIB)
+    if (deflate) {
+        method = 8U;
+        std::vector<std::uint8_t> zbuf(payload.size() + 64U);
+        z_stream zs{};
+        deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+        zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(payload.data()));
+        zs.avail_in = static_cast<uInt>(payload.size());
+        zs.next_out = zbuf.data();
+        zs.avail_out = static_cast<uInt>(zbuf.size());
+        ::deflate(&zs, Z_FINISH);
+        zbuf.resize(static_cast<std::size_t>(zs.total_out));
+        deflateEnd(&zs);
+        comp = std::move(zbuf);
+    }
+#else
+    (void)deflate;
+#endif
+
+    std::vector<std::uint8_t> out;
+    auto u16 = [&](std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+        out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto u32 = [&](std::uint32_t v) {
+        u16(static_cast<std::uint16_t>(v & 0xFFFFU));
+        u16(static_cast<std::uint16_t>((v >> 16U) & 0xFFFFU));
+    };
+
+    const std::uint32_t comp_sz = static_cast<std::uint32_t>(comp.size());
+    const std::uint32_t uncomp_sz = static_cast<std::uint32_t>(payload.size());
+    const std::uint16_t nlen = static_cast<std::uint16_t>(entry_name.size());
+
+    // Local file header
+    u32(0x04034B50U);
+    u16(20U);
+    u16(0U);
+    u16(method);
+    u16(0U);
+    u16(0U);
+    u32(0U);
+    u32(comp_sz);
+    u32(uncomp_sz);
+    u16(nlen);
+    u16(0U);
+    out.insert(out.end(), entry_name.begin(), entry_name.end());
+    out.insert(out.end(), comp.begin(), comp.end());
+
+    // Central directory header
+    const std::uint32_t cd_off = static_cast<std::uint32_t>(out.size());
+    u32(0x02014B50U);
+    u16(20U);
+    u16(20U);
+    u16(0U);
+    u16(method);
+    u16(0U);
+    u16(0U);
+    u32(0U);
+    u32(comp_sz);
+    u32(uncomp_sz);
+    u16(nlen);
+    u16(0U);
+    u16(0U);
+    u16(0U);
+    u16(0U);
+    u32(0U);
+    u32(0U);
+    out.insert(out.end(), entry_name.begin(), entry_name.end());
+    const std::uint32_t cd_sz = static_cast<std::uint32_t>(out.size()) - cd_off;
+
+    // EOCD
+    u32(0x06054B50U);
+    u16(0U);
+    u16(0U);
+    u16(1U);
+    u16(1U);
+    u32(cd_sz);
+    u32(cd_off);
+    u16(0U);
+    return out;
+}
+
+void write_bytes(const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+void test_coui_asset_archive() {
+    const auto root = std::filesystem::temp_directory_path() / "openbros_m8_coui_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "data", ec);
+
+    // Base game `data_001.dat` (DEFLATE when zlib enabled) + community mod `mod_ui_tweak.zip` (STORED).
+    write_bytes(root / "data" / "data_001.dat",
+                make_zip("ui/main.html", "<html><body>Base Battle Brothers UI</body></html>", true));
+    write_bytes(root / "data" / "mod_ui_tweak.zip",
+                make_zip("ui/main.html", "<html><body>Modded Battle Brothers UI</body></html>", false));
+
+    // 1. With mod enabled: mod wins over `data_001.dat`.
+    obs::platform::ModHideList hide;
+    obs::recomp::CouiAssetArchive arc;
+    CHECK(arc.mount(root, &hide));
+    CHECK(arc.archive_count() == 2U);
+
+    std::vector<std::uint8_t> out;
+    CHECK(arc.read_asset("coui://ui/main.html?v=2", out));
+    CHECK(std::string(out.begin(), out.end()) == "<html><body>Modded Battle Brothers UI</body></html>");
+
+    // 2. Path traversal must be rejected.
+    CHECK(!arc.read_asset("../secret.txt", out));
+
+    // 3. With `mod_ui_tweak.zip` hidden via `ModHideList`: falls back cleanly to `data_001.dat` (DEFLATE!).
+    hide.set_hidden("data/mod_ui_tweak.zip", true);
+    CHECK(arc.mount(root, &hide));
+    CHECK(arc.archive_count() == 1U);
+    CHECK(arc.read_asset("ui\\MAIN.HTML", out));
+    CHECK(std::string(out.begin(), out.end()) == "<html><body>Base Battle Brothers UI</body></html>");
+
+    // 4. Loose file override under `data/` takes top priority.
+    const std::string loose = "<html><body>Loose Override</body></html>";
+    write_bytes(root / "data" / "ui" / "main.html",
+                std::vector<std::uint8_t>(loose.begin(), loose.end()));
+    CHECK(arc.read_asset("coui://ui/main.html", out));
+    CHECK(std::string(out.begin(), out.end()) == loose);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void test_coherent_bidirectional_js_call_marshaling() {
+    // 1. Verify JSON array argument parser.
+    const auto args = obs::recomp::shim::CoherentUigtShim::parse_json_args(
+        "[\"MainMenuScreen\", \"main_menu.html\", 42, true, null, {\"k\":1}]");
+    CHECK(args.size() == 6U);
+    CHECK(args[0].str == "MainMenuScreen");
+    CHECK(args[1].str == "main_menu.html");
+    CHECK(args[2].num == 42.0);
+    CHECK(args[3].boolean == true);
+    CHECK(args[4].kind == obs::recomp::shim::CoherentUigtShim::ParsedJsonArg::Kind::null_v);
+    CHECK(args[5].str == "{\"k\":1}");
+
+    // 2. Verify guest `ArgumentsBinder` (+0x04/+0x08/+0x0C/+0x10/+0x14) + `Binder::Read` (+0x44)
+    //    inside a live `UISystem::Advance()` (+0x18) drain!
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+
+    obs::recomp::shim::CoherentUigtShim coherent(rt, heap);
+    int resolved_id = -1;
+    std::string resolved_json;
+    coherent.on_resolve_call = [&](int id, const std::string& json) {
+        resolved_id = id;
+        resolved_json = json;
+    };
+
+    // Fake guest `IEventHandler::Invoke(ArgumentsBinder* ab)` translated function!
+    static obs::recomp::GuestArena* g_arena = nullptr;
+    static obs::recomp::Runtime* g_rt = nullptr;
+    static obs::recomp::GuestHeap* g_heap = nullptr;
+    static std::string g_arg0;
+    static std::string g_arg1;
+    static std::uint32_t g_has_err = 99U;
+    g_arena = &arena;
+    g_rt = &rt;
+    g_heap = &heap;
+    g_arg0.clear();
+    g_arg1.clear();
+    g_has_err = 99U;
+
+    auto fake_invoke_fn = +[](obs::recomp::CpuState* s) {
+        const std::uint32_t ab_va = g_rt->stack_arg32(*s, 0U);
+        const std::uint32_t ab_vtbl = g_arena->read<std::uint32_t>(ab_va);
+
+        auto call_vt = [&](std::uint32_t obj, std::uint32_t off, std::initializer_list<std::uint32_t> a) {
+            const std::uint32_t vt = g_arena->read<std::uint32_t>(obj);
+            const std::uint32_t fn = g_arena->read<std::uint32_t>(vt + off);
+            for (auto it = a.end(); it != a.begin();) {
+                --it;
+                s->gpr[4] -= 4U;
+                g_arena->write<std::uint32_t>(s->gpr[4], *it);
+            }
+            s->gpr[4] -= 4U;
+            g_arena->write<std::uint32_t>(s->gpr[4], 0x0040DEADU);
+            s->gpr[1] = obj;
+            g_rt->hooks()->dispatch(s, fn);
+            return s->gpr[0];
+        };
+
+        const std::uint32_t p_ptr = g_heap->alloc(8U, true);
+        const std::uint32_t p_len = p_ptr + 4U;
+
+        // Read arg 0 (`MainMenuScreen`) via ArgumentsBinder+0x04 -> Binder+0x44
+        const std::uint32_t b0 = call_vt(ab_va, 0x04U, {0U});
+        call_vt(b0, 0x44U, {p_ptr, p_len});
+        g_arg0 = g_arena->read_cstr(g_arena->read<std::uint32_t>(p_ptr));
+
+        // Read arg 1 (`main_menu_screen.html`) via ArgumentsBinder+0x04 -> Binder+0x44
+        const std::uint32_t b1 = call_vt(ab_va, 0x04U, {1U});
+        call_vt(b1, 0x44U, {p_ptr, p_len});
+        g_arg1 = g_arena->read_cstr(g_arena->read<std::uint32_t>(p_ptr));
+
+        // Check HasError (+0x14)
+        g_has_err = call_vt(ab_va, 0x14U, {});
+
+        // Write return value via ResultBegin (+0x0C) -> Binder::Bind(const char*) (+0x14) -> ResultEnd (+0x10)
+        const std::uint32_t res_b = call_vt(ab_va, 0x0CU, {});
+        call_vt(res_b, 0x14U, {g_heap->alloc_cstr("registered_ok")});
+        (void)ab_vtbl;
+        call_vt(ab_va, 0x10U, {});
+
+        g_rt->return_from_import(*s, 4U);  // thiscall 1 arg
+    };
+
+    constexpr std::uint32_t kFakeInvokeVa = 0x0056E8C0U;
+    const obs::recomp::FnRow row{kFakeInvokeVa, 0U, fake_invoke_fn};
+    rt.add_table(&row, 1U);
+
+    // Create UISystem -> View -> BindCall("registerScreen", fake_handler)
+    const std::uint32_t iat = arena.alloc_region(0x1000U);
+    CHECK(coherent.bind_iat(iat, "InitializeUIGTSystem"));
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    rt.hooks()->import_call(&cpu, iat);
+    const std::uint32_t sys_va = cpu.gpr[0];
+    CHECK(sys_va != 0U);
+
+    // CreateView(+0x04)
+    const std::uint32_t sys_vtbl = arena.read<std::uint32_t>(sys_va);
+    const std::uint32_t create_view_fn = arena.read<std::uint32_t>(sys_vtbl + 0x04U);
+    for (std::uint32_t a : {0U, heap.alloc_cstr("coui://ui/main.html"), 0U}) {
+        cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a);
+    }
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, create_view_fn);
+    const std::uint32_t view_va = cpu.gpr[0];
+    CHECK(view_va != 0U);
+
+    // Allocate guest IEventHandler object pointing to vtable with +0x04 = kFakeInvokeVa
+    const std::uint32_t h_vtbl = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(h_vtbl + 0x04U, kFakeInvokeVa);
+    const std::uint32_t h_obj = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(h_obj, h_vtbl);
+
+    // View::BindCall(+0xBC)
+    const std::uint32_t view_vtbl = arena.read<std::uint32_t>(view_va);
+    const std::uint32_t bind_call_fn = arena.read<std::uint32_t>(view_vtbl + 0xBCU);
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], h_obj);
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], heap.alloc_cstr("registerScreen"));
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = view_va;
+    rt.hooks()->dispatch(&cpu, bind_call_fn);
+
+    // Enqueue JS call from WebView thread, then tick UISystem::Advance (+0x18)!
+    coherent.enqueue_js_call(7, "registerScreen", "[\"MainMenuScreen\",\"main_menu_screen.html\"]");
+    const std::uint32_t adv_fn = arena.read<std::uint32_t>(sys_vtbl + 0x18U);
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, adv_fn);
+
+    CHECK(g_arg0 == "MainMenuScreen");
+    CHECK(g_arg1 == "main_menu_screen.html");
+    CHECK(g_has_err == 0U);
+    CHECK(resolved_id == 7);
+    CHECK(resolved_json == "\"registered_ok\"");
+}
+
+void test_guest_session_clean_validation() {
+    obs::graphics::Gles32Backend gles;
+    obs::recomp::shim::InputHub input;
+    obs::audio::StereoMixer mixer;
+    obs::platform::ModHideList hide;
+    obs::recomp::GuestSession sess;
+    obs::recomp::GuestSessionConfig cfg{};
+    cfg.install_dir = (std::filesystem::temp_directory_path() / "openbros_missing_dir").string();
+    std::string err;
+    CHECK(!sess.prepare(cfg, gles, input, mixer, hide, {}, &err));
+    CHECK(err.find("Missing PE32 binary") != std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+    test_coui_asset_archive();
+    test_coherent_bidirectional_js_call_marshaling();
+    test_guest_session_clean_validation();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "m8_android_runtime_test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("m8_android_runtime_test: ALL PASSED\n");
+    return 0;
+}

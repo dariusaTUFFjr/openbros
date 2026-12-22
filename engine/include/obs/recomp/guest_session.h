@@ -1,0 +1,448 @@
+// Complete 3-Image Battle Brothers Guest Session Runtime (`obs::recomp::GuestSession`).
+//
+// Owns the 4 GiB `GuestArena`, `GuestHeap`, `Runtime`, PE32 images (`BattleBrothers.exe`,
+// `msvcp140.dll`, `vcruntime140.dll`), translated `.so` batches (`LoadedCode`), full IAT
+// closure (`Ucrt32Shim`, `Win32Shim`, `OpenGl32Shim`, `CoherentUigtShim`, `IrrKlangShim`),
+// and `CouiAssetArchive` (`data/*.dat` + enabled `data/*.zip`).
+//
+// Zero LLVM dependency: runs identically inside `libopenbros_jni.so` on ARM64 Android devices
+// (loading pre-translated `arm64-v8a` `.so` batches) and on Linux x86-64 hosts.
+
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <csetjmp>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "obs/audio/stereo_mixer.h"
+#include "obs/graphics/gles32_backend.h"
+#include "obs/platform/vfs.h"
+#include "obs/recomp/code_loader.h"
+#include "obs/recomp/coherent_coui_loader.h"
+#include "obs/recomp/cpu_state.h"
+#include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_heap.h"
+#include "obs/recomp/input_hub.h"
+#include "obs/recomp/pe32_image.h"
+#include "obs/recomp/runtime.h"
+#include "obs/recomp/shim_coherent_uigt.h"
+#include "obs/recomp/shim_irrklang.h"
+#include "obs/recomp/shim_opengl32.h"
+#include "obs/recomp/shim_ucrt32.h"
+#include "obs/recomp/shim_win32.h"
+#include "obs/recomp/teb32.h"
+
+namespace obs::recomp {
+
+struct GuestSessionConfig {
+    std::string install_dir;       // Path containing `win32/BattleBrothers.exe` and `data/`
+    std::string user_docs_dir;     // Writable Battle Brothers Documents/saves/log directory
+    std::string recomp_cache_dir;  // Directory holding translated `batch_*.so` modules
+    bool auto_fire_registration_finished = false;
+};
+
+struct GuestSessionCallbacks {
+    std::function<void(const std::string& url)> on_load_url;
+    std::function<void(const std::string& name, const std::string& args_json)> on_trigger_event;
+    std::function<void(int call_id, const std::string& result_json)> on_resolve_call;
+    std::function<void(const shim::CombatHapticPulse& pulse)> on_haptic_pulse;
+    std::function<void(std::size_t frame_index)> on_after_swap_buffers;
+    std::function<void(const std::string& reason)> on_stop;
+};
+
+class GuestSession {
+public:
+    GuestSession() = default;
+    ~GuestSession() { stop_requested_.store(true, std::memory_order_release); }
+
+    GuestSession(const GuestSession&) = delete;
+    GuestSession& operator=(const GuestSession&) = delete;
+
+    // Initializes the 4 GiB `GuestArena`, mounts `CouiAssetArchive`, maps all 3 DRM-free PE32
+    // binaries, closes all external IAT imports (`UNBOUND == 0`), and `dlopen`s translated `.so`
+    // batches from `cfg.recomp_cache_dir`.
+    bool prepare(const GuestSessionConfig& cfg,
+                 obs::graphics::Gles32Backend& gles,
+                 shim::InputHub& input_hub,
+                 obs::audio::StereoMixer& mixer,
+                 obs::platform::ModHideList& hide_list,
+                 const GuestSessionCallbacks& cbs,
+                 std::string* error = nullptr) {
+        cfg_ = cfg;
+        cbs_ = cbs;
+        stop_requested_.store(false, std::memory_order_release);
+        presented_frames_.store(0U, std::memory_order_release);
+
+        // 1. Mount `coui://` + audio archive index (`data/*.dat` + enabled `data/*.zip`).
+        (void)coui_archive_.mount(cfg.install_dir, &hide_list);
+
+        // 2. Reserve 4 GiB GuestArena + heap + runtime + TEB/PEB.
+        if (!arena_.init()) {
+            if (error) *error = "GuestArena 4 GiB reservation failed";
+            return false;
+        }
+        heap_ = std::make_unique<GuestHeap>(arena_);
+        rt_ = std::make_unique<Runtime>(arena_);
+        proc_ = std::make_unique<teb32::ProcessEnv32>(arena_);
+
+        // 3. Load and rebase all 3 PE32 images (`BattleBrothers.exe`, `msvcp140.dll`, `vcruntime140.dll`).
+        struct Spec {
+            const char* rel_path;
+            const char* dll_key;
+            const char* tag;
+            std::uint32_t base;
+        };
+        const Spec specs[3] = {
+            {"win32/BattleBrothers.exe", "battlebrothers.exe", "bb", 0x00400000U},
+            {"win32/msvcp140.dll", "msvcp140.dll", "msvcp140", 0x10000000U},
+            {"win32/vcruntime140.dll", "vcruntime140.dll", "vcruntime140", 0x10100000U},
+        };
+
+        pes_.clear();
+        pes_.resize(3);
+        std::unordered_map<std::string, LoadedPe*> pe_by_dll;
+        for (std::size_t i = 0; i < 3U; ++i) {
+            auto& lp = pes_[i];
+            lp.dll_key = specs[i].dll_key;
+            lp.tag = specs[i].tag;
+            lp.base = specs[i].base;
+            std::vector<std::uint8_t> raw;
+            const std::filesystem::path p = std::filesystem::path(cfg.install_dir) / specs[i].rel_path;
+            if (!read_host_file(p, raw)) {
+                if (error) *error = "Missing PE32 binary: " + p.string();
+                return false;
+            }
+            std::string perr;
+            if (!parse_pe32(raw.data(), raw.size(), lp.img, &perr)) {
+                if (error) *error = "Invalid PE32 " + p.string() + ": " + perr;
+                return false;
+            }
+            if (!validate_unencrypted_pe32(raw.data(), raw.size(), lp.img, &perr)) {
+                if (error) *error = "DRM-protected or unsupported PE32 refused (" + p.string() + "): " + perr;
+                return false;
+            }
+            if (!map_pe32_image(raw.data(), raw.size(), lp.img, lp.base, lp.mapped, &perr)) {
+                if (error) *error = "Failed to map PE32 " + p.string() + ": " + perr;
+                return false;
+            }
+            if (!arena_.commit_range(lp.base, lp.mapped.size(), &perr)) {
+                if (error) *error = "GuestArena commit failed for " + lp.tag + ": " + perr;
+                return false;
+            }
+            std::memcpy(arena_.guest_ptr(lp.base), lp.mapped.data(), lp.mapped.size());
+            for (const auto& ex : lp.img.exports) {
+                if (ex.rva == 0U) continue;
+                const std::uint32_t va = lp.base + ex.rva;
+                if (!ex.name.empty()) lp.exports_by_name[ex.name] = va;
+                lp.exports_by_ord[ex.ordinal] = va;
+            }
+            pe_by_dll[lp.dll_key] = &lp;
+        }
+
+        // 4. Create main thread stack + TEB + PE `.tls` template.
+        constexpr std::uint32_t kStackSize = 2U * 1024U * 1024U;
+        const std::uint32_t stack_base = arena_.alloc_region(kStackSize);
+        if (stack_base == 0U) {
+            if (error) *error = "Failed to allocate guest main stack";
+            return false;
+        }
+        stack_top_ = stack_base + kStackSize - 0x100U;
+        if (!proc_->init(pes_[0].base) || !proc_->create_thread(stack_base + kStackSize, stack_base, main_thread_)) {
+            if (error) *error = "Failed to initialize guest TEB32";
+            return false;
+        }
+        for (const auto& lp : pes_) {
+            if (lp.img.dirs[9].rva != 0U) {
+                std::vector<GuestAddr> tls_cbs;
+                (void)proc_->attach_pe_tls(main_thread_.teb_va, lp.base + lp.img.dirs[9].rva, &tls_cbs);
+            }
+        }
+
+        // 5. Instantiate shims (GL ES 3.2, irrKlang -> StereoMixer, CoherentUIGT, Win32, UCRT).
+        gl_shim_ = std::make_unique<shim::OpenGl32Shim>(*rt_, *heap_, gles);
+        irrklang_ = std::make_unique<shim::IrrKlangShim>(*rt_, *heap_, mixer);
+        irrklang_->load_audio_file = [this](const std::string& path, std::vector<std::uint8_t>& out) {
+            return coui_archive_.read_asset(path, out);
+        };
+        irrklang_->on_haptic_pulse = cbs_.on_haptic_pulse;
+
+        coherent_ = std::make_unique<shim::CoherentUigtShim>(*rt_, *heap_);
+        coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
+        coherent_->on_load_url = cbs_.on_load_url;
+        coherent_->on_trigger_event = cbs_.on_trigger_event;
+        coherent_->on_resolve_call = cbs_.on_resolve_call;
+
+        shim::Win32Config wcfg{};
+        wcfg.install_host_dir = cfg.install_dir;
+        wcfg.user_docs_host_dir = cfg.user_docs_dir;
+        wcfg.display_width = gles.metrics().logical_width;
+        wcfg.display_height = gles.metrics().logical_height;
+        wcfg.main_image_base = pes_[0].base;
+
+        win32_ = std::make_unique<shim::Win32Shim>(*rt_, *heap_, *proc_, wcfg);
+        win32_->input_hub = &input_hub;
+        win32_->mod_hide_list = &hide_list;
+        win32_->module_bases["opengl32.dll"] = 0x70010000U;
+        win32_->module_bases["battlebrothers.exe"] = pes_[0].base;
+        win32_->module_bases["msvcp140.dll"] = pes_[1].base;
+        win32_->module_bases["vcruntime140.dll"] = pes_[2].base;
+        win32_->on_gl_get_proc = [this](const std::string& fn) { return gl_shim_->resolve_proc(fn); };
+        win32_->on_swap_buffers = [this, &gles]() {
+            const bool ok = gles.swap_buffers();
+            const std::size_t frame = presented_frames_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            if (cbs_.on_after_swap_buffers) cbs_.on_after_swap_buffers(frame);
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                trigger_stop("Stopped by host");
+            }
+            return ok;
+        };
+
+        ucrt_ = std::make_unique<shim::Ucrt32Shim>(*rt_, *heap_);
+        ucrt_->map_path = [this](const std::string& p) { return win32_->map_win32_path(p); };
+        ucrt_->on_spawn_thread = [this](GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out) {
+            return win32_->spawn_guest_thread(start_va, arg_va, tid_out);
+        };
+        ucrt_->on_exit = [this](int code) {
+            trigger_stop("Guest exited with code " + std::to_string(code));
+        };
+
+        // 6. Wire EVERY IAT import slot across all 3 binaries.
+        std::size_t unbound = 0U;
+        for (auto& lp : pes_) {
+            for (const auto& imp : lp.img.imports) {
+                const std::uint32_t slot_va = lp.base + imp.iat_rva;
+                const std::string dl = obs::platform::ascii_lower(imp.dll);
+                if (auto pit = pe_by_dll.find(dl); pit != pe_by_dll.end()) {
+                    LoadedPe* target_pe = pit->second;
+                    std::uint32_t target_va = 0U;
+                    if (imp.by_ordinal) {
+                        if (auto oit = target_pe->exports_by_ord.find(imp.ordinal);
+                            oit != target_pe->exports_by_ord.end()) {
+                            target_va = oit->second;
+                        }
+                    } else {
+                        if (auto nit = target_pe->exports_by_name.find(imp.name);
+                            nit != target_pe->exports_by_name.end()) {
+                            target_va = nit->second;
+                        }
+                    }
+                    if (target_va != 0U) {
+                        arena_.write<std::uint32_t>(slot_va, target_va);
+                        Runtime* rt_ptr = rt_.get();
+                        rt_->register_import(slot_va, [rt_ptr, target_va](CpuState& s, GuestArena&) {
+                            if (GuestFn fn = rt_ptr->find(target_va)) {
+                                s.eip = target_va;
+                                fn(&s);
+                            } else {
+                                std::fprintf(stderr, "OpenBros: missing cross-DLL target 0x%08x\n", target_va);
+                                std::abort();
+                            }
+                        }, /*patch_iat=*/false);
+                        continue;
+                    }
+                }
+                if (dl.rfind("api-ms-win-crt-", 0) == 0 || dl == "ucrtbase.dll") {
+                    if (ucrt_->bind(slot_va, imp.name)) continue;
+                } else if (dl == "coherentuigt.dll" && coherent_->bind_iat(slot_va, imp.name)) {
+                    continue;
+                } else if (dl == "irrklang.dll" && irrklang_->bind_iat(slot_va, imp.name)) {
+                    continue;
+                } else if (dl == "opengl32.dll" && gl_shim_->bind_iat(slot_va, imp.name)) {
+                    continue;
+                } else if (win32_->bind(slot_va, imp.dll, imp.name)) {
+                    continue;
+                }
+                ++unbound;
+            }
+        }
+        if (unbound != 0U) {
+            if (error) *error = "Unbound PE32 IAT imports: " + std::to_string(unbound);
+            return false;
+        }
+
+        // 7. Load pre-compiled `.so` batches from `cfg.recomp_cache_dir` (if directory exists).
+        if (!cfg.recomp_cache_dir.empty()) {
+            std::string load_err;
+            if (!load_cached_batches(cfg.recomp_cache_dir, &load_err)) {
+                if (error) *error = load_err;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Loads all `batch_<tag>_O<N>_<idx>.so` modules present in `cache_dir`.
+    bool load_cached_batches(const std::string& cache_dir, std::string* error = nullptr) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(cache_dir, ec) || ec) {
+            if (error) *error = "Recomp cache directory does not exist: " + cache_dir;
+            return false;
+        }
+        std::vector<std::filesystem::path> so_files;
+        for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || ec) continue;
+            const std::string fname = entry.path().filename().string();
+            if (fname.rfind("batch_", 0) == 0 && fname.size() > 3U &&
+                fname.compare(fname.size() - 3U, 3U, ".so") == 0) {
+                so_files.push_back(entry.path());
+            }
+        }
+        std::sort(so_files.begin(), so_files.end());
+        if (so_files.empty()) {
+            if (error) *error = "No pre-translated batch_*.so files found in " + cache_dir;
+            return false;
+        }
+        for (const auto& p : so_files) {
+            auto lc = std::make_unique<LoadedCode>();
+            std::string dl_err;
+            if (!lc->load_file(p.string(), &dl_err)) {
+                if (error) *error = dl_err;
+                return false;
+            }
+            const auto* tbl = static_cast<const FnRow*>(lc->symbol("obs_fn_table"));
+            const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
+            if (tbl != nullptr && cnt != nullptr) {
+                rt_->add_table(tbl, static_cast<std::size_t>(*cnt));
+            }
+            loaded_batches_.push_back(std::move(lc));
+        }
+        return rt_->function_count() > 0U;
+    }
+
+    // Executes `vcruntime140.dll` DllMain -> `msvcp140.dll` DllMain -> `BattleBrothers.exe` Entry
+    // synchronously on the calling thread (which owns the EGL/GLES 3.2 context).
+    bool run(std::string* stop_reason_out = nullptr) {
+        if (!rt_ || pes_.size() < 3U) return false;
+        const std::uint32_t main_ep = pes_[0].base + pes_[0].img.entry_rva;
+        if (rt_->find(main_ep) == nullptr) {
+            if (stop_reason_out) *stop_reason_out = "BattleBrothers.exe entry point not translated";
+            return false;
+        }
+
+        main_tid_ = std::this_thread::get_id();
+        stop_reason_.clear();
+
+        CpuState cpu{};
+        cpu.arena_base = arena_.base_address();
+        cpu.hooks = rt_->hooks();
+        cpu.teb = main_thread_.teb_va;
+        cpu.gpr[4] = stack_top_;
+
+        rt_->on_fault = [this](const Fault& f) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "Guest fault: %s at 0x%08x (eip=0x%08x) %s",
+                          fault_name(f.kind), f.va, f.eip, f.what.c_str());
+            trigger_stop(buf);
+        };
+
+        auto call_stdcall3 = [&](std::uint32_t fn_va, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
+            GuestFn fn = rt_->find(fn_va);
+            if (fn == nullptr) return;
+            cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a2);
+            cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a1);
+            cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a0);
+            cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+            cpu.eip = fn_va;
+            fn(&cpu);
+        };
+
+        jmp_armed_ = true;
+        if (setjmp(stop_jmp_) == 0) {
+            call_stdcall3(pes_[2].base + pes_[2].img.entry_rva, pes_[2].base, 1U, 0U);
+            call_stdcall3(pes_[1].base + pes_[1].img.entry_rva, pes_[1].base, 1U, 0U);
+            cpu.gpr[4] -= 4U;
+            arena_.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+            cpu.eip = main_ep;
+            rt_->find(main_ep)(&cpu);
+        }
+        jmp_armed_ = false;
+        if (stop_reason_out) *stop_reason_out = stop_reason_;
+        if (cbs_.on_stop && !stop_reason_.empty()) cbs_.on_stop(stop_reason_);
+        return true;
+    }
+
+    void request_stop() noexcept { stop_requested_.store(true, std::memory_order_release); }
+
+    bool read_coui_asset(std::string_view virtual_path, std::vector<std::uint8_t>& out) const {
+        return coui_archive_.read_asset(virtual_path, out);
+    }
+
+    void enqueue_js_call(int call_id, std::string name, std::string args_json) {
+        if (coherent_) coherent_->enqueue_js_call(call_id, std::move(name), std::move(args_json));
+    }
+
+    [[nodiscard]] std::size_t function_count() const noexcept { return rt_ ? rt_->function_count() : 0U; }
+    [[nodiscard]] std::size_t presented_frames() const noexcept { return presented_frames_.load(std::memory_order_acquire); }
+    [[nodiscard]] CouiAssetArchive& coui_archive() noexcept { return coui_archive_; }
+    [[nodiscard]] shim::CoherentUigtShim* coherent() noexcept { return coherent_.get(); }
+    [[nodiscard]] shim::IrrKlangShim* irrklang() noexcept { return irrklang_.get(); }
+    [[nodiscard]] shim::OpenGl32Shim* gl_shim() noexcept { return gl_shim_.get(); }
+    [[nodiscard]] shim::Win32Shim* win32() noexcept { return win32_.get(); }
+
+private:
+    struct LoadedPe {
+        std::string dll_key;
+        std::string tag;
+        std::uint32_t base = 0U;
+        Pe32Image img{};
+        std::vector<std::uint8_t> mapped;
+        std::unordered_map<std::string, std::uint32_t> exports_by_name;
+        std::unordered_map<std::uint16_t, std::uint32_t> exports_by_ord;
+    };
+
+    static bool read_host_file(const std::filesystem::path& path, std::vector<std::uint8_t>& out) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return false;
+        const auto sz = f.tellg();
+        if (sz <= 0) return false;
+        f.seekg(0, std::ios::beg);
+        out.resize(static_cast<std::size_t>(sz));
+        return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+    }
+
+    void trigger_stop(std::string reason) {
+        if (std::this_thread::get_id() == main_tid_ && jmp_armed_) {
+            stop_reason_ = std::move(reason);
+            std::longjmp(stop_jmp_, 1);
+        }
+    }
+
+    GuestSessionConfig cfg_{};
+    GuestSessionCallbacks cbs_{};
+    CouiAssetArchive coui_archive_;
+    GuestArena arena_;
+    std::unique_ptr<GuestHeap> heap_;
+    std::unique_ptr<Runtime> rt_;
+    std::unique_ptr<teb32::ProcessEnv32> proc_;
+    teb32::ThreadEnv32 main_thread_{};
+    std::uint32_t stack_top_ = 0U;
+    std::vector<LoadedPe> pes_;
+    std::vector<std::unique_ptr<LoadedCode>> loaded_batches_;
+
+    std::unique_ptr<shim::OpenGl32Shim> gl_shim_;
+    std::unique_ptr<shim::IrrKlangShim> irrklang_;
+    std::unique_ptr<shim::CoherentUigtShim> coherent_;
+    std::unique_ptr<shim::Win32Shim> win32_;
+    std::unique_ptr<shim::Ucrt32Shim> ucrt_;
+
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<std::size_t> presented_frames_{0U};
+    std::thread::id main_tid_{};
+    std::jmp_buf stop_jmp_{};
+    bool jmp_armed_ = false;
+    std::string stop_reason_;
+};
+
+}  // namespace obs::recomp

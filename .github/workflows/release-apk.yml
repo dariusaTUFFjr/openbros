@@ -1,0 +1,70 @@
+name: OpenBros Android Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build ARM64 Android APK (API 29+)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify host C++20 & Python gates before packaging
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri zlib1g-dev
+          CXX=clang++ cmake -S . -B build-host -DOPENBROS_BUILD_TESTS=ON -DOPENBROS_BUILD_HEADER_CHECKS=ON
+          cmake --build build-host -j"$(nproc)"
+          ctest --test-dir build-host --output-on-failure --no-tests=error
+          python3 tools/audit_bb_pe32.py --self-test
+          python3 tools/audit_bb_data.py --self-test
+          python3 tools/symbolize_perf.py --self-test
+
+      - name: Decode signing keystore (when configured)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.OPENBROS_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/openbros-release.jks"
+            echo "path=$RUNNER_TEMP/openbros-release.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Assemble ARM64 Release APK (including libopenbros_jni.so via NDK)
+        working-directory: android
+        env:
+          OPENBROS_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          OPENBROS_KEYSTORE_PASSWORD: ${{ secrets.OPENBROS_KEYSTORE_PASSWORD }}
+          OPENBROS_KEY_ALIAS: ${{ secrets.OPENBROS_KEY_ALIAS }}
+          OPENBROS_KEY_PASSWORD: ${{ secrets.OPENBROS_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Upload APK artifact
+        if: ${{ hashFiles('android/app/build/outputs/apk/release/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbros-arm64-release-apk
+          path: android/app/build/outputs/apk/release/*.apk

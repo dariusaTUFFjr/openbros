@@ -1,0 +1,4 @@
+LIBRARY corpus32_dll
+EXPORTS
+    dll_mix_cdecl
+    dll_scale_stdcall

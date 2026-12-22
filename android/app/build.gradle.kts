@@ -1,0 +1,121 @@
+import java.io.File
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+fun detectSdkSubdir(subdir: String): String? {
+    val sdkRoot = System.getenv("ANDROID_HOME")
+        ?: System.getenv("ANDROID_SDK_ROOT")
+        ?: return null
+    val dir = File(sdkRoot, subdir)
+    if (!dir.isDirectory) return null
+    return dir.listFiles()?.filter { it.isDirectory }?.map { it.name }?.maxOrNull()
+}
+
+val resolvedNdkVersion = providers.gradleProperty("openbros.ndkVersion").orNull
+    ?: detectSdkSubdir("ndk")
+val resolvedCmakeVersion = providers.gradleProperty("openbros.cmakeVersion").orNull
+    ?: detectSdkSubdir("cmake")
+
+android {
+    namespace = "org.openbros.android"
+    compileSdk = 35
+    if (resolvedNdkVersion != null) {
+        ndkVersion = resolvedNdkVersion
+    }
+
+    defaultConfig {
+        applicationId = "org.openbros.android"
+        minSdk = 29 // Android 10+ ARM64
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0-m7"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                targets += listOf("openbros_jni")
+                arguments += listOf(
+                    "-DANDROID_STL=c++_static",
+                    "-DANDROID_PLATFORM=android-29",
+                    "-DOPENBROS_BUILD_ANDROID_JNI=ON",
+                    "-DOPENBROS_BUILD_TESTS=OFF",
+                    "-DOPENBROS_BUILD_HEADER_CHECKS=OFF"
+                )
+            }
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("OPENBROS_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && File(ksPath).isFile) {
+                storeFile = File(ksPath)
+                storePassword = System.getenv("OPENBROS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("OPENBROS_KEY_ALIAS")
+                keyPassword = System.getenv("OPENBROS_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+        }
+        release {
+            isMinifyEnabled = false
+            val ksPath = System.getenv("OPENBROS_KEYSTORE_PATH")
+            signingConfig = if (!ksPath.isNullOrBlank() && File(ksPath).isFile) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("../../CMakeLists.txt")
+            if (resolvedCmakeVersion != null) {
+                version = resolvedCmakeVersion
+            }
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDirs("src/main/java", "src/main/kotlin", "../recomp/src/main/java")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    implementation(composeBom)
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.webkit:webkit:1.12.1")
+}

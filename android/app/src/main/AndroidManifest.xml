@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:label="OpenBros"
+        android:supportsRtl="true">
+
+        <activity
+            android:name=".OpenBrosLauncherActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Isolated :recomp process so the 4 GiB GuestArena and native GLES 3.2 context
+             stay cleanly separated from the Jetpack Compose launcher process. -->
+        <activity
+            android:name=".RecompGameActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+            android:exported="false"
+            android:process=":recomp"
+            android:screenOrientation="sensorLandscape" />
+
+        <!-- Keeps the :recomp process alive across brief app switches so Android does not
+             immediately evict the 4 GiB GuestArena. -->
+        <service
+            android:name=".GameKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":recomp" />
+
+        <!-- Keeps on-device LLVM 18 translation running with progress notification & wake lock. -->
+        <service
+            android:name=".PrepForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse" />
+    </application>
+</manifest>

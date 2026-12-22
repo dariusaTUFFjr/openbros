@@ -1,0 +1,1420 @@
+// 32-bit Win32 OS shims for OpenBros M2 (`KERNEL32`, `USER32`, `GDI32`, `ADVAPI32`, `SHELL32`,
+// `SHLWAPI`, `WINMM`, `VERSION`, `dbghelp`, offline `steam_api`, plus M2 headless milestone hooks
+// for `OPENGL32`, `CoherentUIGT`, and `irrKlang`).
+//
+// All Win32 APIs use exact x86-32 `stdcall` stack cleanup counts and access guest memory
+// exclusively via `GuestArena` (`arena_base` + `UXTW`).
+
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "obs/platform/vfs.h"
+#include "obs/recomp/cpu_state.h"
+#include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_heap.h"
+#include "obs/recomp/input_hub.h"
+#include "obs/recomp/runtime.h"
+#include "obs/recomp/seh32.h"
+#include "obs/recomp/teb32.h"
+
+namespace obs::recomp::shim {
+
+struct Win32Config {
+    std::string install_host_dir;   // Host path backing `C:\BattleBrothers`
+    std::string user_docs_host_dir; // Host path backing `C:\Users\Player\Documents`
+    std::uint32_t display_width = 1920U;
+    std::uint32_t display_height = 1080U;
+    std::uint32_t main_image_base = 0x00400000U;
+    bool trace_imports = false;
+};
+
+class Win32Shim {
+public:
+    Win32Shim(Runtime& rt, GuestHeap& heap, teb32::ProcessEnv32& proc_env, Win32Config cfg)
+        : rt_(rt), arena_(rt.arena()), heap_(heap), proc_(proc_env), cfg_(std::move(cfg)) {
+        cur_dir_ = "C:\\BattleBrothers\\win32";
+        if (!cfg_.user_docs_host_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(cfg_.user_docs_host_dir + "/Battle Brothers/savegames", ec);
+        }
+        build_install_index();
+        start_time_ = std::chrono::steady_clock::now();
+    }
+
+    ~Win32Shim() {
+        shutting_down_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            for (auto& [_, ev] : events_) {
+                std::lock_guard<std::mutex> el(ev->mu);
+                ev->signaled = true;
+                ev->cv.notify_all();
+            }
+        }
+        for (auto& t : worker_threads_) {
+            if (t.joinable()) t.detach();
+        }
+        for (auto& [_, f] : open_files_) {
+            if (f.fp != nullptr) std::fclose(f.fp);
+        }
+    }
+
+    // Spawns a real host `std::thread` running a 32-bit `__stdcall` guest thread proc
+    // (`unsigned __stdcall proc(void* arg)`), with its own 512 KiB guest stack, TEB, and PE `.tls`.
+    std::uint32_t spawn_guest_thread(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out = nullptr) {
+        obs::recomp::GuestFn fn = rt_.find(start_va);
+        if (fn == nullptr) return 0U;
+        const GuestAddr stack_base = arena_.alloc_region(512U * 1024U);
+        if (stack_base == 0U) return 0U;
+        const GuestAddr stack_top = stack_base + 512U * 1024U - 0x1000U;
+        teb32::ThreadEnv32 tenv{};
+        if (!proc_.create_thread(stack_top, stack_base, tenv) || !proc_.init_thread_pe_tls(tenv.teb_va)) {
+            return 0U;
+        }
+        if (tid_out != nullptr) *tid_out = tenv.tid;
+        const std::uint32_t h = next_handle_.fetch_add(1U);
+        auto done_ev = std::make_shared<EventObj>();
+        done_ev->manual_reset = true;
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            events_[h] = done_ev;
+            worker_threads_.emplace_back([this, fn, start_va, arg_va, stack_top, teb_va = tenv.teb_va, done_ev]() {
+                CpuState tcpu{};
+                tcpu.arena_base = arena_.base_address();
+                tcpu.hooks = rt_.hooks();
+                tcpu.teb = teb_va;
+                tcpu.gpr[4] = stack_top;
+                tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], arg_va);
+                tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], 0x0040DEADU);
+                tcpu.eip = start_va;
+                fn(&tcpu);
+                std::lock_guard<std::mutex> el(done_ev->mu);
+                done_ev->signaled = true;
+                done_ev->cv.notify_all();
+            });
+        }
+        return h;
+    }
+
+    // Optional milestone callback fired when `wglCreateContext` is reached (M2 headless exit gate).
+    std::function<void()> on_wgl_create_context;
+    // Optional SwapBuffers hook wired to `obs::graphics::Gles32Backend::swap_buffers()` in M3+.
+    std::function<bool()> on_swap_buffers;
+    // Optional OpenGL proc resolver fallback for `GetProcAddress(opengl32, name)`.
+    std::function<std::uint32_t(const std::string&)> on_gl_get_proc;
+    // Optional unified input hub (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`).
+    InputHub* input_hub = nullptr;
+    // Optional non-destructive mod hide-list filtering disabled `data/*.zip` archives from PhysFS.
+    const obs::platform::ModHideList* mod_hide_list = nullptr;
+    // Track loaded module bases (`name_lower -> base_va`) for GetModuleHandleA/W & GetProcAddress.
+    std::unordered_map<std::string, std::uint32_t> module_bases;
+    std::unordered_map<std::string, std::uint32_t> dynamic_exports;
+    std::vector<std::string> opened_files_log;
+    std::size_t wgl_create_count = 0U;
+    std::size_t create_window_count = 0U;
+
+    // Updates logical display dimensions dynamically on device resize / aspect-ratio change.
+    void set_logical_display(std::uint32_t width, std::uint32_t height) noexcept {
+        cfg_.display_width = width;
+        cfg_.display_height = height;
+    }
+
+    // Translates a Win32 path (relative or `C:\...`) to a host filesystem path (case-insensitive on Linux).
+    std::string map_win32_path(const std::string& raw) const {
+        std::string p = raw;
+        for (char& c : p) {
+            if (c == '\\') c = '/';
+        }
+        // Strip leading `//?/` extended path prefix if present.
+        if (p.rfind("//?/", 0) == 0) p = p.substr(4U);
+
+        // Make relative paths absolute against `cur_dir_`.
+        const bool has_drive = p.size() >= 2U && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':';
+        if (!has_drive) {
+            std::string base = cur_dir_;
+            for (char& c : base) if (c == '\\') c = '/';
+            if (!p.empty() && p[0] == '/') p = "C:" + p;
+            else p = base + "/" + p;
+        }
+
+        // Collapse `.` and `..` segments cleanly.
+        std::vector<std::string> parts;
+        std::string drive = p.size() >= 2U ? p.substr(0, 2) : "C:";
+        std::size_t pos = p.size() >= 2U && p[1] == ':' ? 2U : 0U;
+        while (pos < p.size()) {
+            while (pos < p.size() && p[pos] == '/') ++pos;
+            const std::size_t next = p.find('/', pos);
+            const std::string seg = p.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+            pos = next == std::string::npos ? p.size() : next + 1U;
+            if (seg.empty() || seg == ".") continue;
+            if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(seg);
+            }
+        }
+
+        auto lower_str = [](std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+
+        std::string host_root;
+        std::size_t start_idx = 0U;
+        if (!parts.empty() && lower_str(parts[0]) == "battlebrothers") {
+            host_root = cfg_.install_host_dir;
+            start_idx = 1U;
+        } else if (parts.size() >= 3U && lower_str(parts[0]) == "users" &&
+                   lower_str(parts[2]) == "documents") {
+            host_root = cfg_.user_docs_host_dir;
+            start_idx = 3U;
+        } else {
+            // Fallback: treat relative to install dir.
+            host_root = cfg_.install_host_dir;
+            start_idx = 0U;
+        }
+
+        // O(1) in-RAM lookup for read-only `install_host_dir` (eliminates thousands of slow
+        // filesystem/9p probes when PhysFS checks loose `data/scripts/*` paths before `.dat` archives).
+        if (host_root == cfg_.install_host_dir && install_indexed_) {
+            std::string rel_key;
+            for (std::size_t i = start_idx; i < parts.size(); ++i) {
+                if (!rel_key.empty()) rel_key.push_back('/');
+                rel_key += lower_str(parts[i]);
+            }
+            if (rel_key.empty()) return cfg_.install_host_dir;
+            auto it = install_index_.find(rel_key);
+            if (it != install_index_.end()) {
+                return it->second.host_path;
+            }
+            // Known absent inside read-only install tree -> return synthetic non-existent marker.
+            return std::string("\x01missing/") + rel_key;
+        }
+
+        // Resolve each component case-insensitively on POSIX hosts.
+        std::filesystem::path cur = host_root;
+        for (std::size_t i = start_idx; i < parts.size(); ++i) {
+            const std::filesystem::path direct = cur / parts[i];
+            std::error_code ec;
+            if (std::filesystem::exists(direct, ec)) {
+                cur = direct;
+                continue;
+            }
+            const std::string want = lower_str(parts[i]);
+            bool matched = false;
+            if (std::filesystem::is_directory(cur, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
+                    if (lower_str(entry.path().filename().string()) == want) {
+                        cur = entry.path();
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                cur = direct;
+                for (std::size_t j = i + 1U; j < parts.size(); ++j) cur /= parts[j];
+                break;
+            }
+        }
+        return cur.string();
+    }
+
+    bool bind(std::uint32_t slot_va, const std::string& dll_raw, const std::string& name) {
+        std::string dll = dll_raw;
+        for (char& c : dll) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        auto reg_std = [&](std::uint32_t argc, std::function<std::uint32_t(CpuState&)> fn) {
+            rt_.register_import(slot_va, [this, argc, fn = std::move(fn), name](CpuState& s, GuestArena&) {
+                if (cfg_.trace_imports) {
+                    std::fprintf(stderr, "[imp] %s\n", name.c_str());
+                }
+                s.gpr[0] = fn(s);
+                rt_.return_from_import(s, argc * 4U);
+            });
+            return true;
+        };
+        auto reg_void_std = [&](std::uint32_t argc, std::function<void(CpuState&)> fn) {
+            rt_.register_import(slot_va, [this, argc, fn = std::move(fn), name](CpuState& s, GuestArena&) {
+                if (cfg_.trace_imports) {
+                    std::fprintf(stderr, "[imp] %s\n", name.c_str());
+                }
+                fn(s);
+                rt_.return_from_import(s, argc * 4U);
+            });
+            return true;
+        };
+
+        // --- KERNEL32.dll ---
+        if (dll == "kernel32.dll") {
+            if (name == "GetLastError") return reg_std(0, [this](CpuState& s) { return proc_.get_last_error(s.teb); });
+            if (name == "SetLastError") return reg_void_std(1, [this](CpuState& s) { proc_.set_last_error(s.teb, rt_.stack_arg32(s, 0U)); });
+            if (name == "GetCurrentProcessId") return reg_std(0, [](CpuState&) { return 0x1000U; });
+            if (name == "GetCurrentThreadId") return reg_std(0, [this](CpuState& s) {
+                return s.teb != 0U ? arena_.read<std::uint32_t>(s.teb + teb32::tebo::client_tid) : 1U;
+            });
+            if (name == "GetCurrentProcess") return reg_std(0, [](CpuState&) { return 0xFFFFFFFFU; });
+            if (name == "GetCurrentThread") return reg_std(0, [](CpuState&) { return 0xFFFFFFFEU; });
+            if (name == "IsDebuggerPresent") return reg_std(0, [](CpuState&) { return 0U; });
+            if (name == "IsProcessorFeaturePresent") return reg_std(1, [this](CpuState& s) {
+                const std::uint32_t f = rt_.stack_arg32(s, 0U);
+                // Advertise SSE (6), SSE2 (10), SSE3 (13), CMPXCHG8B (4), RDTSC (8), FastFail (23)
+                return (f == 4U || f == 6U || f == 8U || f == 10U || f == 13U || f == 23U) ? 1U : 0U;
+            });
+            if (name == "EncodePointer" || name == "DecodePointer") {
+                return reg_std(1, [this](CpuState& s) { return rt_.stack_arg32(s, 0U) ^ 0xA5A55A5AU; });
+            }
+            if (name == "TlsAlloc") return reg_std(0, [this](CpuState&) { return proc_.tls_alloc(); });
+            if (name == "TlsFree") return reg_std(1, [this](CpuState& s) { return proc_.tls_free(rt_.stack_arg32(s, 0U)) ? 1U : 0U; });
+            if (name == "TlsGetValue") return reg_std(1, [this](CpuState& s) {
+                proc_.set_last_error(s.teb, 0U);
+                return proc_.tls_get(s.teb, rt_.stack_arg32(s, 0U));
+            });
+            if (name == "TlsSetValue") return reg_std(2, [this](CpuState& s) {
+                return proc_.tls_set(s.teb, rt_.stack_arg32(s, 0U), rt_.stack_arg32(s, 1U)) ? 1U : 0U;
+            });
+            if (name == "QueryPerformanceFrequency") return reg_std(1, [this](CpuState& s) {
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) arena_.write<std::int64_t>(out, 10000000LL);
+                return 1U;
+            });
+            if (name == "QueryPerformanceCounter") return reg_std(1, [this](CpuState& s) {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start_time_).count();
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) arena_.write<std::int64_t>(out, ns / 100LL);
+                return 1U;
+            });
+            if (name == "GetTickCount") return reg_std(0, [this](CpuState&) {
+                return static_cast<std::uint32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start_time_).count());
+            });
+            if (name == "GetSystemTimeAsFileTime") return reg_void_std(1, [this](CpuState& s) {
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) arena_.write<std::uint64_t>(out, 134000000000000000ULL);
+            });
+            if (name == "FileTimeToSystemTime" || name == "SystemTimeToTzSpecificLocalTime") {
+                return reg_std(name == "FileTimeToSystemTime" ? 2U : 3U, [this, name](CpuState& s) {
+                    const GuestAddr out = rt_.stack_arg32(s, name == "FileTimeToSystemTime" ? 1U : 2U);
+                    if (out != 0U) {
+                        std::memset(arena_.guest_ptr(out), 0, 16U);
+                        arena_.write<std::uint16_t>(out + 0, 2026U);
+                        arena_.write<std::uint16_t>(out + 2, 12U);
+                        arena_.write<std::uint16_t>(out + 6, 21U);
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "GetTimeZoneInformation") return reg_std(1, [this](CpuState& s) {
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) std::memset(arena_.guest_ptr(out), 0, 172U);
+                return 0U;
+            });
+            if (name == "Sleep") return reg_void_std(1, [this](CpuState& s) {
+                const std::uint32_t ms = rt_.stack_arg32(s, 0U);
+                if (ms > 0U && ms <= 50U) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            });
+            // Real thread-safe sync primitives (`CRITICAL_SECTION`, `Event`, `WaitForSingleObject`).
+            if (name == "InitializeCriticalSection" || name == "InitializeSListHead") {
+                return reg_void_std(1, [](CpuState&) {});
+            }
+            if (name == "EnterCriticalSection") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    get_cs(rt_.stack_arg32(s, 0U))->lock();
+                });
+            }
+            if (name == "LeaveCriticalSection") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    get_cs(rt_.stack_arg32(s, 0U))->unlock();
+                });
+            }
+            if (name == "DeleteCriticalSection") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    std::lock_guard<std::mutex> lock(sync_mu_);
+                    crit_sections_.erase(rt_.stack_arg32(s, 0U));
+                });
+            }
+            if (name == "InitializeCriticalSectionAndSpinCount") return reg_std(2, [](CpuState&) { return 1U; });
+            if (name == "TryEnterCriticalSection") {
+                return reg_std(1, [this](CpuState& s) {
+                    return get_cs(rt_.stack_arg32(s, 0U))->try_lock() ? 1U : 0U;
+                });
+            }
+            if (name == "InterlockedFlushSList") return reg_std(1, [](CpuState&) { return 0U; });
+            if (name == "InterlockedPushEntrySList") return reg_std(2, [](CpuState&) { return 0U; });
+            if (name == "CreateEventA" || name == "CreateEventW") {
+                return reg_std(4, [this](CpuState& s) {
+                    auto ev = std::make_shared<EventObj>();
+                    ev->manual_reset = rt_.stack_arg32(s, 1U) != 0U;
+                    ev->signaled = rt_.stack_arg32(s, 2U) != 0U;
+                    const std::uint32_t h = next_handle_.fetch_add(1U);
+                    std::lock_guard<std::mutex> lock(sync_mu_);
+                    events_[h] = std::move(ev);
+                    return h;
+                });
+            }
+            if (name == "CreateMutexA") return reg_std(3, [this](CpuState&) { return next_handle_.fetch_add(1U); });
+            if (name == "SetEvent") {
+                return reg_std(1, [this](CpuState& s) {
+                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) {
+                        std::lock_guard<std::mutex> el(ev->mu);
+                        ev->signaled = true;
+                        ev->cv.notify_all();
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "ResetEvent") {
+                return reg_std(1, [this](CpuState& s) {
+                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) {
+                        std::lock_guard<std::mutex> el(ev->mu);
+                        ev->signaled = false;
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "ReleaseMutex") return reg_std(1, [](CpuState&) { return 1U; });
+            if (name == "WaitForSingleObject" || name == "WaitForSingleObjectEx") {
+                return reg_std(name == "WaitForSingleObject" ? 2U : 3U, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const std::uint32_t ms = rt_.stack_arg32(s, 1U);
+                    if (auto ev = find_event(h)) {
+                        std::unique_lock<std::mutex> el(ev->mu);
+                        auto pred = [&]() { return ev->signaled || shutting_down_.load(); };
+                        bool ok = true;
+                        if (ms == 0xFFFFFFFFU) {
+                            ev->cv.wait(el, pred);
+                        } else {
+                            ok = ev->cv.wait_for(el, std::chrono::milliseconds(ms), pred);
+                        }
+                        if (!ok) return 0x00000102U;  // WAIT_TIMEOUT
+                        if (!ev->manual_reset) ev->signaled = false;
+                    }
+                    return 0U;  // WAIT_OBJECT_0
+                });
+            }
+            if (name == "WaitForMultipleObjects") {
+                return reg_std(4, [this](CpuState& s) {
+                    const std::uint32_t count = std::min<std::uint32_t>(rt_.stack_arg32(s, 0U), 64U);
+                    const GuestAddr handles_va = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t ms = rt_.stack_arg32(s, 3U);
+                    std::vector<std::shared_ptr<EventObj>> evs;
+                    evs.reserve(count);
+                    for (std::uint32_t i = 0; i < count && handles_va != 0U; ++i) {
+                        evs.push_back(find_event(arena_.read<std::uint32_t>(handles_va + i * 4U)));
+                    }
+                    const auto deadline = (ms == 0xFFFFFFFFU)
+                                              ? std::chrono::steady_clock::time_point::max()
+                                              : std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                    while (!shutting_down_.load()) {
+                        for (std::uint32_t i = 0; i < count; ++i) {
+                            if (!evs[i]) continue;
+                            std::lock_guard<std::mutex> el(evs[i]->mu);
+                            if (evs[i]->signaled) {
+                                if (!evs[i]->manual_reset) evs[i]->signaled = false;
+                                return i;  // WAIT_OBJECT_0 + i
+                            }
+                        }
+                        if (std::chrono::steady_clock::now() >= deadline) return 0x00000102U;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    return 0U;
+                });
+            }
+            if (name == "CloseHandle") return reg_std(1, [this](CpuState& s) {
+                const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                auto it = open_files_.find(h);
+                if (it != open_files_.end()) {
+                    if (it->second.fp != nullptr) std::fclose(it->second.fp);
+                    open_files_.erase(it);
+                }
+                return 1U;
+            });
+
+            // Filesystem (backed by real host files so PhysFS mounts `data_001.dat` and DLCs!)
+            if (name == "CreateFileA" || name == "CreateFileW") {
+                return reg_std(7, [this, name](CpuState& s) {
+                    const std::string raw = name == "CreateFileW"
+                                                ? read_wstr(rt_.stack_arg32(s, 0U))
+                                                : arena_.read_cstr(rt_.stack_arg32(s, 0U));
+                    const std::uint32_t access = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t disp = rt_.stack_arg32(s, 4U);
+                    const std::string host = map_win32_path(raw);
+                    if (!host.empty() && host[0] == '\x01') {
+                        proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
+                        return 0xFFFFFFFFU;
+                    }
+                    if (mod_hide_list != nullptr &&
+                        (mod_hide_list->is_hidden_path(raw) || mod_hide_list->is_hidden_path(host))) {
+                        proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
+                        return 0xFFFFFFFFU;
+                    }
+                    const bool want_write = (access & 0x40000000U) != 0U;
+                    const char* mode = "rb";
+                    if (want_write) {
+                        if (disp == 2U || disp == 1U || disp == 5U) mode = "w+b";
+                        else mode = std::filesystem::exists(host) ? "r+b" : "w+b";
+                    }
+                    std::FILE* fp = std::fopen(host.c_str(), mode);
+                    if (fp != nullptr && want_write) {
+                        std::setvbuf(fp, nullptr, _IONBF, 0);
+                    }
+                    if (cfg_.trace_imports) {
+                        std::fprintf(stderr, "  -> CreateFile('%s' -> '%s', mode=%s) = %s\n",
+                                     raw.c_str(), host.c_str(), mode, fp ? "OK" : "FAIL");
+                    }
+                    if (fp == nullptr) {
+                        proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
+                        return 0xFFFFFFFFU;
+                    }
+                    const std::uint32_t h = next_handle_++;
+                    open_files_[h] = {fp, host};
+                    opened_files_log.push_back(host);
+                    proc_.set_last_error(s.teb, 0U);
+                    return h;
+                });
+            }
+            if (name == "ReadFile") {
+                return reg_std(5, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const GuestAddr buf = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t n = rt_.stack_arg32(s, 2U);
+                    const GuestAddr out_n = rt_.stack_arg32(s, 3U);
+                    auto it = open_files_.find(h);
+                    if (it == open_files_.end() || it->second.fp == nullptr || buf == 0U) return 0U;
+                    const std::size_t got = std::fread(arena_.guest_ptr(buf), 1U, n, it->second.fp);
+                    if (out_n != 0U) arena_.write<std::uint32_t>(out_n, static_cast<std::uint32_t>(got));
+                    return 1U;
+                });
+            }
+            if (name == "WriteFile") {
+                return reg_std(5, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const GuestAddr buf = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t n = rt_.stack_arg32(s, 2U);
+                    const GuestAddr out_n = rt_.stack_arg32(s, 3U);
+                    auto it = open_files_.find(h);
+                    if (it == open_files_.end() || it->second.fp == nullptr || buf == 0U) return 0U;
+                    const std::size_t put = std::fwrite(arena_.guest_ptr(buf), 1U, n, it->second.fp);
+                    if (out_n != 0U) arena_.write<std::uint32_t>(out_n, static_cast<std::uint32_t>(put));
+                    return 1U;
+                });
+            }
+            if (name == "SetFilePointer") {
+                return reg_std(4, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const std::int32_t dist_lo = static_cast<std::int32_t>(rt_.stack_arg32(s, 1U));
+                    const GuestAddr dist_hi_ptr = rt_.stack_arg32(s, 2U);
+                    const std::uint32_t method = rt_.stack_arg32(s, 3U);
+                    auto it = open_files_.find(h);
+                    if (it == open_files_.end() || it->second.fp == nullptr) return 0xFFFFFFFFU;
+                    std::int64_t dist = dist_lo;
+                    if (dist_hi_ptr != 0U) {
+                        const std::int32_t hi = arena_.read<std::int32_t>(dist_hi_ptr);
+                        dist = (static_cast<std::int64_t>(hi) << 32) | static_cast<std::uint32_t>(dist_lo);
+                    }
+                    const int origin = method == 1U ? SEEK_CUR : (method == 2U ? SEEK_END : SEEK_SET);
+                    if (std::fseek(it->second.fp, static_cast<long>(dist), origin) != 0) return 0xFFFFFFFFU;
+                    const long pos = std::ftell(it->second.fp);
+                    if (dist_hi_ptr != 0U) {
+                        arena_.write<std::int32_t>(dist_hi_ptr, static_cast<std::int32_t>((static_cast<std::uint64_t>(pos) >> 32U) & 0xFFFFFFFFULL));
+                    }
+                    return static_cast<std::uint32_t>(pos & 0xFFFFFFFFULL);
+                });
+            }
+            if (name == "SetFilePointerEx") {
+                return reg_std(4, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const std::int64_t dist = arena_.read<std::int64_t>(s.gpr[4] + 8U);
+                    const GuestAddr new_pos = rt_.stack_arg32(s, 3U);
+                    const std::uint32_t method = rt_.stack_arg32(s, 4U);
+                    auto it = open_files_.find(h);
+                    if (it == open_files_.end() || it->second.fp == nullptr) return 0U;
+                    const int origin = method == 1U ? SEEK_CUR : (method == 2U ? SEEK_END : SEEK_SET);
+                    if (std::fseek(it->second.fp, static_cast<long>(dist), origin) != 0) return 0U;
+                    if (new_pos != 0U) arena_.write<std::int64_t>(new_pos, static_cast<std::int64_t>(std::ftell(it->second.fp)));
+                    return 1U;
+                });
+            }
+            if (name == "GetFileSize") {
+                return reg_std(2, [this](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const GuestAddr hi_ptr = rt_.stack_arg32(s, 1U);
+                    auto it = open_files_.find(h);
+                    if (it == open_files_.end() || it->second.fp == nullptr) return 0xFFFFFFFFU;
+                    const long cur = std::ftell(it->second.fp);
+                    std::fseek(it->second.fp, 0, SEEK_END);
+                    const long end = std::ftell(it->second.fp);
+                    std::fseek(it->second.fp, cur, SEEK_SET);
+                    if (hi_ptr != 0U) arena_.write<std::uint32_t>(hi_ptr, static_cast<std::uint32_t>((static_cast<std::uint64_t>(end) >> 32U) & 0xFFFFFFFFULL));
+                    return static_cast<std::uint32_t>(end & 0xFFFFFFFFULL);
+                });
+            }
+            if (name == "FlushFileBuffers" || name == "SetEndOfFile") {
+                return reg_std(1, [this](CpuState& s) {
+                    auto it = open_files_.find(rt_.stack_arg32(s, 0U));
+                    if (it != open_files_.end() && it->second.fp != nullptr) std::fflush(it->second.fp);
+                    return 1U;
+                });
+            }
+            if (name == "GetFileAttributesA") {
+                return reg_std(1, [this](CpuState& s) {
+                    const std::string raw = arena_.read_cstr(rt_.stack_arg32(s, 0U));
+                    const std::string host = map_win32_path(raw);
+                    if (!host.empty() && host[0] == '\x01') {
+                        proc_.set_last_error(s.teb, 2U);
+                        return 0xFFFFFFFFU;
+                    }
+                    if (mod_hide_list != nullptr &&
+                        (mod_hide_list->is_hidden_path(raw) || mod_hide_list->is_hidden_path(host))) {
+                        proc_.set_last_error(s.teb, 2U);
+                        return 0xFFFFFFFFU;
+                    }
+                    std::error_code ec;
+                    if (!std::filesystem::exists(host, ec)) {
+                        proc_.set_last_error(s.teb, 2U);
+                        return 0xFFFFFFFFU;
+                    }
+                    return std::filesystem::is_directory(host, ec) ? 0x10U : 0x20U;
+                });
+            }
+            if (name == "GetFileAttributesExW") {
+                return reg_std(3, [this](CpuState& s) {
+                    const std::string raw = read_wstr(rt_.stack_arg32(s, 0U));
+                    const std::string host = map_win32_path(raw);
+                    const GuestAddr out = rt_.stack_arg32(s, 2U);
+                    if (!host.empty() && host[0] == '\x01') {
+                        proc_.set_last_error(s.teb, 2U);
+                        return 0U;
+                    }
+                    if (mod_hide_list != nullptr &&
+                        (mod_hide_list->is_hidden_path(raw) || mod_hide_list->is_hidden_path(host))) {
+                        proc_.set_last_error(s.teb, 2U);
+                        return 0U;
+                    }
+                    std::error_code ec;
+                    if (!std::filesystem::exists(host, ec) || out == 0U) return 0U;
+                    std::memset(arena_.guest_ptr(out), 0, 36U);
+                    const bool is_dir = std::filesystem::is_directory(host, ec);
+                    arena_.write<std::uint32_t>(out + 0, is_dir ? 0x10U : 0x20U);
+                    if (!is_dir) {
+                        const auto sz = std::filesystem::file_size(host, ec);
+                        arena_.write<std::uint32_t>(out + 28, static_cast<std::uint32_t>(sz >> 32U));
+                        arena_.write<std::uint32_t>(out + 32, static_cast<std::uint32_t>(sz & 0xFFFFFFFFU));
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "FindFirstFileA") {
+                return reg_std(2, [this](CpuState& s) {
+                    const std::string pattern = arena_.read_cstr(rt_.stack_arg32(s, 0U));
+                    const GuestAddr fd_va = rt_.stack_arg32(s, 1U);
+                    return find_first_impl(s, pattern, fd_va, /*wide=*/false);
+                });
+            }
+            if (name == "FindFirstFileExW") {
+                return reg_std(6, [this](CpuState& s) {
+                    const std::string pattern = read_wstr(rt_.stack_arg32(s, 0U));
+                    const GuestAddr fd_va = rt_.stack_arg32(s, 2U);
+                    return find_first_impl(s, pattern, fd_va, /*wide=*/true);
+                });
+            }
+            if (name == "FindNextFileA" || name == "FindNextFileW") {
+                return reg_std(2, [this, name](CpuState& s) {
+                    const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                    const GuestAddr fd_va = rt_.stack_arg32(s, 1U);
+                    auto it = find_handles_.find(h);
+                    if (it == find_handles_.end() || it->second.idx >= it->second.entries.size()) {
+                        proc_.set_last_error(s.teb, 18U);  // ERROR_NO_MORE_FILES
+                        return 0U;
+                    }
+                    write_find_data(fd_va, it->second.entries[it->second.idx++], name == "FindNextFileW");
+                    return 1U;
+                });
+            }
+            if (name == "FindClose") {
+                return reg_std(1, [this](CpuState& s) {
+                    find_handles_.erase(rt_.stack_arg32(s, 0U));
+                    return 1U;
+                });
+            }
+            if (name == "CreateDirectoryA" || name == "CreateDirectoryW") {
+                return reg_std(2, [this, name](CpuState& s) {
+                    const std::string p = map_win32_path(name == "CreateDirectoryW"
+                                                             ? read_wstr(rt_.stack_arg32(s, 0U))
+                                                             : arena_.read_cstr(rt_.stack_arg32(s, 0U)));
+                    std::error_code ec;
+                    std::filesystem::create_directories(p, ec);
+                    return ec ? 0U : 1U;
+                });
+            }
+            if (name == "DeleteFileA" || name == "RemoveDirectoryA") {
+                return reg_std(1, [this](CpuState& s) {
+                    const std::string p = map_win32_path(arena_.read_cstr(rt_.stack_arg32(s, 0U)));
+                    std::error_code ec;
+                    return std::filesystem::remove(p, ec) ? 1U : 0U;
+                });
+            }
+            if (name == "GetCurrentDirectoryA") {
+                return reg_std(2, [this](CpuState& s) {
+                    const std::uint32_t cap = rt_.stack_arg32(s, 0U);
+                    const GuestAddr buf = rt_.stack_arg32(s, 1U);
+                    if (buf != 0U && cap > cur_dir_.size()) {
+                        std::memcpy(arena_.guest_ptr(buf), cur_dir_.c_str(), cur_dir_.size() + 1U);
+                        return static_cast<std::uint32_t>(cur_dir_.size());
+                    }
+                    return static_cast<std::uint32_t>(cur_dir_.size() + 1U);
+                });
+            }
+            if (name == "GetDriveTypeA") return reg_std(1, [](CpuState&) { return 3U; });  // DRIVE_FIXED
+            if (name == "GetVolumeInformationA") return reg_std(8, [](CpuState&) { return 1U; });
+            if (name == "GetFileTime") return reg_std(4, [](CpuState&) { return 1U; });
+            if (name == "GetFileInformationByHandle") return reg_std(2, [](CpuState&) { return 1U; });
+            if (name == "GetTempPathW") return reg_std(2, [this](CpuState& s) {
+                const GuestAddr buf = rt_.stack_arg32(s, 1U);
+                return write_wstr(buf, rt_.stack_arg32(s, 0U), "C:\\Users\\Player\\Documents\\");
+            });
+            if (name == "GetDiskFreeSpaceExW") return reg_std(4, [this](CpuState& s) {
+                const std::uint64_t free_b = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+                for (std::uint32_t i = 1; i <= 3; ++i) {
+                    const GuestAddr p = rt_.stack_arg32(s, i);
+                    if (p != 0U) arena_.write<std::uint64_t>(p, free_b);
+                }
+                return 1U;
+            });
+
+            // Modules & Dynamic lookup
+            if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
+                return reg_std(1, [this, name](CpuState& s) {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    if (p == 0U) return cfg_.main_image_base;
+                    std::string mod = name == "GetModuleHandleW" ? read_wstr(p) : arena_.read_cstr(p);
+                    for (char& c : mod) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    auto it = module_bases.find(mod);
+                    return it != module_bases.end() ? it->second : 0x70000000U;
+                });
+            }
+            if (name == "GetModuleFileNameA" || name == "GetModuleFileNameW") {
+                return reg_std(3, [this, name](CpuState& s) {
+                    const GuestAddr buf = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t cap = rt_.stack_arg32(s, 2U);
+                    const std::string path = "C:\\BattleBrothers\\win32\\BattleBrothers.exe";
+                    if (name == "GetModuleFileNameW") return write_wstr(buf, cap, path);
+                    if (buf != 0U && cap > 0U) {
+                        const std::size_t n = std::min<std::size_t>(path.size(), cap - 1U);
+                        std::memcpy(arena_.guest_ptr(buf), path.c_str(), n);
+                        arena_.write<char>(buf + static_cast<std::uint32_t>(n), '\0');
+                        return static_cast<std::uint32_t>(n);
+                    }
+                    return 0U;
+                });
+            }
+            if (name == "LoadLibraryA" || name == "LoadLibraryW" ||
+                name == "LoadLibraryExA" || name == "LoadLibraryExW") {
+                const bool wide = (name == "LoadLibraryW" || name == "LoadLibraryExW");
+                const std::uint32_t argc = (name == "LoadLibraryExA" || name == "LoadLibraryExW") ? 3U : 1U;
+                return reg_std(argc, [this, wide](CpuState& s) {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    if (p == 0U) return 0U;
+                    std::string mod = wide ? read_wstr(p) : arena_.read_cstr(p);
+                    for (char& c : mod) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    // Strip directory prefix if any.
+                    const auto sl = mod.find_last_of("\\/");
+                    if (sl != std::string::npos) mod = mod.substr(sl + 1U);
+                    if (auto it = module_bases.find(mod); it != module_bases.end()) return it->second;
+                    // Return 0 for absent optional vendor DLLs (e.g. nvapi.dll, atiadlxx.dll).
+                    if (mod.find("nvapi") != std::string::npos || mod.find("atiadl") != std::string::npos ||
+                        mod.find("amd") != std::string::npos || mod.find("xinput") != std::string::npos) {
+                        proc_.set_last_error(s.teb, 126U);  // ERROR_MOD_NOT_FOUND
+                        return 0U;
+                    }
+                    if (mod.find("opengl32") != std::string::npos) return 0x70010000U;
+                    return 0x70000000U;
+                });
+            }
+            if (name == "FreeLibrary") return reg_std(1, [](CpuState&) { return 1U; });
+            if (name == "GetProcAddress") {
+                return reg_std(2, [this](CpuState& s) {
+                    const std::uint32_t hmod = rt_.stack_arg32(s, 0U);
+                    const GuestAddr proc_va = rt_.stack_arg32(s, 1U);
+                    if (proc_va < 0x10000U) return 0U;
+                    const std::string fn = arena_.read_cstr(proc_va);
+                    if (auto it = dynamic_exports.find(fn); it != dynamic_exports.end()) return it->second;
+                    if (hmod == 0x70010000U && on_gl_get_proc) return on_gl_get_proc(fn);
+                    return 0U;
+                });
+            }
+
+            // Strings / Codepage / System info / SEH
+            if (name == "MultiByteToWideChar") {
+                return reg_std(6, [this](CpuState& s) {
+                    const GuestAddr src = rt_.stack_arg32(s, 2U);
+                    const std::int32_t src_len = static_cast<std::int32_t>(rt_.stack_arg32(s, 3U));
+                    const GuestAddr dst = rt_.stack_arg32(s, 4U);
+                    const std::int32_t dst_cap = static_cast<std::int32_t>(rt_.stack_arg32(s, 5U));
+                    const std::string text = src_len < 0 ? (arena_.read_cstr(src) + '\0')
+                                                         : std::string(arena_.guest_ptr<const char>(src), static_cast<std::size_t>(src_len));
+                    if (dst == 0U || dst_cap == 0) return static_cast<std::uint32_t>(text.size());
+                    const std::size_t n = std::min<std::size_t>(text.size(), static_cast<std::size_t>(dst_cap));
+                    for (std::size_t i = 0; i < n; ++i) {
+                        arena_.write<std::uint16_t>(dst + static_cast<std::uint32_t>(i) * 2U,
+                                                    static_cast<unsigned char>(text[i]));
+                    }
+                    return static_cast<std::uint32_t>(n);
+                });
+            }
+            if (name == "WideCharToMultiByte") {
+                return reg_std(8, [this](CpuState& s) {
+                    const GuestAddr src = rt_.stack_arg32(s, 2U);
+                    const std::int32_t src_len = static_cast<std::int32_t>(rt_.stack_arg32(s, 3U));
+                    const GuestAddr dst = rt_.stack_arg32(s, 4U);
+                    const std::int32_t dst_cap = static_cast<std::int32_t>(rt_.stack_arg32(s, 5U));
+                    std::string out;
+                    if (src_len < 0) {
+                        out = read_wstr(src);
+                        out.push_back('\0');
+                    } else {
+                        for (std::int32_t i = 0; i < src_len; ++i) {
+                            const std::uint16_t ch = arena_.read<std::uint16_t>(src + static_cast<std::uint32_t>(i) * 2U);
+                            out.push_back(ch < 128U ? static_cast<char>(ch) : '?');
+                        }
+                    }
+                    if (dst == 0U || dst_cap == 0) return static_cast<std::uint32_t>(out.size());
+                    const std::size_t n = std::min<std::size_t>(out.size(), static_cast<std::size_t>(dst_cap));
+                    std::memcpy(arena_.guest_ptr(dst), out.data(), n);
+                    return static_cast<std::uint32_t>(n);
+                });
+            }
+            if (name == "GetSystemInfo" || name == "GetNativeSystemInfo") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    if (p != 0U) {
+                        std::memset(arena_.guest_ptr(p), 0, 36U);
+                        arena_.write<std::uint32_t>(p + 4, 4096U);       // dwPageSize
+                        arena_.write<std::uint32_t>(p + 8, 0x00010000U); // lpMinimumApplicationAddress
+                        arena_.write<std::uint32_t>(p + 12, 0xFFFEFFFFU);
+                        arena_.write<std::uint32_t>(p + 20, 4U);         // dwNumberOfProcessors
+                        arena_.write<std::uint32_t>(p + 28, 65536U);     // dwAllocationGranularity
+                    }
+                });
+            }
+            if (name == "GetVersionExA") {
+                return reg_std(1, [this](CpuState& s) {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    if (p != 0U) {
+                        arena_.write<std::uint32_t>(p + 4, 6U);    // Major 6.2 (Win8/10)
+                        arena_.write<std::uint32_t>(p + 8, 2U);
+                        arena_.write<std::uint32_t>(p + 12, 9200U);
+                        arena_.write<std::uint32_t>(p + 16, 2U);
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "GetStartupInfoW") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    if (p != 0U) {
+                        std::memset(arena_.guest_ptr(p), 0, 68U);
+                        arena_.write<std::uint32_t>(p, 68U);
+                    }
+                });
+            }
+            if (name == "RaiseException") {
+                rt_.register_import(slot_va, [this](CpuState& s, GuestArena&) { seh32::raise_exception32(rt_, s); });
+                return true;
+            }
+            if (name == "RtlUnwind") {
+                return reg_void_std(4, [this](CpuState& s) {
+                    seh32::rtl_unwind32(rt_, s, rt_.stack_arg32(s, 0U), rt_.stack_arg32(s, 1U),
+                                        rt_.stack_arg32(s, 2U), rt_.stack_arg32(s, 3U));
+                });
+            }
+            if (name == "OutputDebugStringA") {
+                return reg_void_std(1, [this](CpuState& s) {
+                    std::fprintf(stderr, "[OutputDebugStringA] %s\n", arena_.read_cstr(rt_.stack_arg32(s, 0U)).c_str());
+                });
+            }
+            if (name == "VirtualProtect") {
+                return reg_std(4, [this](CpuState& s) {
+                    const GuestAddr old_p = rt_.stack_arg32(s, 3U);
+                    if (old_p != 0U) arena_.write<std::uint32_t>(old_p, 0x04U);
+                    return 1U;
+                });
+            }
+            if (name == "VirtualQuery") {
+                return reg_std(3, [this](CpuState& s) {
+                    const GuestAddr addr = rt_.stack_arg32(s, 0U);
+                    const GuestAddr out = rt_.stack_arg32(s, 1U);
+                    if (out != 0U) {
+                        std::memset(arena_.guest_ptr(out), 0, 28U);
+                        arena_.write<std::uint32_t>(out + 0, addr & ~0xFFFU);
+                        arena_.write<std::uint32_t>(out + 12, 0x10000U);
+                        arena_.write<std::uint32_t>(out + 16, 0x1000U);  // MEM_COMMIT
+                        arena_.write<std::uint32_t>(out + 20, 0x04U);    // PAGE_READWRITE
+                    }
+                    return 28U;
+                });
+            }
+            // Remaining safe KERNEL32 stubs with exact stdcall arg counts.
+            if (name == "AreFileApisANSI") return reg_std(0, [](CpuState&) { return 1U; });
+            if (name == "SetErrorMode" || name == "SetUnhandledExceptionFilter" || name == "UnhandledExceptionFilter" ||
+                name == "LocalFree" || name == "SuspendThread" || name == "ResumeThread") {
+                return reg_std(1, [](CpuState&) { return 0U; });
+            }
+            if (name == "IsBadReadPtr" || name == "SetThreadAffinityMask" || name == "GetCPInfo" ||
+                name == "GetExitCodeThread" || name == "GetThreadContext" || name == "SetFileAttributesW" ||
+                name == "Process32First" || name == "Process32Next" ||
+                name == "TerminateProcess") {
+                return reg_std(2, [](CpuState&) { return 0U; });
+            }
+            if (name == "CreateToolhelp32Snapshot") {
+                return reg_std(2, [](CpuState&) { return 0xFFFFFFFFU; });  // INVALID_HANDLE_VALUE
+            }
+            if (name == "GetEnvironmentVariableA" || name == "CopyFileW" || name == "CreateHardLinkW" ||
+                name == "QueueUserWorkItem") {
+                return reg_std(3, [](CpuState&) { return 0U; });
+            }
+            if (name == "GetLocaleInfoW" || name == "GetStringTypeW" || name == "RtlCaptureStackBackTrace") {
+                return reg_std(4, [](CpuState&) { return 0U; });
+            }
+            if (name == "ReadProcessMemory") return reg_std(5, [](CpuState&) { return 0U; });
+            if (name == "CompareStringW" || name == "LCMapStringW") return reg_std(6, [](CpuState&) { return 2U; });
+            if (name == "FormatMessageA" || name == "FormatMessageW" || name == "DuplicateHandle") {
+                return reg_std(7, [](CpuState&) { return 0U; });
+            }
+        }
+
+        // --- ADVAPI32 / SHELL32 / SHLWAPI / VERSION / WINMM / DBGHELP / STEAM ---
+        if (dll == "advapi32.dll") {
+            if (name == "SystemFunction036") {  // RtlGenRandom(buf, len)
+                return reg_std(2, [this](CpuState& s) {
+                    const GuestAddr buf = rt_.stack_arg32(s, 0U);
+                    const std::uint32_t len = rt_.stack_arg32(s, 1U);
+                    if (buf != 0U) {
+                        for (std::uint32_t i = 0; i < len; ++i) {
+                            arena_.write<std::uint8_t>(buf + i, static_cast<std::uint8_t>(rng_() & 0xFFU));
+                        }
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "GetUserNameA") return reg_std(2, [this](CpuState& s) {
+                const GuestAddr buf = rt_.stack_arg32(s, 0U);
+                const GuestAddr len = rt_.stack_arg32(s, 1U);
+                const char user[] = "Player";
+                if (buf != 0U) std::memcpy(arena_.guest_ptr(buf), user, sizeof(user));
+                if (len != 0U) arena_.write<std::uint32_t>(len, sizeof(user));
+                return 1U;
+            });
+            if (name == "RegCloseKey") return reg_std(1, [](CpuState&) { return 0U; });
+            if (name == "OpenProcessToken") return reg_std(3, [](CpuState&) { return 0U; });
+            if (name == "RegOpenKeyExW") return reg_std(5, [](CpuState&) { return 2U; });
+            if (name == "RegQueryValueExW") return reg_std(6, [](CpuState&) { return 2U; });
+        }
+        if (dll == "shell32.dll") {
+            if (name == "SHGetFolderPathA") {
+                return reg_std(5, [this](CpuState& s) {
+                    const GuestAddr out = rt_.stack_arg32(s, 4U);
+                    const std::string docs = "C:\\Users\\Player\\Documents";
+                    if (out != 0U) std::memcpy(arena_.guest_ptr(out), docs.c_str(), docs.size() + 1U);
+                    return 0U;  // S_OK
+                });
+            }
+            if (name == "ShellExecuteA") return reg_std(6, [](CpuState&) { return 33U; });
+        }
+        if (dll == "shlwapi.dll" && name == "PathFileExistsA") {
+            return reg_std(1, [this](CpuState& s) {
+                const std::string raw = arena_.read_cstr(rt_.stack_arg32(s, 0U));
+                const std::string host = map_win32_path(raw);
+                std::error_code ec;
+                const bool ex = std::filesystem::exists(host, ec);
+                if (cfg_.trace_imports) {
+                    std::fprintf(stderr, "  -> PathFileExistsA('%s' -> '%s') = %d\n", raw.c_str(), host.c_str(), ex ? 1 : 0);
+                }
+                return ex ? 1U : 0U;
+            });
+        }
+        if (dll == "version.dll") {
+            if (name == "GetFileVersionInfoSizeA") return reg_std(2, [](CpuState&) { return 0U; });
+            if (name == "GetFileVersionInfoA" || name == "VerQueryValueA") return reg_std(4, [](CpuState&) { return 0U; });
+        }
+        if (dll == "winmm.dll") {
+            if (name == "timeBeginPeriod" || name == "timeEndPeriod") return reg_std(1, [](CpuState&) { return 0U; });
+            if (name == "timeGetDevCaps") return reg_std(2, [this](CpuState& s) {
+                const GuestAddr p = rt_.stack_arg32(s, 0U);
+                if (p != 0U) { arena_.write<std::uint32_t>(p, 1U); arena_.write<std::uint32_t>(p + 4, 1000U); }
+                return 0U;
+            });
+            if (name == "joyGetDevCapsW") return reg_std(3, [](CpuState&) { return 165U; });  // JOYERR_PARMS (no joystick)
+        }
+        if (dll == "dbghelp.dll") {
+            if (name == "SymCleanup") return reg_std(1, [](CpuState&) { return 1U; });
+            if (name == "SymInitialize") return reg_std(3, [](CpuState&) { return 1U; });
+            if (name == "SymGetSymFromAddr64" || name == "SymGetLineFromAddr64") return reg_std(4, [](CpuState&) { return 0U; });
+        }
+        if (dll == "steam_api.dll") {
+            // cdecl offline Steamworks stub (returns 0; never spoofs DRM or ownership).
+            rt_.register_import(slot_va, [this](CpuState& s, GuestArena&) {
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s, 0U);
+            });
+            return true;
+        }
+        if (dll == "galaxy.dll") {
+            // Offline GOG Galaxy SDK stub (`CreateInstance`, `GetInstance`, `ResetInstance`).
+            // Returns a valid offline `IGalaxy*` singleton whose `GetUser()` returns a valid
+            // offline `IUser*` no-op object and `GetListenerRegistrar()` returns nullptr.
+            rt_.register_import(slot_va, [this, name](CpuState& s, GuestArena&) {
+                if (name.find("ResetInstance") != std::string::npos) {
+                    s.gpr[0] = 0U;
+                } else {
+                    s.gpr[0] = ensure_offline_galaxy();
+                }
+                rt_.return_from_import(s, 0U);
+            });
+            return true;
+        }
+
+        // --- USER32.dll & GDI32.dll (Headless window + automatic aspect-ratio display metrics) ---
+        if (dll == "user32.dll") {
+            if (name == "RegisterClassW") return reg_std(1, [](CpuState&) { return 0xC001U; });
+            if (name == "UnregisterClassW") return reg_std(2, [](CpuState&) { return 1U; });
+            if (name == "CreateWindowExA" || name == "CreateWindowExW") {
+                return reg_std(12, [this](CpuState&) { ++create_window_count; return 0x00010001U; });
+            }
+            if (name == "GetClientRect" || name == "GetWindowRect") {
+                return reg_std(2, [this](CpuState& s) {
+                    const GuestAddr rc = rt_.stack_arg32(s, 1U);
+                    if (rc != 0U) {
+                        arena_.write<std::int32_t>(rc + 0, 0);
+                        arena_.write<std::int32_t>(rc + 4, 0);
+                        arena_.write<std::int32_t>(rc + 8, static_cast<std::int32_t>(cfg_.display_width));
+                        arena_.write<std::int32_t>(rc + 12, static_cast<std::int32_t>(cfg_.display_height));
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "EnumDisplaySettingsA" || name == "EnumDisplaySettingsW") {
+                return reg_std(3, [this, name](CpuState& s) {
+                    const std::uint32_t mode = rt_.stack_arg32(s, 1U);
+                    const GuestAddr dm = rt_.stack_arg32(s, 2U);
+                    if (mode != 0xFFFFFFFFU && mode != 0U) return 0U;  // ENUM_CURRENT_SETTINGS or mode 0
+                    if (dm != 0U) {
+                        const std::uint32_t base_off = name == "EnumDisplaySettingsW" ? 104U : 104U;
+                        // DEVMODEW dmPelsWidth @ 172, dmPelsHeight @ 176, dmBitsPerPel @ 168, dmDisplayFrequency @ 184
+                        // DEVMODEA dmBitsPerPel @ 104, dmPelsWidth @ 108, dmPelsHeight @ 112, dmDisplayFrequency @ 120
+                        const std::uint32_t bpp_off = name == "EnumDisplaySettingsW" ? 168U : base_off;
+                        arena_.write<std::uint32_t>(dm + bpp_off, 32U);
+                        arena_.write<std::uint32_t>(dm + bpp_off + 4U, cfg_.display_width);
+                        arena_.write<std::uint32_t>(dm + bpp_off + 8U, cfg_.display_height);
+                        arena_.write<std::uint32_t>(dm + bpp_off + 16U, 60U);
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "GetDC") return reg_std(1, [](CpuState&) { return 0x00020001U; });
+            if (name == "ReleaseDC") return reg_std(2, [](CpuState&) { return 1U; });
+            if (name == "GetForegroundWindow") return reg_std(0, [](CpuState&) { return 0x00010001U; });
+            if (name == "GetCapture" || name == "ReleaseCapture") return reg_std(0, [](CpuState&) { return 0U; });
+            if (name == "ShowWindow" || name == "GetWindowLongW" || name == "SetWindowTextW" ||
+                name == "MapVirtualKeyW" || name == "GetWindowThreadProcessId" || name == "ScreenToClient" ||
+                name == "LoadCursorW" || name == "ChangeDisplaySettingsW") {
+                return reg_std(2, [](CpuState&) { return 0U; });
+            }
+            if (name == "SetForegroundWindow" || name == "DestroyWindow" || name == "SetFocus" ||
+                name == "SetCapture" || name == "SetCursor" || name == "LoadCursorFromFileA" ||
+                name == "DestroyIcon" || name == "FlashWindowEx" ||
+                name == "TrackMouseEvent" || name == "TranslateMessage" || name == "DispatchMessageW") {
+                return reg_std(1, [](CpuState&) { return 0U; });
+            }
+            if (name == "GetAsyncKeyState") {
+                return reg_std(1, [this](CpuState& s) {
+                    const std::uint32_t vk = rt_.stack_arg32(s, 0U);
+                    return (input_hub != nullptr && input_hub->is_vk_down(vk)) ? 0x8000U : 0U;
+                });
+            }
+            if (name == "AdjustWindowRect" || name == "SetWindowLongW" || name == "SetClassLongA") return reg_std(3, [](CpuState&) { return 1U; });
+            if (name == "DefWindowProcW" || name == "SendMessageW") return reg_std(4, [](CpuState&) { return 0U; });
+            if (name == "MessageBoxA") {
+                return reg_std(4, [this](CpuState& s) {
+                    std::fprintf(stderr, "[MessageBoxA] title='%s' text='%s'\n",
+                                 arena_.read_cstr(rt_.stack_arg32(s, 2U)).c_str(),
+                                 arena_.read_cstr(rt_.stack_arg32(s, 1U)).c_str());
+                    return 1U;
+                });
+            }
+            if (name == "PeekMessageW") {
+                return reg_std(5, [this](CpuState& s) {
+                    if (input_hub == nullptr) return 0U;
+                    const GuestAddr msg_va = rt_.stack_arg32(s, 0U);
+                    const bool remove = (rt_.stack_arg32(s, 4U) & 1U) != 0U;
+                    Win32Msg m{};
+                    if (!input_hub->peek_message(m, remove)) return 0U;
+                    if (msg_va != 0U) {
+                        arena_.write<std::uint32_t>(msg_va + 0U, m.hwnd);
+                        arena_.write<std::uint32_t>(msg_va + 4U, m.message);
+                        arena_.write<std::uint32_t>(msg_va + 8U, m.wparam);
+                        arena_.write<std::uint32_t>(msg_va + 12U, m.lparam);
+                        arena_.write<std::uint32_t>(msg_va + 16U, m.time_ms);
+                        arena_.write<std::int32_t>(msg_va + 20U, m.pt_x);
+                        arena_.write<std::int32_t>(msg_va + 24U, m.pt_y);
+                    }
+                    return 1U;
+                });
+            }
+            if (name == "CallWindowProcW") return reg_std(5, [](CpuState&) { return 0U; });
+            if (name == "SetWindowPos" || name == "CreateIcon") return reg_std(7, [](CpuState&) { return 1U; });
+        }
+        if (dll == "gdi32.dll") {
+            if (name == "SwapBuffers") return reg_std(1, [this](CpuState&) {
+                return (on_swap_buffers && !on_swap_buffers()) ? 0U : 1U;
+            });
+            if (name == "ChoosePixelFormat") return reg_std(2, [](CpuState&) { return 1U; });
+            if (name == "GetDeviceCaps") return reg_std(2, [this](CpuState& s) {
+                const std::uint32_t idx = rt_.stack_arg32(s, 1U);
+                if (idx == 8U) return cfg_.display_width;
+                if (idx == 10U) return cfg_.display_height;
+                return 32U;
+            });
+            if (name == "SetPixelFormat") return reg_std(3, [](CpuState&) { return 1U; });
+            if (name == "DescribePixelFormat") return reg_std(4, [](CpuState&) { return 1U; });
+        }
+
+        // --- OPENGL32.dll (M2 headless milestone hook on wglCreateContext; full GLES 3.2 in M3) ---
+        if (dll == "opengl32.dll") {
+            if (name == "wglCreateContext") {
+                return reg_std(1, [this](CpuState&) {
+                    ++wgl_create_count;
+                    if (on_wgl_create_context) on_wgl_create_context();
+                    return 0x00030001U;
+                });
+            }
+            if (name == "wglGetCurrentContext" || name == "wglGetCurrentDC") return reg_std(0, [](CpuState&) { return 0x00030001U; });
+            if (name == "wglDeleteContext" || name == "wglGetProcAddress") return reg_std(1, [](CpuState&) { return 0U; });
+            if (name == "wglMakeCurrent" || name == "wglShareLists") return reg_std(2, [](CpuState&) { return 1U; });
+            // Minimal safe stdcall arg counts for the remaining GL 1.x imports in M2 headless mode.
+            if (name == "glGetError" || name == "glPopAttrib" || name == "glPopClientAttrib") return reg_std(0, [](CpuState&) { return 0U; });
+            if (name == "glGetString") return reg_std(1, [this](CpuState& s) {
+                const std::uint32_t pname = rt_.stack_arg32(s, 0U);
+                if (pname == 0x1F00U) return heap_.alloc_cstr("OpenBros");
+                if (pname == 0x1F01U) return heap_.alloc_cstr("OpenBros GLES3.2 Bridge");
+                if (pname == 0x1F03U) return heap_.alloc_cstr("GL_ARB_vertex_array_object GL_ARB_framebuffer_object GL_ARB_shader_objects GL_ARB_vertex_buffer_object");
+                return heap_.alloc_cstr("3.3.0 OpenBros-Headless");
+            });
+            if (name == "glGetIntegerv") return reg_std(2, [this](CpuState& s) {
+                const std::uint32_t pname = rt_.stack_arg32(s, 0U);
+                const GuestAddr out = rt_.stack_arg32(s, 1U);
+                if (out != 0U) {
+                    if (pname == 0x821BU) arena_.write<std::int32_t>(out, 3);      // GL_MAJOR_VERSION
+                    else if (pname == 0x821CU) arena_.write<std::int32_t>(out, 3); // GL_MINOR_VERSION
+                    else if (pname == 0x0D33U) arena_.write<std::int32_t>(out, 4096); // GL_MAX_TEXTURE_SIZE
+                    else if (pname == 0x8872U) arena_.write<std::int32_t>(out, 16);   // GL_MAX_TEXTURE_IMAGE_UNITS
+                    else if (pname == 0x8B4DU) arena_.write<std::int32_t>(out, 16);   // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+                    else if (pname == 0x8869U) arena_.write<std::int32_t>(out, 16);   // GL_MAX_VERTEX_ATTRIBS
+                    else arena_.write<std::int32_t>(out, 0);
+                }
+                return 0U;
+            });
+            if (name == "glClear" || name == "glClearStencil" || name == "glDisable" || name == "glEnable" ||
+                name == "glEnableClientState" || name == "glDepthFunc" || name == "glDepthMask" ||
+                name == "glFrontFace" || name == "glStencilMask" || name == "glReadBuffer" ||
+                name == "glPushAttrib" || name == "glPushClientAttrib") return reg_std(1, [](CpuState&) { return 0U; });
+            if (name == "glAlphaFunc" || name == "glBindTexture" || name == "glBlendFunc" ||
+                name == "glDeleteTextures" || name == "glGenTextures" ||
+                name == "glHint" || name == "glPixelStorei") return reg_std(2, [](CpuState&) { return 0U; });
+            if (name == "glDrawArrays" || name == "glStencilFunc" || name == "glStencilOp" ||
+                name == "glTexEnvi" || name == "glTexParameterf" || name == "glTexParameteri") return reg_std(3, [](CpuState&) { return 0U; });
+            if (name == "glClearColor" || name == "glColor4f" || name == "glColorMask" ||
+                name == "glDrawElements" || name == "glGetTexLevelParameteriv" ||
+                name == "glScissor" || name == "glVertexPointer" || name == "glViewport") return reg_std(4, [](CpuState&) { return 0U; });
+            if (name == "glReadPixels") return reg_std(7, [](CpuState&) { return 0U; });
+            if (name == "glTexImage2D" || name == "glTexSubImage2D") return reg_std(9, [](CpuState&) { return 0U; });
+        }
+
+        // --- irrKlang.dll (M4 valid ISoundEngine vtable stub; full AAudio + combat haptics in M5) ---
+        if (dll == "irrklang.dll") {
+            rt_.register_import(slot_va, [this](CpuState& s, GuestArena&) {
+                s.gpr[0] = ensure_irrklang_engine();
+                rt_.return_from_import(s, 0U);
+            });
+            return true;
+        }
+        if (dll == "coherentuigt.dll") {
+            // `InitializeUIGTSystem` & `URLParse` & `operator new/delete` are cdecl; member funcs are thiscall.
+            const bool is_cdecl = (name == "InitializeUIGTSystem" || name.find("@@YA") != std::string::npos ||
+                                   name.find("@@SA") != std::string::npos);
+            rt_.register_import(slot_va, [this, is_cdecl, name](CpuState& s, GuestArena&) {
+                if (name.find("??2IEventHandler") != std::string::npos) {
+                    s.gpr[0] = heap_.alloc(rt_.stack_arg32(s, 0U), true);
+                } else if (name.find("??3IEventHandler") != std::string::npos) {
+                    heap_.free(rt_.stack_arg32(s, 0U));
+                } else if (name.find("??0") == 0) {
+                    s.gpr[0] = s.gpr[1];  // thiscall ctor returns `this` (ecx)
+                } else {
+                    s.gpr[0] = 0U;
+                }
+                rt_.return_from_import(s, is_cdecl ? 0U : 0U);
+            });
+            return true;
+        }
+
+        return false;
+    }
+
+private:
+    struct OpenFile {
+        std::FILE* fp = nullptr;
+        std::string host_path;
+    };
+    struct FindEntry {
+        std::string name;
+        bool is_dir = false;
+        std::uint64_t size = 0U;
+    };
+    struct FindState {
+        std::vector<FindEntry> entries;
+        std::size_t idx = 0U;
+    };
+
+    std::string read_wstr(GuestAddr va) const {
+        std::string out;
+        for (std::uint32_t i = 0; va != 0U && i < 4096U; ++i) {
+            const std::uint16_t ch = arena_.read<std::uint16_t>(va + i * 2U);
+            if (ch == 0U) break;
+            out.push_back(ch < 128U ? static_cast<char>(ch) : '?');
+        }
+        return out;
+    }
+
+    std::uint32_t write_wstr(GuestAddr buf, std::uint32_t cap, const std::string& s) {
+        if (buf == 0U || cap == 0U) return 0U;
+        const std::size_t n = std::min<std::size_t>(s.size(), cap - 1U);
+        for (std::size_t i = 0; i < n; ++i) {
+            arena_.write<std::uint16_t>(buf + static_cast<std::uint32_t>(i) * 2U,
+                                        static_cast<unsigned char>(s[i]));
+        }
+        arena_.write<std::uint16_t>(buf + static_cast<std::uint32_t>(n) * 2U, 0U);
+        return static_cast<std::uint32_t>(n);
+    }
+
+    static bool wildcard_match(const std::string& pat, const std::string& text) {
+        std::size_t pi = 0, ti = 0, star = std::string::npos, match = 0;
+        while (ti < text.size()) {
+            const char pc = pi < pat.size() ? static_cast<char>(std::tolower(static_cast<unsigned char>(pat[pi]))) : '\0';
+            const char tc = static_cast<char>(std::tolower(static_cast<unsigned char>(text[ti])));
+            if (pi < pat.size() && (pc == '?' || pc == tc)) { ++pi; ++ti; }
+            else if (pi < pat.size() && pc == '*') { star = pi++; match = ti; }
+            else if (star != std::string::npos) { pi = star + 1U; ti = ++match; }
+            else return false;
+        }
+        while (pi < pat.size() && pat[pi] == '*') ++pi;
+        return pi == pat.size();
+    }
+
+    void write_find_data(GuestAddr fd_va, const FindEntry& e, bool wide) {
+        const std::size_t sz = wide ? 592U : 320U;
+        if (auto* p = arena_.guest_ptr(fd_va)) std::memset(p, 0, sz);
+        arena_.write<std::uint32_t>(fd_va + 0U, e.is_dir ? 0x10U : 0x20U);
+        arena_.write<std::uint32_t>(fd_va + 28U, static_cast<std::uint32_t>(e.size >> 32U));
+        arena_.write<std::uint32_t>(fd_va + 32U, static_cast<std::uint32_t>(e.size & 0xFFFFFFFFU));
+        if (wide) {
+            write_wstr(fd_va + 44U, 260U, e.name);
+        } else {
+            const std::size_t n = std::min<std::size_t>(e.name.size(), 259U);
+            std::memcpy(arena_.guest_ptr(fd_va + 44U), e.name.c_str(), n);
+            arena_.write<char>(fd_va + 44U + static_cast<std::uint32_t>(n), '\0');
+        }
+    }
+
+    std::uint32_t find_first_impl(CpuState& s, const std::string& pattern, GuestAddr fd_va, bool wide) {
+        std::string norm = pattern;
+        for (char& c : norm) if (c == '\\') c = '/';
+        const std::size_t slash = norm.find_last_of('/');
+        const std::string dir_part = slash == std::string::npos ? "." : norm.substr(0, slash);
+        const std::string mask = slash == std::string::npos ? norm : norm.substr(slash + 1U);
+        const std::string host_dir = map_win32_path(dir_part);
+
+        FindState st;
+        std::error_code ec;
+        if (std::filesystem::is_directory(host_dir, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(host_dir, ec)) {
+                const std::string fname = entry.path().filename().string();
+                if (!wildcard_match(mask, fname)) continue;
+                if (mod_hide_list != nullptr &&
+                    (mod_hide_list->is_hidden_path(fname) ||
+                     mod_hide_list->is_hidden_path(entry.path().string()))) {
+                    continue;
+                }
+                const bool is_dir = entry.is_directory(ec);
+                const std::uint64_t fsz = is_dir ? 0U : entry.file_size(ec);
+                st.entries.push_back({fname, is_dir, fsz});
+            }
+            std::sort(st.entries.begin(), st.entries.end(),
+                      [](const FindEntry& a, const FindEntry& b) { return a.name < b.name; });
+        }
+        if (st.entries.empty()) {
+            proc_.set_last_error(s.teb, 2U);
+            return 0xFFFFFFFFU;
+        }
+        write_find_data(fd_va, st.entries[st.idx++], wide);
+        const std::uint32_t h = next_handle_++;
+        find_handles_[h] = std::move(st);
+        return h;
+    }
+
+    GuestAddr ensure_offline_galaxy() {
+        if (galaxy_obj_va_ != 0U) return galaxy_obj_va_;
+        // Offline `IUser` (24 slots): `SignInGalaxy` (+0x18, 1 arg = 4B), `SignedIn` returns 0.
+        const GuestAddr user_vtbl = heap_.alloc(24U * 4U, true);
+        const GuestAddr user_obj = heap_.alloc(8U, true);
+        const std::uint32_t noop0 = rt_.register_stub([this](CpuState& s, GuestArena&) {
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 0U);
+        });
+        const std::uint32_t noop4 = rt_.register_stub([this](CpuState& s, GuestArena&) {
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 4U);
+        });
+        const std::uint32_t noop12 = rt_.register_stub([this](CpuState& s, GuestArena&) {
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 12U);
+        });
+        for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(user_vtbl + i * 4U, noop0);
+        arena_.write<std::uint32_t>(user_vtbl + 0x18U, noop4);  // IUser::SignInGalaxy(listener)
+        arena_.write<std::uint32_t>(user_obj, user_vtbl);
+
+        // Offline `IGalaxy` (24 slots): `Init` (+0x08, 3 args = 12B), `GetUser` (+0x14 -> user_obj),
+        // `GetListenerRegistrar` (+0x3C -> 0).
+        const GuestAddr gal_vtbl = heap_.alloc(24U * 4U, true);
+        const GuestAddr gal_obj = heap_.alloc(8U, true);
+        for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(gal_vtbl + i * 4U, noop0);
+        arena_.write<std::uint32_t>(gal_vtbl + 0x08U, noop12);  // IGalaxy::Init(id, secret, throwEx)
+        arena_.write<std::uint32_t>(gal_vtbl + 0x14U, rt_.register_stub([this, user_obj](CpuState& s, GuestArena&) {
+            s.gpr[0] = user_obj;
+            rt_.return_from_import(s, 0U);
+        }));
+        arena_.write<std::uint32_t>(gal_obj, gal_vtbl);
+        galaxy_obj_va_ = gal_obj;
+        return galaxy_obj_va_;
+    }
+
+    GuestAddr ensure_irrklang_engine() {
+        if (irrklang_obj_va_ != 0U) return irrklang_obj_va_;
+        // Minimal `irrklang::ISoundEngine` guest vtable (48 slots):
+        //   +0x00  const char* getDriverName() -> "OpenBros-AAudio"
+        const GuestAddr vtbl = heap_.alloc(48U * 4U, true);
+        const GuestAddr obj = heap_.alloc(16U, true);
+        const GuestAddr drv_name = heap_.alloc_cstr("OpenBros-AAudio");
+        const std::uint32_t noop0 = rt_.register_stub([this](CpuState& s, GuestArena&) {
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 0U);
+        });
+        for (std::uint32_t i = 0; i < 48U; ++i) arena_.write<std::uint32_t>(vtbl + i * 4U, noop0);
+        arena_.write<std::uint32_t>(vtbl + 0x00U, rt_.register_stub([this, drv_name](CpuState& s, GuestArena&) {
+            s.gpr[0] = drv_name;
+            rt_.return_from_import(s, 0U);
+        }));
+        arena_.write<std::uint32_t>(vtbl + 0x68U, rt_.register_stub([this](CpuState& s, GuestArena&) {
+            // ISoundEngine::addFileFactory(IFileFactory* factory) — thiscall, 1 arg (4 bytes).
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 4U);
+        }));
+        arena_.write<std::uint32_t>(vtbl + 0x7CU, rt_.register_stub([this](CpuState& s, GuestArena&) {
+            // ISoundEngine::setRolloffFactor(float) — verified at 0x4adcbd (thiscall, 1 arg = 4 bytes).
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 4U);
+        }));
+        arena_.write<std::uint32_t>(obj, vtbl);
+        irrklang_obj_va_ = obj;
+        return irrklang_obj_va_;
+    }
+
+    struct EventObj {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool manual_reset = false;
+        bool signaled = false;
+    };
+
+    std::shared_ptr<std::recursive_mutex> get_cs(GuestAddr va) {
+        std::lock_guard<std::mutex> lock(sync_mu_);
+        auto& ptr = crit_sections_[va];
+        if (!ptr) ptr = std::make_shared<std::recursive_mutex>();
+        return ptr;
+    }
+
+    std::shared_ptr<EventObj> find_event(std::uint32_t h) {
+        std::lock_guard<std::mutex> lock(sync_mu_);
+        auto it = events_.find(h);
+        return it != events_.end() ? it->second : nullptr;
+    }
+
+    struct InstallEntry {
+        std::string host_path;
+        bool is_dir = false;
+    };
+
+    void build_install_index() {
+        install_index_.clear();
+        install_indexed_ = false;
+        if (cfg_.install_host_dir.empty()) return;
+        std::error_code ec;
+        const std::filesystem::path root(cfg_.install_host_dir);
+        if (!std::filesystem::is_directory(root, ec) || ec) return;
+        for (std::filesystem::recursive_directory_iterator it(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code rel_ec;
+            const auto rel = std::filesystem::relative(it->path(), root, rel_ec);
+            if (rel_ec) continue;
+            std::string key = rel.generic_string();
+            for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            std::error_code dir_ec;
+            install_index_[std::move(key)] = {it->path().string(), it->is_directory(dir_ec)};
+        }
+        install_indexed_ = true;
+    }
+
+    Runtime& rt_;
+    GuestArena& arena_;
+    GuestHeap& heap_;
+    teb32::ProcessEnv32& proc_;
+    Win32Config cfg_;
+    bool install_indexed_ = false;
+    std::unordered_map<std::string, InstallEntry> install_index_;
+    std::string cur_dir_;
+    std::chrono::steady_clock::time_point start_time_;
+    std::atomic<std::uint32_t> next_handle_{0x100U};
+    std::atomic<bool> shutting_down_{false};
+    std::mutex sync_mu_;
+    std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_mutex>> crit_sections_;
+    std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
+    std::vector<std::thread> worker_threads_;
+    GuestAddr galaxy_obj_va_ = 0U;
+    GuestAddr irrklang_obj_va_ = 0U;
+    std::mt19937 rng_{0x53454544U};
+    std::unordered_map<std::uint32_t, OpenFile> open_files_;
+    std::unordered_map<std::uint32_t, FindState> find_handles_;
+};
+
+}  // namespace obs::recomp::shim

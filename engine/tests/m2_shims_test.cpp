@@ -1,0 +1,272 @@
+// M2 unit tests covering GuestHeap, 32-bit FS:[0] SEH (RaiseException / RtlUnwind),
+// Ucrt32Shim (heap, SSE2 libm, x87 _CI*, cdecl math, printf, strings), and Win32Shim
+// (real filesystem CreateFileA/ReadFile/FindFirstFileA, SHGetFolderPathA, EnumDisplaySettingsW,
+// CreateWindowExW, wglCreateContext).
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "obs/recomp/cpu_state.h"
+#include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_heap.h"
+#include "obs/recomp/runtime.h"
+#include "obs/recomp/seh32.h"
+#include "obs/recomp/shim_ucrt32.h"
+#include "obs/recomp/shim_win32.h"
+#include "obs/recomp/teb32.h"
+
+namespace {
+
+int g_failures = 0;
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+#define CHECK(x) check(static_cast<bool>(x), #x, __LINE__)
+
+static int g_seh_handler_calls = 0;
+static std::uint32_t g_seh_last_code = 0U;
+
+void fake_guest_seh_handler(obs::recomp::CpuState* s) {
+    auto* rt = static_cast<obs::recomp::Runtime*>(s->hooks->context);
+    const std::uint32_t rec_va = rt->stack_arg32(*s, 0U);
+    g_seh_last_code = rt->arena().read<std::uint32_t>(rec_va);
+    ++g_seh_handler_calls;
+    s->gpr[0] = obs::recomp::seh32::kExceptionContinueExecution;
+    rt->return_from_import(*s, 0U);  // cdecl
+}
+
+void call_import(obs::recomp::Runtime& rt, obs::recomp::CpuState& cpu, std::uint32_t slot,
+                 std::initializer_list<std::uint32_t> args) {
+    auto& a = rt.arena();
+    std::vector<std::uint32_t> rev(args.begin(), args.end());
+    for (auto it = rev.rbegin(); it != rev.rend(); ++it) {
+        cpu.gpr[4] -= 4U;
+        a.write<std::uint32_t>(cpu.gpr[4], *it);
+    }
+    cpu.gpr[4] -= 4U;
+    a.write<std::uint32_t>(cpu.gpr[4], 0x00401234U);
+    cpu.hooks->import_call(&cpu, slot);
+}
+
+void test_heap_and_ucrt_and_seh() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+
+    obs::recomp::shim::Ucrt32Shim ucrt(rt, heap);
+
+    // Heap alloc / realloc / free.
+    const auto p1 = heap.alloc(128U, true);
+    CHECK(p1 != 0U && (p1 & 15U) == 0U);
+    CHECK(arena.write<std::uint32_t>(p1, 0xCAFEBABEU));
+    const auto p2 = heap.realloc(p1, 512U);
+    CHECK(p2 != 0U && arena.read<std::uint32_t>(p2) == 0xCAFEBABEU);
+    heap.free(p2);
+
+    // UCRT SSE2 libm (`_libm_sse2_sin_precise`) + x87 `_CIatan2` + `__stdio_common_vsprintf`.
+    CHECK(ucrt.bind(0x00600000U, "_libm_sse2_sin_precise"));
+    CHECK(ucrt.bind(0x00600004U, "_CIatan2"));
+    CHECK(ucrt.bind(0x00600008U, "__stdio_common_vsprintf"));
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    const auto sp_base = arena.alloc_region(0x10000U);
+    cpu.gpr[4] = sp_base + 0x8000U;
+
+    const double half_pi = 1.5707963267948966;
+    std::memcpy(cpu.xmm[0], &half_pi, 8U);
+    call_import(rt, cpu, 0x00600000U, {});
+    double sin_res = 0.0;
+    std::memcpy(&sin_res, cpu.xmm[0], 8U);
+    CHECK(std::fabs(sin_res - 1.0) < 1e-9);
+
+    obs::recomp::fpu_push(cpu, 1.0);  // y = ST(1)
+    obs::recomp::fpu_push(cpu, 1.0);  // x = ST(0)
+    call_import(rt, cpu, 0x00600004U, {});
+    CHECK(std::fabs(obs::recomp::fpu_pop(cpu) - 0.7853981633974483) < 1e-9);
+
+    // Format guest printf with int + string args.
+    const auto buf_va = heap.alloc(128U, true);
+    const auto fmt_va = heap.alloc_cstr("Day %d: %s");
+    const auto name_va = heap.alloc_cstr("BattleBros");
+    const auto va_list = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(va_list + 0U, 42U);
+    arena.write<std::uint32_t>(va_list + 4U, name_va);
+    call_import(rt, cpu, 0x00600008U, {0U, 0U, buf_va, 128U, fmt_va, 0U, va_list});
+    cpu.gpr[4] += 28U;  // cdecl caller cleanup
+    CHECK(arena.read_cstr(buf_va) == "Day 42: BattleBros");
+
+    // 32-bit FS:[0] SEH RaiseException walks chain and invokes registered guest handler.
+    const obs::recomp::FnRow rows[] = {{0x00405555U, 0U, &fake_guest_seh_handler}};
+    rt.add_table(rows, 1U);
+    const auto node_va = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(node_va + 0U, obs::recomp::teb32::kSehChainEnd);
+    arena.write<std::uint32_t>(node_va + 4U, 0x00405555U);
+    arena.write<std::uint32_t>(thread.teb_va + obs::recomp::teb32::tebo::seh_head, node_va);
+
+    obs::recomp::shim::Win32Config cfg{};
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, cfg);
+    CHECK(win32.bind(0x00600010U, "KERNEL32.dll", "RaiseException"));
+    call_import(rt, cpu, 0x00600010U, {0xE06D7363U, 0U, 0U, 0U});
+    CHECK(g_seh_handler_calls == 1);
+    CHECK(g_seh_last_code == 0xE06D7363U);
+}
+
+void test_win32_fs_and_window_wgl() {
+    const auto tmp = std::filesystem::temp_directory_path() / "openbros_m2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "install" / "data", ec);
+    {
+        std::ofstream f(tmp / "install" / "data" / "data_001.dat", std::ios::binary);
+        f << "PK_TEST_ARCHIVE";
+    }
+
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+
+    obs::recomp::shim::Win32Config cfg{};
+    cfg.install_host_dir = (tmp / "install").string();
+    cfg.user_docs_host_dir = (tmp / "docs").string();
+    cfg.display_width = 2412U;
+    cfg.display_height = 1080U;
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, cfg);
+
+    bool wgl_reached = false;
+    win32.on_wgl_create_context = [&]() { wgl_reached = true; };
+
+    CHECK(win32.bind(0x00601000U, "KERNEL32.dll", "CreateFileA"));
+    CHECK(win32.bind(0x00601004U, "KERNEL32.dll", "ReadFile"));
+    CHECK(win32.bind(0x00601008U, "KERNEL32.dll", "CloseHandle"));
+    CHECK(win32.bind(0x0060100CU, "KERNEL32.dll", "FindFirstFileA"));
+    CHECK(win32.bind(0x00601010U, "SHELL32.dll", "SHGetFolderPathA"));
+    CHECK(win32.bind(0x00601014U, "USER32.dll", "GetClientRect"));
+    CHECK(win32.bind(0x00601018U, "OPENGL32.dll", "wglCreateContext"));
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    const auto sp_base = arena.alloc_region(0x10000U);
+    cpu.gpr[4] = sp_base + 0x8000U;
+
+    // Open `C:\BattleBrothers\data\data_001.dat` and read it back.
+    const auto path_va = heap.alloc_cstr("C:\\BattleBrothers\\data\\DATA_001.DAT");
+    call_import(rt, cpu, 0x00601000U, {path_va, 0x80000000U, 1U, 0U, 3U, 0x80U, 0U});
+    const std::uint32_t handle = cpu.gpr[0];
+    CHECK(handle != 0xFFFFFFFFU);
+
+    const auto rbuf = heap.alloc(64U, true);
+    const auto rcnt = heap.alloc(4U, true);
+    call_import(rt, cpu, 0x00601004U, {handle, rbuf, 15U, rcnt, 0U});
+    CHECK(cpu.gpr[0] == 1U);
+    CHECK(arena.read<std::uint32_t>(rcnt) == 15U);
+    CHECK(arena.read_cstr(rbuf) == "PK_TEST_ARCHIVE");
+    call_import(rt, cpu, 0x00601008U, {handle});
+
+    // FindFirstFileA wildcard discovery.
+    const auto mask_va = heap.alloc_cstr("C:\\BattleBrothers\\data\\*.dat");
+    const auto fd_va = heap.alloc(320U, true);
+    call_import(rt, cpu, 0x0060100CU, {mask_va, fd_va});
+    CHECK(cpu.gpr[0] != 0xFFFFFFFFU);
+    CHECK(arena.read_cstr(fd_va + 44U) == "data_001.dat");
+
+    // SHGetFolderPathA + widescreen GetClientRect (2412x1080) + wglCreateContext.
+    const auto docs_va = heap.alloc(260U, true);
+    call_import(rt, cpu, 0x00601010U, {0U, 5U, 0U, 0U, docs_va});
+    CHECK(arena.read_cstr(docs_va) == "C:\\Users\\Player\\Documents");
+
+    const auto rect_va = heap.alloc(16U, true);
+    call_import(rt, cpu, 0x00601014U, {0x00010001U, rect_va});
+    CHECK(arena.read<std::int32_t>(rect_va + 8U) == 2412);
+    CHECK(arena.read<std::int32_t>(rect_va + 12U) == 1080);
+
+    call_import(rt, cpu, 0x00601018U, {0x00020001U});
+    CHECK(wgl_reached);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_pe_tls_and_indirect_iat_stub() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+
+    // 1. Verify PE32 IMAGE_TLS_DIRECTORY32 template copy (e.g. MSVC `_Init_thread_epoch = INT32_MIN`).
+    const std::uint32_t raw_tls = arena.alloc_region(0x1000U);
+    const std::uint32_t idx_va = raw_tls + 0x100U;
+    const std::uint32_t dir_va = raw_tls + 0x200U;
+    arena.write<std::int32_t>(raw_tls + 0x04U, static_cast<std::int32_t>(0x80000000U));  // INT32_MIN
+    arena.write<std::uint32_t>(dir_va + 0x00U, raw_tls);          // StartAddressOfRawData
+    arena.write<std::uint32_t>(dir_va + 0x04U, raw_tls + 0x10U);  // EndAddressOfRawData
+    arena.write<std::uint32_t>(dir_va + 0x08U, idx_va);           // AddressOfIndex
+    arena.write<std::uint32_t>(dir_va + 0x0CU, 0U);               // AddressOfCallBacks
+    arena.write<std::uint32_t>(dir_va + 0x10U, 0x20U);            // SizeOfZeroFill
+    CHECK(proc.attach_pe_tls(thread.teb_va, dir_va));
+
+    const std::uint32_t assigned_idx = arena.read<std::uint32_t>(idx_va);
+    const std::uint32_t tls_array = arena.read<std::uint32_t>(thread.teb_va + obs::recomp::teb32::tebo::tls_pointer);
+    const std::uint32_t tls_block = arena.read<std::uint32_t>(tls_array + assigned_idx * 4U);
+    CHECK(tls_block != 0U);
+    CHECK(arena.read<std::int32_t>(tls_block + 0x04U) == static_cast<std::int32_t>(0x80000000U));
+
+    // 2. Verify committed IAT slot receives a synthetic stub VA that dispatches via hook_dispatch.
+    const std::uint32_t iat_page = arena.alloc_region(0x1000U);
+    const std::uint32_t slot_va = iat_page + 0x10U;
+    obs::recomp::shim::Win32Config cfg{};
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, cfg);
+    CHECK(win32.bind(slot_va, "OPENGL32.dll", "glGetIntegerv"));
+    const std::uint32_t stub_va = arena.read<std::uint32_t>(slot_va);
+    CHECK(stub_va >= obs::recomp::Runtime::kSyntheticStubBase);
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    const auto sp_base = arena.alloc_region(0x10000U);
+    cpu.gpr[4] = sp_base + 0x8000U;
+    const std::uint32_t major_va = heap.alloc(4U, true);
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], major_va);
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x821BU);  // GL_MAJOR_VERSION
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    rt.hooks()->dispatch(&cpu, stub_va);
+    CHECK(cpu.eip == 0x0040DEADU);
+    CHECK(arena.read<std::int32_t>(major_va) == 3);
+}
+
+}  // namespace
+
+int main() {
+    test_heap_and_ucrt_and_seh();
+    test_win32_fs_and_window_wgl();
+    test_pe_tls_and_indirect_iat_stub();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "m2_shims_test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("m2_shims_test: ALL PASSED\n");
+    return 0;
+}

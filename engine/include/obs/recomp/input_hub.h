@@ -1,0 +1,456 @@
+// Unified Thread-Safe Win32 Input Hub, Battle Brothers Hex Touch Gesture Engine & Issue #16
+// Unicode Custom Label Codec for OpenBros (M5, adapted from OpenWSE2).
+//
+// Bridges Android touch gestures, native USB/Bluetooth keyboard+mouse (`NativeKeyboardMapper`,
+// `CapturedPointerTracker`), and gamepads (`GamepadBindings`) into Win32 `USER32` messages
+// (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`) in logical guest pixel coordinates.
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace obs::recomp::shim {
+
+// Standard Win32 message IDs consumed by Battle Brothers' SFML/Win32 window loop.
+namespace wm {
+inline constexpr std::uint32_t kSize = 0x0005U;
+inline constexpr std::uint32_t kKeyDown = 0x0100U;
+inline constexpr std::uint32_t kKeyUp = 0x0101U;
+inline constexpr std::uint32_t kChar = 0x0102U;
+inline constexpr std::uint32_t kMouseMove = 0x0200U;
+inline constexpr std::uint32_t kLButtonDown = 0x0201U;
+inline constexpr std::uint32_t kLButtonUp = 0x0202U;
+inline constexpr std::uint32_t kRButtonDown = 0x0204U;
+inline constexpr std::uint32_t kRButtonUp = 0x0205U;
+inline constexpr std::uint32_t kMButtonDown = 0x0207U;
+inline constexpr std::uint32_t kMButtonUp = 0x0208U;
+inline constexpr std::uint32_t kMouseWheel = 0x020AU;
+}  // namespace wm
+
+struct Win32Msg {
+    std::uint32_t hwnd = 0x00010001U;
+    std::uint32_t message = 0U;
+    std::uint32_t wparam = 0U;
+    std::uint32_t lparam = 0U;
+    std::uint32_t time_ms = 0U;
+    std::int32_t pt_x = 0;
+    std::int32_t pt_y = 0;
+};
+
+struct HexGestureConfig {
+    std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
+    float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
+    float pinch_wheel_sensitivity = 1.0f;   // Pinch distance -> WM_MOUSEWHEEL delta multiplier
+    bool right_click_mode = false;          // HUD toggle: single tap acts as right-click
+};
+
+// Issue #16 (OpenWSE2): UTF-8 <-> `\uXXXX` JSON string escaping so Cyrillic, CJK, and Arabic
+// custom hotkey labels round-trip cleanly between Kotlin Android overlays and C++ JSON configs.
+[[nodiscard]] inline std::string encode_json_unicode(std::string_view utf8) {
+    std::string out;
+    out.reserve(utf8.size() + 8U);
+    for (std::size_t i = 0; i < utf8.size();) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        if (b0 < 0x80U) {
+            switch (b0) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (b0 < 0x20U) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04X", b0);
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(b0));
+                    }
+                    break;
+            }
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0U;
+        std::size_t len = 1U;
+        if ((b0 & 0xE0U) == 0xC0U && i + 1U < utf8.size()) {
+            cp = ((b0 & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU);
+            len = 2U;
+        } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < utf8.size()) {
+            cp = ((b0 & 0x0FU) << 12U) |
+                 ((static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                 (static_cast<unsigned char>(utf8[i + 2U]) & 0x3FU);
+            len = 3U;
+        } else if ((b0 & 0xF8U) == 0xF0U && i + 3U < utf8.size()) {
+            cp = ((b0 & 0x07U) << 18U) |
+                 ((static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU) << 12U) |
+                 ((static_cast<unsigned char>(utf8[i + 2U]) & 0x3FU) << 6U) |
+                 (static_cast<unsigned char>(utf8[i + 3U]) & 0x3FU);
+            len = 4U;
+        } else {
+            ++i;
+            continue;
+        }
+        i += len;
+        if (cp <= 0xFFFFU) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04X", cp);
+            out += buf;
+        } else {
+            const std::uint32_t v = cp - 0x10000U;
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "\\u%04X\\u%04X",
+                          0xD800U + (v >> 10U), 0xDC00U + (v & 0x3FFU));
+            out += buf;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string decode_json_unicode(std::string_view esc) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    auto append_utf8 = [](std::string& out, std::uint32_t cp) {
+        if (cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800U) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else if (cp < 0x10000U) {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else {
+            out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        }
+    };
+    std::string out;
+    out.reserve(esc.size());
+    for (std::size_t i = 0; i < esc.size(); ++i) {
+        if (esc[i] != '\\' || i + 1U >= esc.size()) {
+            out.push_back(esc[i]);
+            continue;
+        }
+        const char n = esc[++i];
+        if (n == 'u' && i + 4U < esc.size()) {
+            int h0 = hex_val(esc[i + 1U]), h1 = hex_val(esc[i + 2U]),
+                h2 = hex_val(esc[i + 3U]), h3 = hex_val(esc[i + 4U]);
+            if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                std::uint32_t cp = static_cast<std::uint32_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                i += 4U;
+                // Decode UTF-16 surrogate pair if present.
+                if (cp >= 0xD800U && cp <= 0xDBFFU && i + 6U < esc.size() &&
+                    esc[i + 1U] == '\\' && esc[i + 2U] == 'u') {
+                    int l0 = hex_val(esc[i + 3U]), l1 = hex_val(esc[i + 4U]),
+                        l2 = hex_val(esc[i + 5U]), l3 = hex_val(esc[i + 6U]);
+                    if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                        const std::uint32_t lo = static_cast<std::uint32_t>((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                        if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                            cp = 0x10000U + (((cp - 0xD800U) << 10U) | (lo - 0xDC00U));
+                            i += 6U;
+                        }
+                    }
+                }
+                append_utf8(out, cp);
+                continue;
+            }
+        }
+        switch (n) {
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: out.push_back(n); break;
+        }
+    }
+    return out;
+}
+
+class InputHub {
+public:
+    // Matches OpenWSE2 `NativeKeyboardMapper.aspectButtonScale`: keeps 20:9 phones at 1.0 and
+    // scales touch buttons cleanly on 16:9, 16:10, and 4:3 tablets.
+    [[nodiscard]] static float aspect_button_scale(float width_px, float height_px) noexcept {
+        if (width_px <= 1.0f || height_px <= 1.0f) return 1.0f;
+        return std::clamp((width_px / height_px) / 1.85f, 0.70f, 1.0f);
+    }
+
+    static constexpr std::uint32_t pack_xy(std::int32_t x, std::int32_t y) noexcept {
+        return (static_cast<std::uint32_t>(static_cast<std::uint16_t>(x)) & 0xFFFFU) |
+               ((static_cast<std::uint32_t>(static_cast<std::uint16_t>(y)) & 0xFFFFU) << 16U);
+    }
+
+    void set_hex_config(HexGestureConfig cfg) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        cfg.hover_hold_ms = std::clamp<std::uint32_t>(cfg.hover_hold_ms, 150U, 400U);
+        hex_cfg_ = cfg;
+    }
+
+    [[nodiscard]] HexGestureConfig hex_config() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return hex_cfg_;
+    }
+
+    // --- Direct Keyboard & Mouse injection (used by NativeKeyboardMapper / CapturedPointerTracker / Gamepad) ---
+    void push_key(std::uint32_t vk, bool down, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (vk < vk_down_.size()) vk_down_[vk] = down;
+        queue_.push_back({hwnd_, down ? wm::kKeyDown : wm::kKeyUp, vk, down ? 1U : 0xC0000001U, time_ms, cursor_x_, cursor_y_});
+    }
+
+    void push_char(std::uint32_t codepoint, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        queue_.push_back({hwnd_, wm::kChar, codepoint, 1U, time_ms, cursor_x_, cursor_y_});
+    }
+
+    void push_mouse_move(std::int32_t x, std::int32_t y, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cursor_x_ = x;
+        cursor_y_ = y;
+        queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(x, y), time_ms, x, y});
+    }
+
+    void push_mouse_button(int button /*0=L, 1=R, 2=M*/, bool down, std::int32_t x, std::int32_t y,
+                           std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cursor_x_ = x;
+        cursor_y_ = y;
+        std::uint32_t msg = wm::kLButtonDown;
+        if (button == 0) {
+            vk_down_[0x01] = down;
+            msg = down ? wm::kLButtonDown : wm::kLButtonUp;
+        } else if (button == 1) {
+            vk_down_[0x02] = down;
+            msg = down ? wm::kRButtonDown : wm::kRButtonUp;
+        } else {
+            vk_down_[0x04] = down;
+            msg = down ? wm::kMButtonDown : wm::kMButtonUp;
+        }
+        queue_.push_back({hwnd_, msg, current_mouse_wparam_locked(), pack_xy(x, y), time_ms, x, y});
+    }
+
+    void push_mouse_wheel(std::int32_t wheel_delta, std::int32_t x, std::int32_t y, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cursor_x_ = x;
+        cursor_y_ = y;
+        const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(wheel_delta)) << 16U) |
+                                 current_mouse_wparam_locked();
+        queue_.push_back({hwnd_, wm::kMouseWheel, wp, pack_xy(x, y), time_ms, x, y});
+    }
+
+    void push_resize(std::uint32_t logical_w, std::uint32_t logical_h) {
+        std::lock_guard<std::mutex> lock(mu_);
+        queue_.push_back({hwnd_, wm::kSize, 0U, pack_xy(static_cast<std::int32_t>(logical_w),
+                                                        static_cast<std::int32_t>(logical_h)), 0U, cursor_x_, cursor_y_});
+    }
+
+    // --- Battle Brothers Hex Touch Gesture State Machine ---
+    void on_touch_down(int pointer_id, float gx, float gy, std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (active_pointers_ == 0) {
+            p0_id_ = pointer_id;
+            p0_start_x_ = p0_x_ = gx;
+            p0_start_y_ = p0_y_ = gy;
+            p0_down_ms_ = now_ms;
+            gesture_ = GestureState::pending_tap;
+            active_pointers_ = 1;
+            cursor_x_ = static_cast<std::int32_t>(std::lround(gx));
+            cursor_y_ = static_cast<std::int32_t>(std::lround(gy));
+        } else if (active_pointers_ == 1 && pointer_id != p0_id_) {
+            // Cancel any pending middle-drag and enter 2-finger pinch / 2-finger tap right-click.
+            if (gesture_ == GestureState::panning) {
+                emit_mouse_btn_locked(2, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
+            }
+            p1_id_ = pointer_id;
+            p1_x_ = gx;
+            p1_y_ = gy;
+            pinch_last_dist_ = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
+            pinch_moved_ = false;
+            gesture_ = GestureState::two_finger;
+            active_pointers_ = 2;
+        }
+    }
+
+    void on_touch_move(int pointer_id, float gx, float gy, std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (pointer_id == p0_id_) {
+            p0_x_ = gx;
+            p0_y_ = gy;
+        } else if (pointer_id == p1_id_) {
+            p1_x_ = gx;
+            p1_y_ = gy;
+        } else {
+            return;
+        }
+
+        if (active_pointers_ == 1) {
+            const float dist = std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_);
+            const std::int32_t ix = static_cast<std::int32_t>(std::lround(p0_x_));
+            const std::int32_t iy = static_cast<std::int32_t>(std::lround(p0_y_));
+            if (gesture_ == GestureState::pending_tap && dist >= hex_cfg_.drag_threshold_px) {
+                gesture_ = GestureState::panning;
+                emit_mouse_btn_locked(2, true, static_cast<std::int32_t>(std::lround(p0_start_x_)),
+                                      static_cast<std::int32_t>(std::lround(p0_start_y_)),
+                                      static_cast<std::uint32_t>(now_ms));
+            }
+            cursor_x_ = ix;
+            cursor_y_ = iy;
+            queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(ix, iy),
+                              static_cast<std::uint32_t>(now_ms), ix, iy});
+        } else if (active_pointers_ == 2) {
+            const float dist = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
+            const float delta = dist - pinch_last_dist_;
+            if (std::fabs(delta) >= 12.0f) {
+                pinch_moved_ = true;
+                pinch_last_dist_ = dist;
+                const std::int32_t mx = static_cast<std::int32_t>(std::lround((p0_x_ + p1_x_) * 0.5f));
+                const std::int32_t my = static_cast<std::int32_t>(std::lround((p0_y_ + p1_y_) * 0.5f));
+                const std::int32_t wheel = static_cast<std::int32_t>(
+                    std::lround((delta > 0.0f ? 120.0f : -120.0f) * hex_cfg_.pinch_wheel_sensitivity));
+                const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(wheel)) << 16U) |
+                                         current_mouse_wparam_locked();
+                queue_.push_back({hwnd_, wm::kMouseWheel, wp, pack_xy(mx, my),
+                                  static_cast<std::uint32_t>(now_ms), mx, my});
+            }
+        }
+    }
+
+    // Call periodically (e.g. every frame) so a stationary finger triggers hover-tooltip at `hover_hold_ms`.
+    void tick_hover(std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (active_pointers_ == 1 && gesture_ == GestureState::pending_tap &&
+            now_ms >= p0_down_ms_ && (now_ms - p0_down_ms_) >= hex_cfg_.hover_hold_ms) {
+            gesture_ = GestureState::hovering;
+            const std::int32_t ix = static_cast<std::int32_t>(std::lround(p0_x_));
+            const std::int32_t iy = static_cast<std::int32_t>(std::lround(p0_y_));
+            cursor_x_ = ix;
+            cursor_y_ = iy;
+            queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
+        }
+    }
+
+    void on_touch_up(int pointer_id, float gx, float gy, std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const std::int32_t ix = static_cast<std::int32_t>(std::lround(gx));
+        const std::int32_t iy = static_cast<std::int32_t>(std::lround(gy));
+
+        if (active_pointers_ == 2) {
+            if (!pinch_moved_) {
+                // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
+                const std::int32_t rx = static_cast<std::int32_t>(std::lround(p0_x_));
+                const std::int32_t ry = static_cast<std::int32_t>(std::lround(p0_y_));
+                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(rx, ry), static_cast<std::uint32_t>(now_ms), rx, ry});
+                emit_mouse_btn_locked(1, true, rx, ry, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(1, false, rx, ry, static_cast<std::uint32_t>(now_ms));
+                pinch_moved_ = true;  // Prevent duplicate right-click when 2nd finger lifts.
+            }
+            active_pointers_ = 1;
+            if (pointer_id == p0_id_) {
+                p0_id_ = p1_id_;
+                p0_x_ = p1_x_;
+                p0_y_ = p1_y_;
+            }
+            p1_id_ = -1;
+            gesture_ = GestureState::consumed;
+            return;
+        }
+
+        if (active_pointers_ == 1 && pointer_id == p0_id_) {
+            if (gesture_ == GestureState::pending_tap) {
+                const int btn = hex_cfg_.right_click_mode ? 1 : 0;
+                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
+                emit_mouse_btn_locked(btn, true, ix, iy, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(btn, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+            } else if (gesture_ == GestureState::panning) {
+                emit_mouse_btn_locked(2, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+            }
+            // Note: `GestureState::hovering` intentionally emits NO click on release!
+            active_pointers_ = 0;
+            p0_id_ = -1;
+            gesture_ = GestureState::idle;
+        }
+    }
+
+    // --- Guest USER32 queries ---
+    [[nodiscard]] bool peek_message(Win32Msg& out, bool remove) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (queue_.empty()) return false;
+        out = queue_.front();
+        if (remove) queue_.pop_front();
+        return true;
+    }
+
+    [[nodiscard]] std::size_t pending_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return queue_.size();
+    }
+
+    [[nodiscard]] bool is_vk_down(std::uint32_t vk) const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return vk < vk_down_.size() ? vk_down_[vk] : false;
+    }
+
+    void cursor_pos(std::int32_t& x, std::int32_t& y) const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        x = cursor_x_;
+        y = cursor_y_;
+    }
+
+private:
+    enum class GestureState { idle, pending_tap, hovering, panning, two_finger, consumed };
+
+    std::uint32_t current_mouse_wparam_locked() const noexcept {
+        std::uint32_t wp = 0U;
+        if (vk_down_[0x01]) wp |= 0x0001U;  // MK_LBUTTON
+        if (vk_down_[0x02]) wp |= 0x0002U;  // MK_RBUTTON
+        if (vk_down_[0x10]) wp |= 0x0004U;  // MK_SHIFT
+        if (vk_down_[0x11]) wp |= 0x0008U;  // MK_CONTROL
+        if (vk_down_[0x04]) wp |= 0x0010U;  // MK_MBUTTON
+        return wp;
+    }
+
+    void emit_mouse_btn_locked(int btn, bool down, std::int32_t x, std::int32_t y, std::uint32_t t) {
+        cursor_x_ = x;
+        cursor_y_ = y;
+        std::uint32_t msg = wm::kLButtonDown;
+        if (btn == 0) { vk_down_[0x01] = down; msg = down ? wm::kLButtonDown : wm::kLButtonUp; }
+        else if (btn == 1) { vk_down_[0x02] = down; msg = down ? wm::kRButtonDown : wm::kRButtonUp; }
+        else { vk_down_[0x04] = down; msg = down ? wm::kMButtonDown : wm::kMButtonUp; }
+        queue_.push_back({hwnd_, msg, current_mouse_wparam_locked(), pack_xy(x, y), t, x, y});
+    }
+
+    mutable std::mutex mu_;
+    std::uint32_t hwnd_ = 0x00010001U;
+    HexGestureConfig hex_cfg_{};
+    std::array<bool, 256> vk_down_{};
+    std::int32_t cursor_x_ = 0;
+    std::int32_t cursor_y_ = 0;
+    std::deque<Win32Msg> queue_;
+
+    int active_pointers_ = 0;
+    int p0_id_ = -1;
+    int p1_id_ = -1;
+    float p0_start_x_ = 0.0f, p0_start_y_ = 0.0f;
+    float p0_x_ = 0.0f, p0_y_ = 0.0f;
+    float p1_x_ = 0.0f, p1_y_ = 0.0f;
+    std::uint64_t p0_down_ms_ = 0U;
+    float pinch_last_dist_ = 0.0f;
+    bool pinch_moved_ = false;
+    GestureState gesture_ = GestureState::idle;
+};
+
+}  // namespace obs::recomp::shim

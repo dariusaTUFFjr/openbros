@@ -1,0 +1,1103 @@
+// 32-bit Universal CRT (`api-ms-win-crt-*` / `ucrtbase.dll`) native shim for OpenBros M2.
+// Covers all 159 UCRT imports required by BattleBrothers.exe, msvcp140.dll, and vcruntime140.dll
+// using GuestArena + GuestHeap + exact x86-32 calling conventions (cdecl, x87 ST(0) returns,
+// `_libm_sse2_*_precise` XMM0/XMM1 ABI, and `_CIatan2`/`_CIfmod`/`_CIlog` x87 ABI).
+
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <cwctype>
+#include <functional>
+#include <mutex>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "obs/recomp/cpu_state.h"
+#include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_heap.h"
+#include "obs/recomp/runtime.h"
+
+namespace obs::recomp::shim {
+
+// Helper to invoke a 32-bit guest `cdecl` callback from inside a host shim (e.g. `_initterm`, `bsearch`).
+inline std::uint32_t call_guest_cdecl(Runtime& rt, CpuState& caller, GuestAddr fn_va,
+                                      std::initializer_list<std::uint32_t> args) {
+    GuestFn fn = rt.find(fn_va);
+    if (fn == nullptr) return 0U;
+    CpuState sub = caller;
+    auto& arena = rt.arena();
+    constexpr std::uint32_t kRetSentinel = 0x0000CAFEU;
+    sub.gpr[4] = (sub.gpr[4] - 64U) & ~15U;
+    std::vector<std::uint32_t> rev(args.begin(), args.end());
+    for (auto it = rev.rbegin(); it != rev.rend(); ++it) {
+        sub.gpr[4] -= 4U;
+        arena.write<std::uint32_t>(sub.gpr[4], *it);
+    }
+    sub.gpr[4] -= 4U;
+    arena.write<std::uint32_t>(sub.gpr[4], kRetSentinel);
+    sub.eip = fn_va;
+    fn(&sub);
+    return sub.gpr[0];
+}
+
+// Formats a guest `printf`-family format string reading 32-bit `va_list` arguments from `GuestArena`.
+inline std::string format_guest_printf(const GuestArena& arena, const std::string& fmt,
+                                       GuestAddr va_list_ptr) {
+    std::string out;
+    GuestAddr ap = va_list_ptr;
+    auto next_u32 = [&]() -> std::uint32_t {
+        const std::uint32_t v = arena.read<std::uint32_t>(ap);
+        ap += 4U;
+        return v;
+    };
+    auto next_u64 = [&]() -> std::uint64_t {
+        const std::uint64_t v = arena.read<std::uint64_t>(ap);
+        ap += 8U;
+        return v;
+    };
+    auto next_dbl = [&]() -> double {
+        const std::uint64_t raw = next_u64();
+        double d = 0.0;
+        std::memcpy(&d, &raw, 8U);
+        return d;
+    };
+
+    for (std::size_t i = 0; i < fmt.size();) {
+        if (fmt[i] != '%') {
+            out.push_back(fmt[i++]);
+            continue;
+        }
+        if (i + 1U < fmt.size() && fmt[i + 1U] == '%') {
+            out.push_back('%');
+            i += 2U;
+            continue;
+        }
+        const std::size_t spec_start = i++;
+        // Parse flags/width/precision
+        while (i < fmt.size() && std::strchr("-+ #0", fmt[i]) != nullptr) ++i;
+        int dyn_width = -1;
+        if (i < fmt.size() && fmt[i] == '*') {
+            dyn_width = static_cast<int>(next_u32());
+            ++i;
+        } else {
+            while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) ++i;
+        }
+        int dyn_prec = -1;
+        if (i < fmt.size() && fmt[i] == '.') {
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') {
+                dyn_prec = static_cast<int>(next_u32());
+                ++i;
+            } else {
+                while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) ++i;
+            }
+        }
+        // Length modifiers
+        bool is_ll = false;
+        bool is_l = false;
+        if (i + 1U < fmt.size() && fmt[i] == 'l' && fmt[i + 1U] == 'l') { is_ll = true; i += 2U; }
+        else if (i + 2U < fmt.size() && fmt[i] == 'I' && fmt[i + 1U] == '6' && fmt[i + 2U] == '4') { is_ll = true; i += 3U; }
+        else if (i + 2U < fmt.size() && fmt[i] == 'I' && fmt[i + 1U] == '3' && fmt[i + 2U] == '2') { i += 3U; }
+        else if (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'z' || fmt[i] == 'j' || fmt[i] == 't')) {
+            is_l = (fmt[i] == 'l');
+            ++i;
+            if (i < fmt.size() && fmt[i] == 'h') ++i;
+        }
+        if (i >= fmt.size()) break;
+        const char conv = fmt[i++];
+        std::string spec = fmt.substr(spec_start, i - spec_start);
+        // Normalize MSVC `I64` -> `ll` for host snprintf.
+        if (const auto pos = spec.find("I64"); pos != std::string::npos) {
+            spec.replace(pos, 3U, "ll");
+        }
+        if (const auto pos = spec.find("I32"); pos != std::string::npos) {
+            spec.erase(pos, 3U);
+        }
+        char buf[512] = {};
+        auto emit_fmt = [&](auto val) {
+            int n = 0;
+            if (dyn_width >= 0 && dyn_prec >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_width, dyn_prec, val);
+            else if (dyn_width >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_width, val);
+            else if (dyn_prec >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_prec, val);
+            else n = std::snprintf(buf, sizeof(buf), spec.c_str(), val);
+            if (n > 0) out.append(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        };
+
+        switch (conv) {
+            case 'd': case 'i':
+                if (is_ll) emit_fmt(static_cast<long long>(next_u64()));
+                else emit_fmt(static_cast<int>(next_u32()));
+                break;
+            case 'u': case 'x': case 'X': case 'o':
+                if (is_ll) emit_fmt(static_cast<unsigned long long>(next_u64()));
+                else emit_fmt(static_cast<unsigned int>(next_u32()));
+                break;
+            case 'p': {
+                const std::uint32_t pv = next_u32();
+                const int n = std::snprintf(buf, sizeof(buf), "%08X", pv);
+                if (n > 0) out.append(buf, static_cast<std::size_t>(n));
+                break;
+            }
+            case 'c':
+                emit_fmt(static_cast<int>(next_u32()));
+                break;
+            case 's': {
+                const GuestAddr p = next_u32();
+                const std::string str = p != 0U ? arena.read_cstr(p) : "(null)";
+                (void)is_l;
+                if (dyn_width >= 0 && dyn_prec >= 0) {
+                    const int n = std::snprintf(buf, sizeof(buf), "%*.*s", dyn_width, dyn_prec, str.c_str());
+                    if (n > 0) out.append(buf, static_cast<std::size_t>(std::min<int>(n, 511)));
+                } else {
+                    out.append(str);
+                }
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
+                emit_fmt(next_dbl());
+                break;
+            default:
+                out.append(spec);
+                break;
+        }
+    }
+    return out;
+}
+
+class Ucrt32Shim {
+public:
+    Ucrt32Shim(Runtime& rt, GuestHeap& heap) : rt_(rt), arena_(rt.arena()), heap_(heap) {
+        // Reserve guest static CRT storage: errno, commode, fmode, argc, argv, cmdline, iob[3], pctype[256], lconv.
+        errno_va_ = heap_.alloc(4U, true);
+        commode_va_ = heap_.alloc(4U, true);
+        argc_va_ = heap_.alloc(4U, true);
+        argv_va_ = heap_.alloc(4U, true);
+        iob_va_ = heap_.alloc(3U * 32U, true);
+        pctype_va_ = heap_.alloc(256U * 2U, true);
+        lconv_va_ = heap_.alloc(128U, true);
+        lc_locale_names_va_ = heap_.alloc(6U * 4U, true);  // wchar_t* [6] all null for "C" locale
+        localtime_va_ = heap_.alloc(64U, true);
+        strerror_va_ = heap_.alloc(256U, true);
+        cmdline_va_ = heap_.alloc_cstr("C:\\BattleBrothers\\win32\\BattleBrothers.exe");
+
+        const GuestAddr argv_arr = heap_.alloc(8U, true);
+        arena_.write<std::uint32_t>(argv_arr, cmdline_va_);
+        arena_.write<std::uint32_t>(argc_va_, 1U);
+        arena_.write<std::uint32_t>(argv_va_, argv_arr);
+
+        // Populate standard C locale `_pctype` table (MSVC flags: 1=upper, 2=lower, 4=digit, 8=space, 16=punct, 32=cntrl, 64=blank, 128=hex).
+        for (int ch = 0; ch < 256; ++ch) {
+            std::uint16_t m = 0U;
+            if (std::isupper(ch)) m |= 0x0001U;
+            if (std::islower(ch)) m |= 0x0002U;
+            if (std::isdigit(ch)) m |= 0x0004U;
+            if (std::isspace(ch)) m |= 0x0008U;
+            if (std::ispunct(ch)) m |= 0x0010U;
+            if (std::iscntrl(ch)) m |= 0x0020U;
+            if (ch == ' ' || ch == '\t') m |= 0x0040U;
+            if (std::isxdigit(ch)) m |= 0x0080U;
+            arena_.write<std::uint16_t>(pctype_va_ + static_cast<std::uint32_t>(ch) * 2U, m);
+        }
+        // Minimal C locale `lconv` (decimal_point = ".", thousands_sep = "", grouping = "").
+        const GuestAddr dot = heap_.alloc_cstr(".");
+        const GuestAddr empty = heap_.alloc_cstr("");
+        arena_.write<std::uint32_t>(lconv_va_ + 0U, dot);
+        for (std::uint32_t off = 4U; off < 40U; off += 4U) {
+            arena_.write<std::uint32_t>(lconv_va_ + off, empty);
+        }
+    }
+
+    ~Ucrt32Shim() {
+        for (auto& [_, f] : files_) {
+            if (f != nullptr && f != stdin && f != stdout && f != stderr) {
+                std::fclose(f);
+            }
+        }
+    }
+
+    // Optional path translator (Win32 path -> host path) wired by Win32Shim.
+    std::function<std::string(const std::string&)> map_path;
+    // Optional callback invoked when guest calls `exit`/`_exit`/`abort`.
+    std::function<void(int)> on_exit;
+    // Optional callback invoked when guest calls `_beginthreadex`.
+    std::function<std::uint32_t(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out)> on_spawn_thread;
+
+    bool bind(std::uint32_t slot_va, const std::string& name) {
+        auto reg = [&](Runtime::ImportShim fn) {
+            rt_.register_import(slot_va, std::move(fn));
+            return true;
+        };
+
+        auto read_xmm0_f64 = [](const CpuState& s) -> double {
+            double d = 0.0;
+            std::memcpy(&d, s.xmm[0], 8U);
+            return d;
+        };
+        auto read_xmm1_f64 = [](const CpuState& s) -> double {
+            double d = 0.0;
+            std::memcpy(&d, s.xmm[1], 8U);
+            return d;
+        };
+        auto write_xmm0_f64 = [](CpuState& s, double d) {
+            std::memcpy(s.xmm[0], &d, 8U);
+        };
+        auto read_arg_f64 = [&](const CpuState& s, std::uint32_t byte_off) -> double {
+            double d = 0.0;
+            const std::uint64_t raw = arena_.read<std::uint64_t>(s.gpr[4] + 4U + byte_off);
+            std::memcpy(&d, &raw, 8U);
+            return d;
+        };
+
+        // --- Heap ---
+        if (name == "malloc" || name == "_malloc_base") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = heap_.alloc(rt_.stack_arg32(s, 0U), false);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "calloc" || name == "_calloc_base") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const std::size_t n = rt_.stack_arg32(s, 0U);
+                const std::size_t sz = rt_.stack_arg32(s, 1U);
+                s.gpr[0] = heap_.alloc(n * sz, true);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "realloc" || name == "_realloc_base") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = heap_.realloc(rt_.stack_arg32(s, 0U), rt_.stack_arg32(s, 1U));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "free" || name == "_free_base") {
+            return reg([this](CpuState& s, GuestArena&) {
+                heap_.free(rt_.stack_arg32(s, 0U));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_callnewh" || name == "_set_new_mode" || name == "_set_new_handler") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+        }
+
+        // --- Startup & Runtime ---
+        if (name == "_initterm") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr first = rt_.stack_arg32(s, 0U);
+                const GuestAddr last = rt_.stack_arg32(s, 1U);
+                for (GuestAddr p = first; p < last; p += 4U) {
+                    const GuestAddr fn = a.read<std::uint32_t>(p);
+                    if (fn != 0U) (void)call_guest_cdecl(rt_, s, fn, {});
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_initterm_e") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr first = rt_.stack_arg32(s, 0U);
+                const GuestAddr last = rt_.stack_arg32(s, 1U);
+                std::uint32_t rc = 0U;
+                for (GuestAddr p = first; p < last && rc == 0U; p += 4U) {
+                    const GuestAddr fn = a.read<std::uint32_t>(p);
+                    if (fn != 0U) rc = call_guest_cdecl(rt_, s, fn, {});
+                }
+                s.gpr[0] = rc;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_initialize_onexit_table" || name == "_register_onexit_function" ||
+            name == "_execute_onexit_table" || name == "_crt_atexit" ||
+            name == "_register_thread_local_exe_atexit_callback" ||
+            name == "_configure_narrow_argv" || name == "_initialize_narrow_environment" ||
+            name == "_set_app_type" || name == "_set_fmode" || name == "_controlfp_s" ||
+            name == "_configthreadlocale" || name == "__setusermatherr" ||
+            name == "_seh_filter_exe" || name == "_seh_filter_dll" ||
+            name == "_lock_file" || name == "_unlock_file" ||
+            name == "_lock_locales" || name == "_unlock_locales" ||
+            name == "set_terminate") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+        }
+        if (name == "_errno") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = errno_va_; rt_.return_from_import(s); });
+        }
+        if (name == "__p___argc") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = argc_va_; rt_.return_from_import(s); });
+        }
+        if (name == "__p___argv") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = argv_va_; rt_.return_from_import(s); });
+        }
+        if (name == "__p__commode") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = commode_va_; rt_.return_from_import(s); });
+        }
+        if (name == "_get_narrow_winmain_command_line") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = cmdline_va_; rt_.return_from_import(s); });
+        }
+        if (name == "__acrt_iob_func") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const std::uint32_t idx = rt_.stack_arg32(s, 0U);
+                s.gpr[0] = iob_va_ + (idx < 3U ? idx : 1U) * 32U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "exit" || name == "_exit" || name == "_cexit" || name == "_c_exit" ||
+            name == "abort" || name == "terminate" || name == "_wassert" ||
+            name == "_invalid_parameter_noinfo" || name == "_invalid_parameter_noinfo_noreturn") {
+            return reg([this, name](CpuState& s, GuestArena&) {
+                const int code = (name == "abort" || name == "terminate") ? 3 : static_cast<int>(rt_.stack_arg32(s, 0U));
+                if (on_exit) on_exit(code);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strerror") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const char* msg = std::strerror(static_cast<int>(rt_.stack_arg32(s, 0U)));
+                const std::string txt = msg != nullptr ? msg : "error";
+                const std::size_t n = std::min<std::size_t>(txt.size(), 255U);
+                std::memcpy(arena_.guest_ptr(strerror_va_), txt.c_str(), n);
+                arena_.write<char>(strerror_va_ + static_cast<std::uint32_t>(n), '\0');
+                s.gpr[0] = strerror_va_;
+                rt_.return_from_import(s);
+            });
+        }
+
+        // --- SSE2 precise libm (XMM0 / XMM1 -> XMM0) ---
+        auto reg_sse1 = [&](double (*fn)(double)) {
+            return reg([this, fn, read_xmm0_f64, write_xmm0_f64](CpuState& s, GuestArena&) {
+                write_xmm0_f64(s, fn(read_xmm0_f64(s)));
+                rt_.return_from_import(s);
+            });
+        };
+        if (name == "_libm_sse2_sin_precise")   return reg_sse1(&std::sin);
+        if (name == "_libm_sse2_cos_precise")   return reg_sse1(&std::cos);
+        if (name == "_libm_sse2_tan_precise")   return reg_sse1(&std::tan);
+        if (name == "_libm_sse2_asin_precise")  return reg_sse1(&std::asin);
+        if (name == "_libm_sse2_acos_precise")  return reg_sse1(&std::acos);
+        if (name == "_libm_sse2_atan_precise")  return reg_sse1(&std::atan);
+        if (name == "_libm_sse2_exp_precise")   return reg_sse1(&std::exp);
+        if (name == "_libm_sse2_log_precise")   return reg_sse1(&std::log);
+        if (name == "_libm_sse2_log10_precise") return reg_sse1(&std::log10);
+        if (name == "_libm_sse2_sqrt_precise")  return reg_sse1(&std::sqrt);
+        if (name == "_libm_sse2_pow_precise") {
+            return reg([this, read_xmm0_f64, read_xmm1_f64, write_xmm0_f64](CpuState& s, GuestArena&) {
+                write_xmm0_f64(s, std::pow(read_xmm0_f64(s), read_xmm1_f64(s)));
+                rt_.return_from_import(s);
+            });
+        }
+
+        // --- x87 intrinsic math (_CI*) ---
+        if (name == "_CIatan2") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const double x = fpu_pop(s);
+                const double y = fpu_pop(s);
+                fpu_push(s, std::atan2(y, x));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_CIfmod") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const double y = fpu_pop(s);
+                const double x = fpu_pop(s);
+                fpu_push(s, std::fmod(x, y));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_CIlog") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const double x = fpu_pop(s);
+                fpu_push(s, std::log(x));
+                rt_.return_from_import(s);
+            });
+        }
+
+        // --- Standard cdecl math (returns in x87 ST(0)) ---
+        if (name == "ceil") {
+            return reg([this, read_arg_f64](CpuState& s, GuestArena&) {
+                fpu_push(s, std::ceil(read_arg_f64(s, 0U)));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "floor") {
+            return reg([this, read_arg_f64](CpuState& s, GuestArena&) {
+                fpu_push(s, std::floor(read_arg_f64(s, 0U)));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "ldexp") {
+            return reg([this, read_arg_f64](CpuState& s, GuestArena&) {
+                const double x = read_arg_f64(s, 0U);
+                const int exp = static_cast<int>(rt_.stack_arg32(s, 2U));
+                fpu_push(s, std::ldexp(x, exp));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "frexp") {
+            return reg([this, read_arg_f64](CpuState& s, GuestArena& a) {
+                const double x = read_arg_f64(s, 0U);
+                const GuestAddr exp_ptr = rt_.stack_arg32(s, 2U);
+                int exp = 0;
+                fpu_push(s, std::frexp(x, &exp));
+                if (exp_ptr != 0U) a.write<std::int32_t>(exp_ptr, exp);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "log2f") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const std::uint32_t raw = rt_.stack_arg32(s, 0U);
+                float f = 0.0f;
+                std::memcpy(&f, &raw, 4U);
+                fpu_push(s, static_cast<double>(std::log2(f)));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_except1") {
+            return reg([this](CpuState& s, GuestArena&) { fpu_push(s, 0.0); rt_.return_from_import(s); });
+        }
+
+        // --- Stdio / Printf ---
+        if (name == "__stdio_common_vsprintf" || name == "__stdio_common_vsprintf_s" ||
+            name == "__stdio_common_vsnprintf_s") {
+            return reg([this, name](CpuState& s, GuestArena& a) {
+                // (uint64 options, char* buf, size_t buf_cnt, [size_t max_cnt for vsnprintf_s], const char* fmt, locale, va_list)
+                const GuestAddr buf = rt_.stack_arg32(s, 2U);
+                const std::uint32_t buf_cnt = rt_.stack_arg32(s, 3U);
+                const std::uint32_t fmt_idx = (name == "__stdio_common_vsnprintf_s") ? 5U : 4U;
+                const GuestAddr fmt_va = rt_.stack_arg32(s, fmt_idx);
+                const GuestAddr ap = rt_.stack_arg32(s, fmt_idx + 2U);
+                const std::string text = format_guest_printf(a, a.read_cstr(fmt_va), ap);
+                if (buf != 0U && buf_cnt > 0U) {
+                    const std::size_t n = std::min<std::size_t>(text.size(), buf_cnt - 1U);
+                    std::memcpy(a.guest_ptr(buf), text.c_str(), n);
+                    a.write<char>(buf + static_cast<std::uint32_t>(n), '\0');
+                }
+                s.gpr[0] = static_cast<std::uint32_t>(text.size());
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "__stdio_common_vfprintf") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr stream = rt_.stack_arg32(s, 2U);
+                const GuestAddr fmt_va = rt_.stack_arg32(s, 3U);
+                const GuestAddr ap = rt_.stack_arg32(s, 5U);
+                const std::string text = format_guest_printf(a, a.read_cstr(fmt_va), ap);
+                std::FILE* fp = resolve_file(stream);
+                if (fp != nullptr) {
+                    std::fwrite(text.data(), 1U, text.size(), fp);
+                }
+                s.gpr[0] = static_cast<std::uint32_t>(text.size());
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "__stdio_common_vsscanf") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fopen_s") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr out_fp = rt_.stack_arg32(s, 0U);
+                const std::string path = translate_path(a.read_cstr(rt_.stack_arg32(s, 1U)));
+                const std::string mode = a.read_cstr(rt_.stack_arg32(s, 2U));
+                std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
+                if (fp != nullptr) {
+                    if (path.find("log.html") != std::string::npos) std::setvbuf(fp, nullptr, _IONBF, 0);
+                    const GuestAddr handle = alloc_file(fp);
+                    if (out_fp != 0U) a.write<std::uint32_t>(out_fp, handle);
+                    s.gpr[0] = 0U;
+                } else {
+                    if (out_fp != 0U) a.write<std::uint32_t>(out_fp, 0U);
+                    s.gpr[0] = ENOENT;
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_fsopen" || name == "_wfsopen") {
+            return reg([this, name](CpuState& s, GuestArena& a) {
+                const std::string path = translate_path(
+                    name == "_wfsopen" ? read_utf16_as_ascii(rt_.stack_arg32(s, 0U))
+                                       : a.read_cstr(rt_.stack_arg32(s, 0U)));
+                const std::string mode = name == "_wfsopen"
+                                             ? read_utf16_as_ascii(rt_.stack_arg32(s, 1U))
+                                             : a.read_cstr(rt_.stack_arg32(s, 1U));
+                std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
+                if (fp != nullptr && path.find("log.html") != std::string::npos) {
+                    std::setvbuf(fp, nullptr, _IONBF, 0);
+                }
+                s.gpr[0] = fp != nullptr ? alloc_file(fp) : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fclose") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const GuestAddr h = rt_.stack_arg32(s, 0U);
+                auto it = files_.find(h);
+                if (it != files_.end()) {
+                    if (it->second != stdin && it->second != stdout && it->second != stderr) {
+                        std::fclose(it->second);
+                    }
+                    files_.erase(it);
+                }
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fread") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                const std::size_t sz = rt_.stack_arg32(s, 1U);
+                const std::size_t cnt = rt_.stack_arg32(s, 2U);
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 3U));
+                s.gpr[0] = (fp != nullptr && dst != 0U)
+                               ? static_cast<std::uint32_t>(std::fread(a.guest_ptr(dst), sz, cnt, fp))
+                               : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fwrite") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr src = rt_.stack_arg32(s, 0U);
+                const std::size_t sz = rt_.stack_arg32(s, 1U);
+                const std::size_t cnt = rt_.stack_arg32(s, 2U);
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 3U));
+                s.gpr[0] = (fp != nullptr && src != 0U)
+                               ? static_cast<std::uint32_t>(std::fwrite(a.guest_ptr(src), sz, cnt, fp))
+                               : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fseek" || name == "_fseeki64") {
+            return reg([this, name](CpuState& s, GuestArena& a) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                long off = 0;
+                int origin = 0;
+                if (name == "_fseeki64") {
+                    off = static_cast<long>(a.read<std::int64_t>(s.gpr[4] + 8U));
+                    origin = static_cast<int>(rt_.stack_arg32(s, 3U));
+                } else {
+                    off = static_cast<long>(static_cast<std::int32_t>(rt_.stack_arg32(s, 1U)));
+                    origin = static_cast<int>(rt_.stack_arg32(s, 2U));
+                }
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fseek(fp, off, origin)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "ftell") {
+            return reg([this](CpuState& s, GuestArena&) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ftell(fp)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fflush") {
+            return reg([this](CpuState& s, GuestArena&) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fflush(fp)) : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "feof") {
+            return reg([this](CpuState& s, GuestArena&) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::feof(fp)) : 1U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "ferror") {
+            return reg([this](CpuState& s, GuestArena&) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ferror(fp)) : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fgetc" || name == "fgetwc") {
+            return reg([this](CpuState& s, GuestArena&) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fgetc(fp)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fputc" || name == "fputwc") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const int ch = static_cast<int>(rt_.stack_arg32(s, 0U));
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fputc(ch, fp)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fputs") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const std::string txt = a.read_cstr(rt_.stack_arg32(s, 0U));
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fputs(txt.c_str(), fp)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "ungetc" || name == "ungetwc") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const int ch = static_cast<int>(rt_.stack_arg32(s, 0U));
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
+                s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ungetc(ch, fp)) : ~0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fgetpos") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                const GuestAddr out_pos = rt_.stack_arg32(s, 1U);
+                if (fp != nullptr && out_pos != 0U) {
+                    a.write<std::int64_t>(out_pos, static_cast<std::int64_t>(std::ftell(fp)));
+                    s.gpr[0] = 0U;
+                } else {
+                    s.gpr[0] = 1U;
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "fsetpos") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
+                const GuestAddr pos_ptr = rt_.stack_arg32(s, 1U);
+                if (fp != nullptr && pos_ptr != 0U) {
+                    s.gpr[0] = static_cast<std::uint32_t>(
+                        std::fseek(fp, static_cast<long>(a.read<std::int64_t>(pos_ptr)), SEEK_SET));
+                } else {
+                    s.gpr[0] = 1U;
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "setvbuf" || name == "_get_stream_buffer_pointers") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+        }
+
+        // --- Strings & Convert ---
+        if (name == "strcpy_s") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                const std::uint32_t cap = rt_.stack_arg32(s, 1U);
+                const std::string src = a.read_cstr(rt_.stack_arg32(s, 2U));
+                if (dst != 0U && cap > 0U) {
+                    const std::size_t n = std::min<std::size_t>(src.size(), cap - 1U);
+                    std::memcpy(a.guest_ptr(dst), src.c_str(), n);
+                    a.write<char>(dst + static_cast<std::uint32_t>(n), '\0');
+                }
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strcat_s") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                const std::uint32_t cap = rt_.stack_arg32(s, 1U);
+                const std::string cur = a.read_cstr(dst);
+                const std::string add = a.read_cstr(rt_.stack_arg32(s, 2U));
+                const std::string full = cur + add;
+                if (dst != 0U && cap > 0U) {
+                    const std::size_t n = std::min<std::size_t>(full.size(), cap - 1U);
+                    std::memcpy(a.guest_ptr(dst), full.c_str(), n);
+                    a.write<char>(dst + static_cast<std::uint32_t>(n), '\0');
+                }
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strncpy") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                const GuestAddr src = rt_.stack_arg32(s, 1U);
+                const std::size_t n = rt_.stack_arg32(s, 2U);
+                if (dst != 0U && src != 0U) {
+                    std::strncpy(a.guest_ptr<char>(dst), a.guest_ptr<const char>(src), n);
+                }
+                s.gpr[0] = dst;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strncmp") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const auto* p1 = a.guest_ptr<const char>(rt_.stack_arg32(s, 0U));
+                const auto* p2 = a.guest_ptr<const char>(rt_.stack_arg32(s, 1U));
+                const std::size_t n = rt_.stack_arg32(s, 2U);
+                s.gpr[0] = (p1 && p2) ? static_cast<std::uint32_t>(std::strncmp(p1, p2, n)) : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strcspn") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const auto* p1 = a.guest_ptr<const char>(rt_.stack_arg32(s, 0U));
+                const auto* p2 = a.guest_ptr<const char>(rt_.stack_arg32(s, 1U));
+                s.gpr[0] = (p1 && p2) ? static_cast<std::uint32_t>(std::strcspn(p1, p2)) : 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_strdup") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                s.gpr[0] = heap_.alloc_cstr(a.read_cstr(rt_.stack_arg32(s, 0U)));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_wcsdup" || name == "wcscpy_s" || name == "wcsnlen" || name == "__strncnt") {
+            return reg([this, name](CpuState& s, GuestArena& a) {
+                if (name == "__strncnt") {
+                    const auto* p = a.guest_ptr<const char>(rt_.stack_arg32(s, 0U));
+                    const std::size_t maxn = rt_.stack_arg32(s, 1U);
+                    std::size_t n = 0;
+                    while (p && n < maxn && p[n] != '\0') ++n;
+                    s.gpr[0] = static_cast<std::uint32_t>(n);
+                } else if (name == "wcsnlen") {
+                    const GuestAddr p = rt_.stack_arg32(s, 0U);
+                    const std::size_t maxn = rt_.stack_arg32(s, 1U);
+                    std::size_t n = 0;
+                    while (p != 0U && n < maxn && a.read<std::uint16_t>(p + static_cast<std::uint32_t>(n) * 2U) != 0U) ++n;
+                    s.gpr[0] = static_cast<std::uint32_t>(n);
+                } else if (name == "wcscpy_s") {
+                    const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                    const std::uint32_t cap = rt_.stack_arg32(s, 1U);
+                    const GuestAddr src = rt_.stack_arg32(s, 2U);
+                    std::uint32_t i = 0;
+                    while (dst != 0U && src != 0U && i + 1U < cap) {
+                        const std::uint16_t ch = a.read<std::uint16_t>(src + i * 2U);
+                        a.write<std::uint16_t>(dst + i * 2U, ch);
+                        if (ch == 0U) break;
+                        ++i;
+                    }
+                    if (dst != 0U && cap > 0U && i + 1U == cap) a.write<std::uint16_t>(dst + i * 2U, 0U);
+                    s.gpr[0] = 0U;
+                } else {
+                    const GuestAddr src = rt_.stack_arg32(s, 0U);
+                    std::u16string ws;
+                    for (std::uint32_t i = 0; src != 0U && i < 65536U; ++i) {
+                        const std::uint16_t ch = a.read<std::uint16_t>(src + i * 2U);
+                        if (ch == 0U) break;
+                        ws.push_back(static_cast<char16_t>(ch));
+                    }
+                    s.gpr[0] = heap_.alloc_wstr(ws);
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strtok") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                GuestAddr p = rt_.stack_arg32(s, 0U);
+                const std::string delims = a.read_cstr(rt_.stack_arg32(s, 1U));
+                if (p == 0U) p = strtok_cursor_;
+                if (p == 0U) { s.gpr[0] = 0U; rt_.return_from_import(s); return; }
+                while (true) {
+                    const char ch = a.read<char>(p);
+                    if (ch == '\0') { strtok_cursor_ = 0U; s.gpr[0] = 0U; rt_.return_from_import(s); return; }
+                    if (delims.find(ch) == std::string::npos) break;
+                    ++p;
+                }
+                const GuestAddr start = p;
+                while (true) {
+                    const char ch = a.read<char>(p);
+                    if (ch == '\0') { strtok_cursor_ = 0U; break; }
+                    if (delims.find(ch) != std::string::npos) {
+                        a.write<char>(p, '\0');
+                        strtok_cursor_ = p + 1U;
+                        break;
+                    }
+                    ++p;
+                }
+                s.gpr[0] = start;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "atoi" || name == "atol") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                s.gpr[0] = static_cast<std::uint32_t>(std::atoi(a.read_cstr(rt_.stack_arg32(s, 0U)).c_str()));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strtol" || name == "strtoul") {
+            return reg([this, name](CpuState& s, GuestArena& a) {
+                const GuestAddr str_va = rt_.stack_arg32(s, 0U);
+                const GuestAddr end_ptr = rt_.stack_arg32(s, 1U);
+                const int base = static_cast<int>(rt_.stack_arg32(s, 2U));
+                const char* p = a.guest_ptr<const char>(str_va);
+                char* end = nullptr;
+                if (name == "strtol") {
+                    s.gpr[0] = p ? static_cast<std::uint32_t>(std::strtol(p, &end, base)) : 0U;
+                } else {
+                    s.gpr[0] = p ? static_cast<std::uint32_t>(std::strtoul(p, &end, base)) : 0U;
+                }
+                if (end_ptr != 0U && p != nullptr && end != nullptr) {
+                    a.write<std::uint32_t>(end_ptr, str_va + static_cast<std::uint32_t>(end - p));
+                }
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strtod") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr str_va = rt_.stack_arg32(s, 0U);
+                const GuestAddr end_ptr = rt_.stack_arg32(s, 1U);
+                const char* p = a.guest_ptr<const char>(str_va);
+                char* end = nullptr;
+                const double val = p ? std::strtod(p, &end) : 0.0;
+                if (end_ptr != 0U && p != nullptr && end != nullptr) {
+                    a.write<std::uint32_t>(end_ptr, str_va + static_cast<std::uint32_t>(end - p));
+                }
+                fpu_push(s, val);
+                rt_.return_from_import(s);
+            });
+        }
+
+        // --- Ctype / Locale ---
+        auto reg_ctype = [&](int (*fn)(int)) {
+            return reg([this, fn](CpuState& s, GuestArena&) {
+                s.gpr[0] = static_cast<std::uint32_t>(fn(static_cast<unsigned char>(rt_.stack_arg32(s, 0U))));
+                rt_.return_from_import(s);
+            });
+        };
+        if (name == "isalnum")  return reg_ctype(&std::isalnum);
+        if (name == "isalpha")  return reg_ctype(&std::isalpha);
+        if (name == "iscntrl")  return reg_ctype(&std::iscntrl);
+        if (name == "isdigit")  return reg_ctype(&std::isdigit);
+        if (name == "islower")  return reg_ctype(&std::islower);
+        if (name == "isprint")  return reg_ctype(&std::isprint);
+        if (name == "ispunct")  return reg_ctype(&std::ispunct);
+        if (name == "isspace")  return reg_ctype(&std::isspace);
+        if (name == "isupper")  return reg_ctype(&std::isupper);
+        if (name == "isxdigit") return reg_ctype(&std::isxdigit);
+        if (name == "tolower")  return reg_ctype(&std::tolower);
+        if (name == "toupper")  return reg_ctype(&std::toupper);
+        if (name == "__pctype_func") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = pctype_va_; rt_.return_from_import(s); });
+        }
+        if (name == "localeconv") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = lconv_va_; rt_.return_from_import(s); });
+        }
+        if (name == "___mb_cur_max_func") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 1U; rt_.return_from_import(s); });
+        }
+        if (name == "___lc_locale_name_func") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = lc_locale_names_va_; rt_.return_from_import(s); });
+        }
+        if (name == "___lc_codepage_func" || name == "___lc_collate_cp_func" ||
+            name == "_ismbblead" || name == "iswctype") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+        }
+        if (name == "btowc") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const int c = static_cast<int>(rt_.stack_arg32(s, 0U));
+                s.gpr[0] = (c >= 0 && c < 128) ? static_cast<std::uint32_t>(c) : 0xFFFFU;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "setlocale") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = heap_.alloc_cstr("C");
+                rt_.return_from_import(s);
+            });
+        }
+
+        // --- Utility / Random / Time / Env ---
+        if (name == "abs") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = static_cast<std::uint32_t>(std::abs(static_cast<std::int32_t>(rt_.stack_arg32(s, 0U))));
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "srand") {
+            return reg([this](CpuState& s, GuestArena&) {
+                rand_state_ = rt_.stack_arg32(s, 0U);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "rand") {
+            return reg([this](CpuState& s, GuestArena&) {
+                rand_state_ = rand_state_ * 214013U + 2531011U;
+                s.gpr[0] = (rand_state_ >> 16U) & 0x7FFFU;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "rand_s") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) a.write<std::uint32_t>(out, rng_());
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "bsearch") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const GuestAddr key = rt_.stack_arg32(s, 0U);
+                const GuestAddr base = rt_.stack_arg32(s, 1U);
+                const std::uint32_t num = rt_.stack_arg32(s, 2U);
+                const std::uint32_t size = rt_.stack_arg32(s, 3U);
+                const GuestAddr cmp = rt_.stack_arg32(s, 4U);
+                std::uint32_t lo = 0U, hi = num;
+                GuestAddr found = 0U;
+                while (lo < hi) {
+                    const std::uint32_t mid = lo + (hi - lo) / 2U;
+                    const GuestAddr elem = base + mid * size;
+                    const std::int32_t c = static_cast<std::int32_t>(call_guest_cdecl(rt_, s, cmp, {key, elem}));
+                    if (c == 0) { found = elem; break; }
+                    if (c < 0) hi = mid; else lo = mid + 1U;
+                }
+                s.gpr[0] = found;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "getenv") {
+            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+        }
+        if (name == "_time64") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+                const GuestAddr out = rt_.stack_arg32(s, 0U);
+                if (out != 0U) a.write<std::int64_t>(out, now);
+                s.gpr[0] = static_cast<std::uint32_t>(now & 0xFFFFFFFFULL);
+                s.gpr[2] = static_cast<std::uint32_t>((static_cast<std::uint64_t>(now) >> 32U) & 0xFFFFFFFFULL);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_localtime64") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr tptr = rt_.stack_arg32(s, 0U);
+                const std::time_t tv = tptr != 0U ? static_cast<std::time_t>(a.read<std::int64_t>(tptr)) : std::time(nullptr);
+                std::tm tm_out{};
+#if defined(_WIN32)
+                localtime_s(&tm_out, &tv);
+#else
+                localtime_r(&tv, &tm_out);
+#endif
+                const std::int32_t fields[9] = {tm_out.tm_sec, tm_out.tm_min, tm_out.tm_hour, tm_out.tm_mday,
+                                                tm_out.tm_mon, tm_out.tm_year, tm_out.tm_wday, tm_out.tm_yday,
+                                                tm_out.tm_isdst};
+                for (std::uint32_t i = 0; i < 9U; ++i) a.write<std::int32_t>(localtime_va_ + i * 4U, fields[i]);
+                s.gpr[0] = localtime_va_;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_mktime64") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr p = rt_.stack_arg32(s, 0U);
+                std::tm t{};
+                if (p != 0U) {
+                    t.tm_sec = a.read<std::int32_t>(p + 0); t.tm_min = a.read<std::int32_t>(p + 4);
+                    t.tm_hour = a.read<std::int32_t>(p + 8); t.tm_mday = a.read<std::int32_t>(p + 12);
+                    t.tm_mon = a.read<std::int32_t>(p + 16); t.tm_year = a.read<std::int32_t>(p + 20);
+                    t.tm_isdst = a.read<std::int32_t>(p + 32);
+                }
+                const std::int64_t res = static_cast<std::int64_t>(std::mktime(&t));
+                s.gpr[0] = static_cast<std::uint32_t>(res & 0xFFFFFFFFULL);
+                s.gpr[2] = static_cast<std::uint32_t>((static_cast<std::uint64_t>(res) >> 32U) & 0xFFFFFFFFULL);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_beginthreadex") {
+            return reg([this](CpuState& s, GuestArena&) {
+                const GuestAddr start_va = rt_.stack_arg32(s, 2U);
+                const GuestAddr arg_va = rt_.stack_arg32(s, 3U);
+                const GuestAddr tid_ptr = rt_.stack_arg32(s, 5U);
+                std::uint32_t tid = 0U;
+                std::uint32_t handle = 0U;
+                if (on_spawn_thread && start_va != 0U) {
+                    handle = on_spawn_thread(start_va, arg_va, &tid);
+                }
+                if (tid_ptr != 0U) arena_.write<std::uint32_t>(tid_ptr, tid);
+                s.gpr[0] = handle;
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "strftime") {
+            return reg([this](CpuState& s, GuestArena& a) {
+                const GuestAddr dst = rt_.stack_arg32(s, 0U);
+                const std::size_t cap = rt_.stack_arg32(s, 1U);
+                const std::string fmt = a.read_cstr(rt_.stack_arg32(s, 2U));
+                const GuestAddr tm_va = rt_.stack_arg32(s, 3U);
+                std::tm t{};
+                if (tm_va != 0U) {
+                    t.tm_sec = a.read<std::int32_t>(tm_va + 0U);
+                    t.tm_min = a.read<std::int32_t>(tm_va + 4U);
+                    t.tm_hour = a.read<std::int32_t>(tm_va + 8U);
+                    t.tm_mday = a.read<std::int32_t>(tm_va + 12U);
+                    t.tm_mon = a.read<std::int32_t>(tm_va + 16U);
+                    t.tm_year = a.read<std::int32_t>(tm_va + 20U);
+                    t.tm_wday = a.read<std::int32_t>(tm_va + 24U);
+                    t.tm_yday = a.read<std::int32_t>(tm_va + 28U);
+                    t.tm_isdst = a.read<std::int32_t>(tm_va + 32U);
+                }
+                std::size_t n = 0U;
+                if (dst != 0U && cap > 0U) {
+                    n = std::strftime(a.guest_ptr<char>(dst), cap, fmt.c_str(), &t);
+                }
+                s.gpr[0] = static_cast<std::uint32_t>(n);
+                rt_.return_from_import(s);
+            });
+        }
+        if (name == "_Strftime" || name == "_Wcsftime" ||
+            name == "_Getdays" || name == "_Getmonths" || name == "_Gettnames" ||
+            name == "_W_Getdays" || name == "_W_Getmonths" || name == "_W_Gettnames" ||
+            name == "_endthreadex" ||
+            name == "_wchdir" || name == "_wgetcwd" || name == "_wremove" ||
+            name == "_wrename" || name == "_wrmdir") {
+            return reg([this](CpuState& s, GuestArena&) {
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s);
+            });
+        }
+
+        return false;
+    }
+
+private:
+    std::string translate_path(const std::string& p) const {
+        return map_path ? map_path(p) : p;
+    }
+
+    std::string read_utf16_as_ascii(GuestAddr va) const {
+        std::string out;
+        for (std::uint32_t i = 0; va != 0U && i < 4096U; ++i) {
+            const std::uint16_t ch = arena_.read<std::uint16_t>(va + i * 2U);
+            if (ch == 0U) break;
+            out.push_back(ch < 128U ? static_cast<char>(ch) : '?');
+        }
+        return out;
+    }
+
+    GuestAddr alloc_file(std::FILE* fp) {
+        const GuestAddr h = heap_.alloc(32U, true);
+        files_[h] = fp;
+        return h;
+    }
+
+    std::FILE* resolve_file(GuestAddr h) const {
+        if (h == iob_va_) return stdin;
+        if (h == iob_va_ + 32U) return stdout;
+        if (h == iob_va_ + 64U) return stderr;
+        auto it = files_.find(h);
+        return it != files_.end() ? it->second : nullptr;
+    }
+
+    Runtime& rt_;
+    GuestArena& arena_;
+    GuestHeap& heap_;
+    GuestAddr errno_va_ = 0U;
+    GuestAddr commode_va_ = 0U;
+    GuestAddr argc_va_ = 0U;
+    GuestAddr argv_va_ = 0U;
+    GuestAddr cmdline_va_ = 0U;
+    GuestAddr iob_va_ = 0U;
+    GuestAddr pctype_va_ = 0U;
+    GuestAddr lconv_va_ = 0U;
+    GuestAddr lc_locale_names_va_ = 0U;
+    GuestAddr localtime_va_ = 0U;
+    GuestAddr strerror_va_ = 0U;
+    GuestAddr strtok_cursor_ = 0U;
+    std::uint32_t rand_state_ = 1U;
+    std::mt19937 rng_{0xBB001523U};
+    std::unordered_map<GuestAddr, std::FILE*> files_;
+};
+
+}  // namespace obs::recomp::shim
