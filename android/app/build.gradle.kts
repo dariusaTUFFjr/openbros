@@ -43,6 +43,8 @@ android {
             cmake {
                 targets += listOf("openbros_jni")
                 arguments += listOf(
+                    // Also for debug builds: unoptimised, the engine is several times slower.
+                    "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
                     "-DANDROID_STL=c++_static",
                     "-DANDROID_PLATFORM=android-29",
                     "-DOPENBROS_BUILD_ANDROID_JNI=ON",

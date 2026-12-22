@@ -371,6 +371,7 @@ public:
                 return reg_void_std(1, [this](CpuState& s) {
                     // A thread that was stopped may still own it: do not wait for that owner.
                     const auto cs = get_cs(rt_.stack_arg32(s, 0U));
+                    if (cs->try_lock()) return;
                     while (!cs->try_lock_for(std::chrono::milliseconds(50))) {
                         if (rt_.stopping()) return;
                     }
