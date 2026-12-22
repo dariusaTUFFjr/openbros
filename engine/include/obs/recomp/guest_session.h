@@ -189,6 +189,7 @@ public:
         coherent_ = std::make_unique<shim::CoherentUigtShim>(*rt_, *heap_);
         coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
         coherent_->on_load_url = cbs_.on_load_url;
+        coherent_->on_advance = [this] { hide_drawn_cursor(); };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
         coherent_->on_resolve_call = cbs_.on_resolve_call;
 
@@ -441,7 +442,26 @@ public:
     [[nodiscard]] shim::OpenGl32Shim* gl_shim() noexcept { return gl_shim_.get(); }
     [[nodiscard]] shim::Win32Shim* win32() noexcept { return win32_.get(); }
 
+    // The game draws a cursor itself (0x51ebe9) unless its `UICursor` says that the system does (+0x18). Its
+    // scripts turn that off, so it is set again every frame: a touch screen has no cursor, and Android
+    // shows the pointer of a mouse.
+    static void hide_drawn_cursor(GuestArena& arena) {
+        constexpr GuestAddr kUiManager = 0x00666A40U;
+        constexpr GuestAddr kUiCursorVtable = 0x0062A400U;
+        GuestAddr p = kUiManager;
+        for (const std::uint32_t next : {0x0CU, 0x08U, 0x00U}) {
+            if (!arena.is_committed(p, 4U)) return;
+            p = arena.read<std::uint32_t>(p);
+            if (p == 0U) return;
+            p += next;
+        }
+        if (!arena.is_committed(p, 0x1CU) || arena.read<std::uint32_t>(p) != kUiCursorVtable) return;
+        arena.write<std::uint8_t>(p + 0x18U, 1U);
+    }
+
 private:
+    void hide_drawn_cursor() { hide_drawn_cursor(rt_->arena()); }
+
     struct LoadedPe {
         std::string dll_key;
         std::string tag;

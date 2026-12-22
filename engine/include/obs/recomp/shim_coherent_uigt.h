@@ -135,6 +135,7 @@ public:
 
     // Host/Android WebView hooks:
     std::function<void(const std::string& url)> on_load_url;
+    std::function<void()> on_advance;  // game thread, once per frame
     std::function<void(const std::string& event_name, const std::string& json_args)> on_trigger_event;
     std::function<void(const std::string& name, GuestAddr handler_va)> on_bind_call;
     std::function<void(std::uint32_t w, std::uint32_t h)> on_resize_view;
@@ -642,6 +643,7 @@ private:
                 }
             }
             // Drain any pending JS -> C++ `engine.call` invocations safely on the game thread.
+            if (on_advance) on_advance();
             std::deque<PendingJsCall> batch;
             std::deque<std::shared_ptr<ResourceRequest>> resources;
             {

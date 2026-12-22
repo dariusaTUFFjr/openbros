@@ -3,6 +3,7 @@ package org.openbros.recomp
 import android.annotation.SuppressLint
 import android.graphics.Color
 import android.net.Uri
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -11,6 +12,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Transparent Android WebView host for Battle Brothers' `CoherentUIGT.dll` v1.11.0.0 UI (`ui/main.html`).
@@ -43,12 +45,16 @@ class CoherentWebViewBridge(
     var pageReady: Boolean = false
         private set
     private val waiting = ArrayDeque<String>()
+    @Volatile
     private var uiScale = 1f
     private var hoverHoldMs = 250
 
     @SuppressLint("SetJavaScriptEnabled")
     fun attach() {
         webView.setBackgroundColor(Color.TRANSPARENT)
+        webView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) webView.post { applyPageSettings() }
+        }
         webView.setLayerType(WebView.LAYER_TYPE_HARDWARE, null)
 
         val settings = webView.settings
@@ -72,7 +78,9 @@ class CoherentWebViewBridge(
             ): WebResourceResponse? {
                 val uri = request.url ?: return null
                 val virtualPath = extractCouiVirtualPath(uri) ?: return null
-                val bytes = assetLoader(virtualPath) ?: return WebResourceResponse(
+                val bytes = assetLoader(virtualPath)
+                if (bytes == null) Log.w("OpenBros", "No such page file: $virtualPath")
+                if (bytes == null) return WebResourceResponse(
                     "text/plain",
                     "UTF-8",
                     404,
@@ -121,12 +129,22 @@ class CoherentWebViewBridge(
 
     private fun applyPageSettings() {
         if (!pageReady) return // `onPageReady` applies the current values
-        val scale = String.format(Locale.US, "%.3f", uiScale)
         webView.evaluateJavascript(
             "window.__obsHoverMs = $hoverHoldMs;" +
-                "window.__obsSetScale($scale);",
+                "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
             null
         )
+    }
+
+    /**
+     * The page's width in CSS pixels. The tallest menus (character, town) need 784 lines, so the page gets
+     * that height. The game's own way is `zoom`, but its scripts then mix two units: a dragged item was
+     * drawn far from the finger.
+     */
+    private fun pageWidth(): Int {
+        val w = webView.width
+        val h = webView.height
+        return if (w <= 0 || h <= 0) logicalWidth else (784f / uiScale * w / h).roundToInt()
     }
 
     /** Puts the bridge in front of the page's own scripts, which call `engine` while they load. */
@@ -134,7 +152,8 @@ class CoherentWebViewBridge(
         val text = html.toString(Charsets.UTF_8)
         val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(text)
         val at = head?.range?.last?.plus(1) ?: 0
-        val inject = "<meta name=\"viewport\" content=\"width=$logicalWidth\"/>" +
+        val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
+            "<style>$PAGE_CSS</style>" +
             "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script>"
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
@@ -192,6 +211,7 @@ class CoherentWebViewBridge(
     }
 
     companion object {
+        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}"
         const val VIRTUAL_HOST = "coui.openbros.local"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
@@ -291,19 +311,44 @@ class CoherentWebViewBridge(
                 };
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
-                    if (name === 'setUIScale' && !scaling) return; // the size below fits this screen
+                    if (name === 'setUIScale') return; // the page's width sets the size
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
-                // The tallest menus (character, town) need 784 lines. `ui/screens.js` sets its zoom on both
-                // `html` and `body`, which multiplies it: hence the square root.
-                var scale = 1, scaling = false;
-                window.__obsSetScale = function(value) {
-                    scale = value;
-                    scaling = true;
-                    window.__obsTrigger('setUIScale', [Math.sqrt(scale * window.innerHeight / 784)]);
-                    scaling = false;
+                // The game sends positions in its own pixels, `gameWidth` to a screen.
+                var gameWidth = 0;
+                window.__obsSetWidth = function(width, game) {
+                    gameWidth = game;
+                    var meta = document.querySelector('meta[name=viewport]');
+                    if (meta && meta.content !== 'width=' + width) meta.content = 'width=' + width;
                 };
-                window.addEventListener('resize', function() { window.__obsSetScale(scale); });
+                function toPage(owner, method, index, keys) {
+                    var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
+                    if (!original) return;
+                    proto[method] = function() {
+                        var args = Array.prototype.slice.call(arguments), from = args[index];
+                        if (from && typeof from === 'object' && gameWidth > 0) {
+                            var copy = Object.assign({}, from);
+                            keys.forEach(function(k) {
+                                if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
+                            });
+                            args[index] = copy;
+                        }
+                        return original.apply(this, args);
+                    };
+                }
+                document.addEventListener('DOMContentLoaded', function() {
+                    toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
+                    toPage('TooltipModule', 'mouseHoverTile', 0, ['X', 'Y']);
+                    toPage('TacticalScreenOrientationOverlayModule', 'updatePosition', 1, ['x', 'y', 'yOffset']);
+                });
+
+                // The game clears a picture with an empty address, for which Chromium draws a frame.
+                ['error', 'load'].forEach(function(type) {
+                    document.addEventListener(type, function(e) {
+                        if (e.target.tagName === 'IMG') e.target.classList.toggle('obs-no-picture', type === 'error');
+                    }, true);
+                });
+
                 // Installed before jQuery's own handler: the page's scripts have run, `ready` has not.
                 document.addEventListener('DOMContentLoaded', function() { window.OpenBrosNative.pageReady(); });
 
@@ -333,9 +378,12 @@ class CoherentWebViewBridge(
                     return false;
                 }
                 window.__obsHitTest = function(fx, fy) {
-                    return document.elementsFromPoint(fx * window.innerWidth, fy * window.innerHeight).some(function(el) {
+                    var x = fx * window.innerWidth, y = fy * window.innerHeight;
+                    var isUi = document.elementsFromPoint(x, y).some(function(el) {
                         return el !== document.body && el !== document.documentElement && isDrawn(el) && !isFaded(el);
                     });
+                    if (!isUi) hover(null, x, y); // a touch on the map closes a menu's tooltip
+                    return isUi;
                 };
 
                 // 3. Mouse events

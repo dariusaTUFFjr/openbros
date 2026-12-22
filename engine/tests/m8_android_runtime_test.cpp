@@ -464,6 +464,23 @@ void test_coherent_bidirectional_js_call_marshaling() {
     CHECK(!bad->wait(std::chrono::milliseconds(0), picture));
 }
 
+void test_drawn_cursor_is_hidden() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // no game image: must not touch memory
+    CHECK(arena.commit_range(0x00666000U, 0x1000U));
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // no UI yet
+    const std::uint32_t block = arena.alloc_region(0x1000U);
+    arena.write<std::uint32_t>(0x00666A40U, block);
+    arena.write<std::uint32_t>(block + 0x0CU, block + 0x100U);
+    arena.write<std::uint32_t>(block + 0x108U, block + 0x200U);
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // not a `UICursor`
+    CHECK(arena.read<std::uint8_t>(block + 0x218U) == 0U);
+    arena.write<std::uint32_t>(block + 0x200U, 0x0062A400U);
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);
+    CHECK(arena.read<std::uint8_t>(block + 0x218U) == 1U);
+}
+
 void test_guest_session_clean_validation() {
     obs::graphics::Gles32Backend gles;
     obs::recomp::shim::InputHub input;
@@ -482,6 +499,7 @@ void test_guest_session_clean_validation() {
 int main() {
     test_coui_asset_archive();
     test_coherent_bidirectional_js_call_marshaling();
+    test_drawn_cursor_is_hidden();
     test_guest_session_clean_validation();
     if (g_failures != 0) {
         std::fprintf(stderr, "m8_android_runtime_test: %d failure(s)\n", g_failures);
