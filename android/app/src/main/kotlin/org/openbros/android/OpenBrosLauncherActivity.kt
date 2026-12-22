@@ -23,14 +23,12 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -126,6 +124,7 @@ import org.openbros.android.launcher.ui.ProgressiveDisclosureCard
 import org.openbros.android.launcher.ui.SaveGamesPage
 import org.openbros.android.launcher.ui.SmallButton
 import org.openbros.android.launcher.ui.SwitchRow
+import org.openbros.android.launcher.ui.TextShadow
 import org.openbros.android.launcher.ui.introDrop
 import org.openbros.android.launcher.ui.isControllerConnected
 import org.openbros.android.launcher.ui.menuBanner
@@ -243,7 +242,6 @@ private fun OpenBrosLauncherScreen(
     val saves: List<SaveSlotEntry> = remember(refreshTick) {
         SaveManager.listSaves(context.filesDir)
     }
-    val latestSave = remember(saves) { saves.firstOrNull { !it.deleted } }
     // The menu pictures come from the player's own game files; reload when those change.
     val artSeed = rememberSaveable { Random.nextInt() }
     val archiveSize = remember(refreshTick) { File(installDir, "data/data_001.dat").length() }
@@ -450,9 +448,7 @@ private fun OpenBrosLauncherScreen(
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
-                            StatusBox(
-                                modifier, config, latestSave, mods.count { it.enabled }, dlcs, busy, progress, prepStatus
-                            )
+                            StatusLine(modifier, config, activeMods.size, busy, progress, prepStatus)
                         }
                         LauncherPage.SAVES -> PageDialog(
                             current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
@@ -570,7 +566,7 @@ private fun MainMenu(
     onPlay: () -> Unit,
     onOpen: (LauncherPage) -> Unit,
     onQuit: () -> Unit,
-    statusBox: @Composable (Modifier) -> Unit
+    statusLine: @Composable (Modifier) -> Unit
 ) {
     val art = LocalGameMenuArt.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -582,7 +578,7 @@ private fun MainMenu(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     OpenBrosLogo(Modifier.weight(1f).fillMaxWidth().introDrop(intro, 0, 14.dp))
-                    statusBox(Modifier.introDrop(intro, 5, 0.dp))
+                    statusLine(Modifier.introDrop(intro, 5, 0.dp))
                 }
                 Box(
                     Modifier
@@ -637,7 +633,7 @@ private fun MainMenu(
                     MenuButtons(intro, focusOn, unit * 4.4f, textSize, onPlay, onOpen, onQuit)
                 }
             }
-            statusBox(
+            statusLine(
                 Modifier
                     .align(if (wide) Alignment.BottomStart else Alignment.BottomCenter)
                     .padding(12.dp)
@@ -708,58 +704,35 @@ private fun PageDialog(
     }
 }
 
-/** Dark box with the state of the installation, where the game shows its news. */
+/** One quiet line under the logo; a running import shows its progress there. */
 @Composable
-private fun StatusBox(
+private fun StatusLine(
     modifier: Modifier,
     config: OpenBrosConfig,
-    latestSave: SaveSlotEntry?,
     enabledMods: Int,
-    dlcs: List<BBDlcStatus>,
     busy: Boolean,
     progress: Float,
     status: String
 ) {
-    val colors = LocalObsColors.current
-    val icons = LocalGameMenuArt.current.dlcIcons
-    MenuCard(modifier.widthIn(max = 380.dp).fillMaxWidth().animateContentSize(tween(220))) {
+    val mods = when (enabledMods) {
+        0 -> "No mods"
+        1 -> "1 mod"
+        else -> "$enabledMods mods"
+    }
+    Column(
+        modifier.widthIn(max = 340.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
         Text(
-            "Profile: ${config.activeProfile} • " + when (enabledMods) {
-                0 -> "no mods on"
-                1 -> "1 mod on"
-                else -> "$enabledMods mods on"
-            },
-            color = colors.textPrimary,
+            if (busy && status.isNotBlank()) status
+            else "${config.activeProfile}  •  $mods  •  v${BuildConfig.VERSION_NAME}",
+            color = LocalObsColors.current.textPrimary,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall.copy(shadow = TextShadow)
         )
-        if (latestSave != null) {
-            Text(
-                "Latest save: ${latestSave.fileName}",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                color = colors.textSecondary,
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
-        if (status.isNotBlank()) Text(status, color = colors.textPrimary, style = MaterialTheme.typography.bodySmall)
         if (busy) BusyBar(progress)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            dlcs.forEach { dlc ->
-                val icon = icons[dlc.archiveName]
-                if (icon != null && dlc.installed) {
-                    Image(icon, contentDescription = dlc.displayName, modifier = Modifier.size(32.dp))
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                "v${BuildConfig.VERSION_NAME}",
-                maxLines = 1,
-                softWrap = false,
-                color = colors.textSecondary,
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
     }
 }
 

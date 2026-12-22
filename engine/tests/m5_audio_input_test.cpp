@@ -69,6 +69,20 @@ std::vector<std::uint8_t> make_sine_wav(std::uint32_t sample_rate, std::uint32_t
     return out;
 }
 
+// The parts of an Ogg Vorbis file that carry its format and length: first and last page.
+std::vector<std::uint8_t> make_ogg_header(std::uint32_t rate, std::uint32_t frames) {
+    std::vector<std::uint8_t> out(58U + 28U, 0U);
+    std::memcpy(out.data(), "OggS", 4U);
+    out[26] = 1U;   // one segment
+    out[27] = 30U;  // of 30 bytes: the identification packet
+    std::memcpy(out.data() + 28U, "\x01vorbis", 7U);
+    out[28U + 11U] = 2U;
+    std::memcpy(out.data() + 28U + 12U, &rate, 4U);
+    std::memcpy(out.data() + 58U, "OggS", 4U);
+    std::memcpy(out.data() + 58U + 6U, &frames, 4U);
+    return out;
+}
+
 void call_vtable(obs::recomp::Runtime& rt, obs::recomp::CpuState& cpu,
                  obs::recomp::GuestAddr obj_va, std::uint32_t byte_off,
                  const std::vector<std::uint32_t>& args) {
@@ -143,8 +157,9 @@ void test_wav_mixer_haptics_and_irrklang() {
     CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
 
     obs::recomp::shim::IrrKlangShim irr(rt, heap, mixer);
-    irr.load_audio_file = [&](const std::string&, std::vector<std::uint8_t>& out) {
-        out = wav;
+    irr.load_audio_file = [&](const std::string& name, std::vector<std::uint8_t>& out) {
+        if (name.find("missing") != std::string::npos) return false;
+        out = name.find(".ogg") != std::string::npos ? make_ogg_header(44100U, 44100U * 90U) : wav;
         return true;
     };
     std::vector<obs::recomp::shim::CombatHapticPulse> pulses;
@@ -180,10 +195,106 @@ void test_wav_mixer_haptics_and_irrklang() {
     const std::uint32_t snd = cpu.gpr[0];
     CHECK(snd != 0U && mixer.active_voice_count() == 1U && pulses.size() == 1U && pulses[0].kind == K::heavy_blow);
 
-    // ISound::stop (+0x0C) + ISound::isFinished (+0x28)
-    call_vtable(rt, cpu, snd, 0x0CU, {});
-    call_vtable(rt, cpu, snd, 0x28U, {});
+    // Not paused, then ISound::stop (+0x18) + ISound::isFinished (+0x34)
+    call_vtable(rt, cpu, snd, 0x14U, {});
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, snd, 0x34U, {});
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, snd, 0x18U, {});
+    call_vtable(rt, cpu, snd, 0x34U, {});
     CHECK(cpu.gpr[0] == 1U && mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, snd, 0x08U, {});  // drop
+    CHECK(irr.live_sound_count() == 0U);
+
+    // 4. How the game loads a sound (0x577da0): look it up, add it, check its format and length.
+    const auto fbits = [](float f) { std::uint32_t u = 0U; std::memcpy(&u, &f, 4U); return u; };
+    const std::uint32_t title = heap.alloc_cstr("music/title.ogg");
+    call_vtable(rt, cpu, eng, 0x20U, {title, 0U});  // getSoundSource, do not add
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, eng, 0x28U, {title, 0U, 1U});  // addSoundSourceFromFile
+    const std::uint32_t music = cpu.gpr[0];
+    CHECK(music != 0U);
+    call_vtable(rt, cpu, eng, 0x20U, {title, 0U});
+    CHECK(cpu.gpr[0] == music);
+    const std::uint32_t fmt = heap.alloc(16U);
+    call_vtable(rt, cpu, music, 0x1CU, {fmt});  // getAudioFormat
+    CHECK(cpu.gpr[0] == fmt && arena.read<std::uint32_t>(fmt) == 2U && arena.read<std::uint32_t>(fmt + 8U) == 44100U);
+    call_vtable(rt, cpu, music, 0x18U, {});  // getPlayLength
+    CHECK(cpu.gpr[0] == 90000U);
+    call_vtable(rt, cpu, music, 0x0CU, {});  // getName
+    CHECK(arena.read_cstr(cpu.gpr[0]) == "music/title.ogg");
+    call_vtable(rt, cpu, eng, 0x28U, {heap.alloc_cstr("sounds/missing.wav"), 0U, 1U});
+    CHECK(cpu.gpr[0] == 0U);
+    // A long track is started paused once and dropped again: nothing may keep playing.
+    call_vtable(rt, cpu, eng, 0x04U, {music, 0U, 1U, 1U, 0U});
+    CHECK(cpu.gpr[0] != 0U && mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, cpu.gpr[0], 0x08U, {});
+    CHECK(irr.live_sound_count() == 0U);
+
+    // 5. How the game plays one (0x540410): start paused, set a stop receiver, unpause when audible.
+    call_vtable(rt, cpu, eng, 0x20U, {sname, 0U});
+    const std::uint32_t source = cpu.gpr[0];
+    CHECK(source != 0U);
+    call_vtable(rt, cpu, eng, 0x04U, {source, 0U, 1U, 1U, 0U});
+    const std::uint32_t s2 = cpu.gpr[0];
+    CHECK(s2 != 0U);
+    std::vector<std::uint32_t> events;
+    const std::uint32_t receiver = heap.alloc(8U, true);
+    const std::uint32_t receiver_vtbl = heap.alloc(8U, true);
+    arena.write<std::uint32_t>(receiver, receiver_vtbl);
+    arena.write<std::uint32_t>(receiver_vtbl + 4U, rt.register_stub([&](obs::recomp::CpuState& s, obs::recomp::GuestArena&) {
+        events = {s.gpr[1], rt.stack_arg32(s, 0U), rt.stack_arg32(s, 1U), rt.stack_arg32(s, 2U)};
+        rt.return_from_import(s, 12U);
+    }));
+    call_vtable(rt, cpu, s2, 0x70U, {receiver, 77U});
+    call_vtable(rt, cpu, s2, 0x20U, {fbits(0.5f)});
+    call_vtable(rt, cpu, s2, 0x1CU, {});
+    CHECK(cpu.fpu_st[cpu.fpu_top] == 0.5);
+    call_vtable(rt, cpu, s2, 0x14U, {});
+    CHECK(cpu.gpr[0] == 1U && mixer.active_voice_count() == 0U);
+    irr.notify_finished(cpu);
+    CHECK(events.empty());  // paused is not finished
+    call_vtable(rt, cpu, s2, 0x10U, {0U});
+    CHECK(mixer.active_voice_count() == 1U);
+    call_vtable(rt, cpu, s2, 0x60U, {fbits(2.0f)});  // twice as fast: 2048 frames of 22050 Hz take 2230 output frames
+    std::vector<float> chunk(1000U * 2U);
+    mixer.render(chunk.data(), 1000U);
+    call_vtable(rt, cpu, s2, 0x58U, {});
+    CHECK(cpu.gpr[0] >= 40U && cpu.gpr[0] <= 42U);
+    irr.notify_finished(cpu);
+    CHECK(events.empty());
+    mixer.render(chunk.data(), 1000U);
+    mixer.render(chunk.data(), 1000U);
+    const std::uint32_t sp = cpu.gpr[4];
+    irr.notify_finished(cpu);
+    CHECK(events == (std::vector<std::uint32_t>{receiver, s2, 0U, 77U}) && cpu.gpr[4] == sp);
+    events.clear();
+    irr.notify_finished(cpu);
+    CHECK(events.empty());  // told once
+    call_vtable(rt, cpu, s2, 0x70U, {0U, 0U});
+    call_vtable(rt, cpu, s2, 0x08U, {});
+
+    // 6. A sound on the map right of the listener is louder on the right.
+    const std::uint32_t vec = heap.alloc(12U, true);
+    call_vtable(rt, cpu, eng, 0x4CU, {vec, vec, vec, vec});
+    call_vtable(rt, cpu, eng, 0x0CU, {source, fbits(500.0f), 0U, 0U, 0U, 0U, 1U, 0U});
+    mixer.render(chunk.data(), 1000U);
+    float left = 0.0f, right = 0.0f;
+    for (std::size_t i = 0; i < 1000U; ++i) {
+        left = std::max(left, std::fabs(chunk[i * 2U]));
+        right = std::max(right, std::fabs(chunk[i * 2U + 1U]));
+    }
+    CHECK(left > 0.05f && right > left * 1.5f);
+
+    // 7. Every slot leaves the stack as the original does (`call_vtable` checks it for each call),
+    // and the inlined release of the engine finds its reference count.
+    const std::uint32_t base = eng + 4U + arena.read<std::uint32_t>(arena.read<std::uint32_t>(eng + 4U) + 4U);
+    CHECK(arena.read<std::uint32_t>(base + 4U) == 1U);
+    call_vtable(rt, cpu, base, 0x00U, {1U});
+    CHECK(mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, eng, 0x3CU, {source});  // removeSoundSource
+    call_vtable(rt, cpu, eng, 0x20U, {sname, 0U});
+    CHECK(cpu.gpr[0] == 0U);
 }
 
 void test_input_hub_hex_gestures_and_unicode_labels() {

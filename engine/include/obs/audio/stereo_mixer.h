@@ -24,7 +24,7 @@ struct DecodedPcm {
     std::uint32_t sample_rate = 48000U;
     std::uint16_t channels = 2U;
     std::vector<float> samples;  // Interleaved float32 in [-1.0, 1.0]
-    std::vector<std::int16_t> samples16;  // Used instead of `samples` for music: half the memory
+    std::vector<std::int16_t> samples16;  // Used instead of `samples` for 16-bit sources: half the memory
     // Set while a background thread still fills this buffer: voices wait silently until it is true.
     std::shared_ptr<std::atomic<bool>> ready;
 
@@ -85,15 +85,12 @@ struct DecodedPcm {
     out.sample_rate = sample_rate;
     out.channels = channels;
     out.samples.clear();
+    out.samples16.clear();
 
     if (fmt_tag == 1U && bits_per_sample == 16U) {
         const std::size_t count = pcm_bytes / 2U;
-        out.samples.resize(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            std::int16_t s = 0;
-            std::memcpy(&s, pcm_ptr + i * 2U, 2U);
-            out.samples[i] = static_cast<float>(s) / 32768.0f;
-        }
+        out.samples16.resize(count);  // hundreds of MiB of sounds can be loaded: keep them small
+        if (count != 0U) std::memcpy(out.samples16.data(), pcm_ptr, count * 2U);
         return true;
     }
     if (fmt_tag == 1U && bits_per_sample == 8U) {
@@ -215,6 +212,41 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         for (auto& v : voices_) {
             if (v.active && v.id == voice_id) { v.pan = std::clamp(pan, -1.0f, 1.0f); break; }
+        }
+    }
+
+    void set_voice_loop(std::uint32_t voice_id, bool loop) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& v : voices_) {
+            if (v.active && v.id == voice_id) { v.loop = loop; break; }
+        }
+    }
+
+    void set_voice_pitch(std::uint32_t voice_id, float pitch) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& v : voices_) {
+            if (v.active && v.id == voice_id) { v.pitch = std::clamp(pitch, 0.25f, 4.0f); break; }
+        }
+    }
+
+    // Play position in milliseconds; 0 for a voice that has ended.
+    [[nodiscard]] std::uint32_t position_ms(std::uint32_t voice_id) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& v : voices_) {
+            if (v.active && v.id == voice_id && v.pcm && v.pcm->is_ready() && v.pcm->sample_rate != 0U) {
+                return static_cast<std::uint32_t>(v.frame_pos * 1000.0 / v.pcm->sample_rate);
+            }
+        }
+        return 0U;
+    }
+
+    void set_position_ms(std::uint32_t voice_id, std::uint32_t ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& v : voices_) {
+            if (v.active && v.id == voice_id && v.pcm && v.pcm->is_ready()) {
+                v.frame_pos = static_cast<double>(ms) * v.pcm->sample_rate / 1000.0;
+                break;
+            }
         }
     }
 

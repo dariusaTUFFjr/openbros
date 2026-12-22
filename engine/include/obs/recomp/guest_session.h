@@ -213,6 +213,7 @@ public:
             if (cbs_.on_after_swap_buffers) cbs_.on_after_swap_buffers(frame);
             return ok;
         };
+        win32_->on_frame = [this](const CpuState& s) { irrklang_->notify_finished(s); };
 
         ucrt_ = std::make_unique<shim::Ucrt32Shim>(*rt_, *heap_);
         ucrt_->map_path = [this](const std::string& p) { return win32_->map_win32_path(p); };

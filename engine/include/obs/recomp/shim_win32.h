@@ -132,6 +132,8 @@ public:
     std::function<void()> on_wgl_create_context;
     // Optional SwapBuffers hook wired to `obs::graphics::Gles32Backend::swap_buffers()` in M3+.
     std::function<bool()> on_swap_buffers;
+    // Called after each presented frame on the game's main thread, for shims that call back into it.
+    std::function<void(const CpuState&)> on_frame;
     // Optional OpenGL proc resolver fallback for `GetProcAddress(opengl32, name)`.
     std::function<std::uint32_t(const std::string&)> on_gl_get_proc;
     // Optional unified input hub (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`).
@@ -1183,8 +1185,10 @@ public:
             if (name == "SetWindowPos" || name == "CreateIcon") return reg_std(7, [](CpuState&) { return 1U; });
         }
         if (dll == "gdi32.dll") {
-            if (name == "SwapBuffers") return reg_std(1, [this](CpuState&) {
-                return (on_swap_buffers && !on_swap_buffers()) ? 0U : 1U;
+            if (name == "SwapBuffers") return reg_std(1, [this](CpuState& s) {
+                const bool ok = !on_swap_buffers || on_swap_buffers();
+                if (on_frame) on_frame(s);
+                return ok ? 1U : 0U;
             });
             if (name == "ChoosePixelFormat") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "GetDeviceCaps") return reg_std(2, [this](CpuState& s) {
