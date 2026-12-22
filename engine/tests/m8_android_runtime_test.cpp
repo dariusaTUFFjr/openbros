@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "obs/audio/stereo_mixer.h"
@@ -409,6 +410,15 @@ void test_coherent_bidirectional_js_call_marshaling() {
     rt.hooks()->dispatch(&cpu, adv_fn);
     CHECK(g_read == "3:-3:onQuery:{a=[1;{b='x';};[];];c=yes;d=null;e={};}");
     CHECK(resolved_id == 8 && resolved_json == "5");
+
+    // Every method removes its arguments: View KeyEvent/MouseEvent (each input event of the game) and
+    // UISystem +0x14.
+    for (const auto& [obj, off] : {std::pair{view_va, 0x1CU}, std::pair{view_va, 0x20U}, std::pair{sys_va, 0x14U}}) {
+        const std::uint32_t esp = cpu.gpr[4];
+        (void)call(&cpu, obj, off, {1U});
+        CHECK(cpu.gpr[4] == esp);
+        cpu.gpr[4] = esp;
+    }
 
     // A picture drawn by the game: `ResourceHandler::OnResourceRequest`, called as at 0x54c640.
     constexpr std::uint32_t kResourceVa = 0x0054C370U;

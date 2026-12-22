@@ -632,6 +632,8 @@ private:
         slots[0x0CU] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
         // UISystem +0x10: Uninitialize()
         slots[0x10U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
+        // UISystem +0x14 (0x570469, at shutdown): 1 arg
+        slots[0x14U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
         // UISystem +0x18 (verified at 0x5705a1): Advance() per-frame tick -> fires ViewListener::OnReadyForBindings (+0x1C)
         // and drains incoming WebView `engine.call` requests on the guest game thread.
         slots[0x18U] = [this](CpuState& s, GuestArena&) {
@@ -737,6 +739,8 @@ private:
         std::unordered_map<std::uint32_t, Runtime::ImportShim> slots;
         // ViewRenderer +0x04 (verified at 0x579575): Paint() (0 args)
         slots[0x04U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
+        // +0x14 (0x5794e7, at shutdown): 5 args
+        slots[0x14U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 20U); };
         view_renderer_va_ = alloc_vtable_object("ViewRenderer", slots);
         return view_renderer_va_;
     }
@@ -761,6 +765,11 @@ private:
             if (on_resize_view) on_resize_view(w, h);
             rt_.return_from_import(s, 8U);
         };
+        // View +0x1C (0x56cc4b): KeyEvent(const KeyEventData&), +0x20 (0x56cb95): MouseEvent(const
+        // MouseEventData&). The page gets its input from Android, but the argument must be removed: else
+        // the game's listener returns with shifted registers.
+        slots[0x1CU] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
+        slots[0x20U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
         // View +0x30 (verified at 0x5705b4): Layout/Advance() (0 args)
         slots[0x30U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
         // View +0xBC (slot 47 — verified at 0x56c667): BindCall(const char* name, IEventHandler* handler)

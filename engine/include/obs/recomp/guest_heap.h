@@ -160,8 +160,8 @@ private:
         return arena_.read<Header>(payload - kHeaderSize);
     }
 
-    // Small blocks: one list per size, oldest first. The game reads a freed list node once more when
-    // a handler removes itself (0x54eca6). Windows leaves such a node alone for a while: so do we.
+    // Small blocks: one list per size, oldest first. A game listener that removes itself frees the list
+    // node that the loop around it reads next (0x54eca6), so a freed block keeps its contents for a while.
     static constexpr std::size_t kSmallMax = 1024U;
     static constexpr std::size_t held_back(std::size_t size) noexcept { return size <= 64U ? 4096U : 256U; }
 

@@ -226,21 +226,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             )
         )
 
-        rootContainer.setOnApplyWindowInsetsListener { _, insets ->
-            val cutout = insets.displayCutout
-            if (cutout != null) {
-                overlayContainer.setPadding(
-                    cutout.safeInsetLeft,
-                    cutout.safeInsetTop,
-                    cutout.safeInsetRight,
-                    cutout.safeInsetBottom
-                )
-            } else {
-                overlayContainer.setPadding(0, 0, 0, 0)
-            }
-            insets
-        }
-
         setContentView(rootContainer)
         applyQuickOptions(quickOptionsState)
     }
