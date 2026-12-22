@@ -32,7 +32,7 @@ class PrepForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val status = intent?.getStringExtra(EXTRA_STATUS) ?: "Preparing Battle Brothers ARM64 cache..."
+        val status = intent?.getStringExtra(EXTRA_STATUS) ?: "Preparing the game..."
         val notification = buildProgressNotification(this, status)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -115,8 +115,8 @@ class PrepForegroundService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             return Notification.Builder(context, CHANNEL_PROGRESS)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("Preparing Battle Brothers")
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle("OpenBros is preparing the game")
                 .setContentText(status)
                 .setContentIntent(openIntent)
                 .addAction(

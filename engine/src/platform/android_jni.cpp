@@ -22,6 +22,7 @@
 #include "obs/audio/aaudio_device.h"
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
+#include "obs/platform/big_stack_thread.h"
 #include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
@@ -187,7 +188,7 @@ struct AndroidRuntimeState {
     std::unique_ptr<obs::recomp::GuestSession> session;
     std::atomic<bool> audio_running{false};
     std::thread audio_thread;
-    std::thread game_thread;
+    obs::platform::BigStackThread game_thread;
 };
 
 AndroidRuntimeState& state() {
@@ -421,13 +422,13 @@ Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     st.audio_running.store(true, std::memory_order_release);
     (void)st.audio_dev.open(obs::audio::AudioDeviceSpec{48000U, 2U, 512U});
     st.audio_thread = std::thread([&st]() { audio_loop(st); });
-    st.game_thread = std::thread([&st, scfg]() {
+    st.game_thread = obs::platform::BigStackThread([&st, scfg]() {
         // Attached once for its whole life: `with_jni_env` would otherwise do it on every call.
         JNIEnv* thread_env = nullptr;
         const bool attached = jni_refs().vm->AttachCurrentThread(&thread_env, nullptr) == JNI_OK;
         game_loop(st, scfg);
         if (attached) jni_refs().vm->DetachCurrentThread();
-    });
+    }, 64U * 1024U * 1024U);
     return st.session_token.fetch_add(1) + 1;
 }
 

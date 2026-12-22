@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.openbros.android.launcher.SaveBackupEntry
@@ -40,7 +41,7 @@ fun SaveGamesPage(
     ) {
         item(key = "actions") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SmallButton("Import Save", onImportSave)
                     if (mirrorConfigured) SmallButton("Sync Copy Now", onSyncMirror)
                 }
@@ -54,7 +55,7 @@ fun SaveGamesPage(
         }
         items(saves, key = { "save/${it.fileName}" }) { slot ->
             MenuCard(Modifier.fillMaxWidth().animateItem()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = slot.header.companyName.ifBlank { slot.fileName } + if (slot.deleted) " (deleted)" else "",
                         color = colors.accent,
@@ -71,7 +72,7 @@ fun SaveGamesPage(
                     color = colors.textSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!slot.deleted) {
                         SmallButton("Export", { onExportSave(slot) })
                         SmallButton("Delete", { onDeleteSlot(slot) })

@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent as AndroidKeyEvent
+import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -19,14 +20,18 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,7 +83,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.coerceIn
@@ -110,7 +120,7 @@ import org.openbros.android.launcher.ui.MenuButton
 import org.openbros.android.launcher.ui.MenuCard
 import org.openbros.android.launcher.ui.MenuDialog
 import org.openbros.android.launcher.ui.MenuIntro
-import org.openbros.android.launcher.ui.MenuLogo
+import org.openbros.android.launcher.ui.OpenBrosLogo
 import org.openbros.android.launcher.ui.OpenBrosTheme
 import org.openbros.android.launcher.ui.ProgressiveDisclosureCard
 import org.openbros.android.launcher.ui.SaveGamesPage
@@ -122,10 +132,13 @@ import org.openbros.android.launcher.ui.menuBanner
 import org.openbros.android.launcher.ui.obsDialogGamepadKeys
 import org.openbros.android.launcher.ui.rememberMenuIntro
 import java.io.File
+import java.io.InputStream
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
 private class Confirmation(val title: String, val text: String, val button: String, val action: () -> Unit)
+
+private enum class LauncherStage { LOADING, SETUP, MENU }
 
 /** The main menu and the pages its buttons open, in menu order. */
 private enum class LauncherPage(val title: String) {
@@ -140,7 +153,7 @@ private enum class LauncherPage(val title: String) {
 /**
  * The launcher, laid out like Battle Brothers' own main menu: painting, hanging banner, logo and a column
  * of buttons that open wooden dialogs. The pictures and fonts are read at run time from the game copy the
- * player imported ([GameMenuArt]); without one the same menu is drawn in plain colours.
+ * player imported ([GameMenuArt]). Until then there is only the setup screen.
  */
 class OpenBrosLauncherActivity : ComponentActivity() {
 
@@ -179,6 +192,12 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                 onQuit = { finish() }
             )
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.decorView.windowInsetsController?.let { bars ->
+                bars.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                bars.hide(android.view.WindowInsets.Type.systemBars())
+            }
+        }
     }
 }
 
@@ -199,6 +218,8 @@ private fun OpenBrosLauncherScreen(
     var exportPendingSave by rememberSaveable { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<Confirmation?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(-1f) } // 0..1, or negative when unknown
+    var folderImports by remember { mutableIntStateOf(0) }
 
     val installDir = remember(config.installTreeUri) {
         File(context.filesDir, "bb/install")
@@ -227,7 +248,7 @@ private fun OpenBrosLauncherScreen(
     val artSeed = rememberSaveable { Random.nextInt() }
     val archiveSize = remember(refreshTick) { File(installDir, "data/data_001.dat").length() }
     val activeMods = remember(mods) { mods.filter { it.enabled } }
-    val art by produceState(GameMenuArt(), archiveSize, activeMods) {
+    val art by produceState<GameMenuArt?>(null, archiveSize, activeMods, folderImports) {
         if (archiveSize > 0L) {
             value = withContext(Dispatchers.IO) {
                 GameMenuArt.load(installDir, activeMods, File(context.cacheDir, "menu_fonts"), artSeed)
@@ -248,6 +269,7 @@ private fun OpenBrosLauncherScreen(
             val msg = runCatching(work).getOrElse { "Failed: ${it.message ?: it.javaClass.simpleName}" }
             mainHandler.post {
                 busy = false
+                progress = -1f
                 done(msg)
                 ++refreshTick
             }
@@ -288,30 +310,23 @@ private fun OpenBrosLauncherScreen(
             }
             config = config.copy(installTreeUri = uri.toString())
             BBConfigCodec.save(context, config)
-            prepStatus = "Syncing Battle Brothers folder into local storage..."
-            inBackground({ syncSafInstallFolder(context, uri, installDir) }) { prepStatus = it }
+            prepStatus = "Copying the game into the app. Keep it open."
+            val again = art?.complete == false // damaged copy: replace files even if their size matches
+            inBackground({
+                importGameFolder(context, uri, installDir, again) { part -> mainHandler.post { progress = part } }
+            }) {
+                prepStatus = it
+                ++folderImports // read the pictures again, also when the file size is the same
+            }
         }
     }
 
     val importPreparedZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            prepStatus = "Verifying & extracting openbros-prepared.zip..."
+            prepStatus = "Checking and unpacking the zip..."
             inBackground({
-                val res = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        PreparedZipVerifier.verifyAndExtract(
-                            zipStream = stream,
-                            soDir = UserStorage.recompSoCacheDir(context.filesDir),
-                            expectedSourceHashes = PreparedZipVerifier.installedSourceHashes(installDir),
-                            pgoProfileDest = UserStorage.pgoProfileFile(context.filesDir)
-                        )
-                    }
-                }.getOrNull()
-                when {
-                    res == null -> "Could not open selected ZIP file."
-                    res.ok -> "Imported ${res.partsImported} verified ARM64 batch(es)!"
-                    else -> "Import failed: ${res.error}"
-                }
+                val stream = context.contentResolver.openInputStream(uri)
+                if (stream == null) "Could not open that file." else stream.use { importPreparedCode(context, it, installDir) }
             }) { prepStatus = it }
         }
     }
@@ -372,126 +387,152 @@ private fun OpenBrosLauncherScreen(
     }
     BackHandler(enabled = page != LauncherPage.MENU) { goTo(LauncherPage.MENU) }
 
-    val ready = hasGogBinaries && arm64BatchCount > 0
+    val imported = hasGogBinaries && archiveSize > 0L && arm64BatchCount > 0
+    // The menu opens once everything is imported. A later sync from inside the menu does not close it.
+    var unlocked by remember { mutableStateOf(false) }
+    LaunchedEffect(imported, busy, art) {
+        if (!imported) unlocked = false else if (!busy && art?.complete == true) unlocked = true
+    }
+    val stage = when {
+        unlocked -> LauncherStage.MENU
+        imported && !busy && art == null -> LauncherStage.LOADING
+        else -> LauncherStage.SETUP
+    }
+    val view = LocalView.current
+    DisposableEffect(busy) {
+        view.keepScreenOn = busy
+        onDispose { view.keepScreenOn = false }
+    }
 
-    OpenBrosTheme(art) {
+    val importSteps: @Composable () -> Unit = {
+        ImportSteps(
+            folderDone = hasGogBinaries && archiveSize > 0L,
+            parts = arm64BatchCount,
+            busy = busy,
+            progress = progress,
+            status = if (!busy && art?.complete == false) "The game files could not be read. Choose the folder again."
+            else prepStatus,
+            onPickInstall = { pickInstallFolder.launch(null) },
+            onImportPreparedZip = { importPreparedZip.launch(arrayOf("application/zip", "*/*")) }
+        )
+    }
+
+    OpenBrosTheme(art ?: GameMenuArt()) {
         confirm?.let { ask -> ConfirmDialog(ask) { confirm = null } }
 
-        Box(Modifier.fillMaxSize()) {
-            MenuBackground(dim = if (page == LauncherPage.MENU) 0f else 0.55f)
-            // The start-up animation plays once, not each time a page closes.
-            var shown by rememberSaveable { mutableStateOf(false) }
-            LaunchedEffect(Unit) { shown = true }
-            val intro = rememberMenuIntro(shown)
+        Crossfade(stage, Modifier.fillMaxSize().background(Color.Black), tween(450), label = "stage") { now ->
+            if (now != LauncherStage.MENU) {
+                if (now == LauncherStage.SETUP) SetupScreen(importSteps)
+                return@Crossfade
+            }
+            Box(Modifier.fillMaxSize()) {
+                MenuBackground(dim = if (page == LauncherPage.MENU) 0f else 0.55f)
+                // The start-up animation plays once, not each time a page closes.
+                var shown by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(Unit) { shown = true }
+                val intro = rememberMenuIntro(shown)
 
-            AnimatedContent(
-                targetState = page,
-                transitionSpec = {
-                    (fadeIn(tween(220, delayMillis = 70)) + scaleIn(tween(260, delayMillis = 70), initialScale = 0.97f))
-                        .togetherWith(fadeOut(tween(110)))
-                        .using(SizeTransform(clip = false))
-                },
-                modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
-                label = "page"
-            ) { current ->
-                when (current) {
-                    LauncherPage.MENU -> MainMenu(
-                        intro = intro,
-                        focusOn = lastPage,
-                        onPlay = { if (ready) onLaunchGame(config) else goTo(LauncherPage.FILES) },
-                        onOpen = ::goTo,
-                        onQuit = onQuit
-                    ) { modifier ->
-                        StatusBox(
-                            modifier, config, latestSave, mods.count { it.enabled }, dlcs, ready, busy, prepStatus
-                        )
-                    }
-                    LauncherPage.SAVES -> PageDialog(
-                        current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
-                    ) {
-                        SaveGamesPage(
-                            saves = saves,
-                            statusMessage = saveDialogStatus,
-                            mirrorConfigured = config.saveMirrorTreeUri.isNotBlank(),
-                            onImportSave = { importSaveLauncher.launch(arrayOf("*/*")) },
-                            onExportSave = { slot ->
-                                exportPendingSave = slot.fileName
-                                exportSaveLauncher.launch(slot.fileName)
-                            },
-                            onRestoreBackup = { slot, bak ->
-                                confirm = Confirmation(
-                                    "Restore this backup?",
-                                    "${slot.fileName} goes back to an older state. The current version becomes " +
-                                        "backup 1 and the oldest backup is removed.",
-                                    "Restore"
-                                ) {
-                                    inBackground({ SaveManager.restoreBackup(bak.file, slot.file).second }) {
-                                        saveDialogStatus = it
-                                    }
-                                }
-                            },
-                            onDeleteSlot = { slot ->
-                                confirm = Confirmation(
-                                    "Delete ${slot.fileName}?",
-                                    "It stays in the list as a backup that you can restore. The oldest backup is removed.",
-                                    "Delete"
-                                ) {
-                                    inBackground({
-                                        if (SaveManager.deleteSlotKeepingBackup(slot.file)) {
-                                            "Deleted ${slot.fileName} (kept as a backup)"
-                                        } else {
-                                            "Delete failed"
+                AnimatedContent(
+                    targetState = page,
+                    transitionSpec = {
+                        (fadeIn(tween(220, delayMillis = 70)) + scaleIn(tween(260, delayMillis = 70), initialScale = 0.97f))
+                            .togetherWith(fadeOut(tween(110)))
+                            .using(SizeTransform(clip = false))
+                    },
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                    label = "page"
+                ) { current ->
+                    when (current) {
+                        LauncherPage.MENU -> MainMenu(
+                            intro = intro,
+                            focusOn = lastPage,
+                            onPlay = { onLaunchGame(config) },
+                            onOpen = ::goTo,
+                            onQuit = onQuit
+                        ) { modifier ->
+                            StatusBox(
+                                modifier, config, latestSave, mods.count { it.enabled }, dlcs, busy, progress, prepStatus
+                            )
+                        }
+                        LauncherPage.SAVES -> PageDialog(
+                            current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
+                        ) {
+                            SaveGamesPage(
+                                saves = saves,
+                                statusMessage = saveDialogStatus,
+                                mirrorConfigured = config.saveMirrorTreeUri.isNotBlank(),
+                                onImportSave = { importSaveLauncher.launch(arrayOf("*/*")) },
+                                onExportSave = { slot ->
+                                    exportPendingSave = slot.fileName
+                                    exportSaveLauncher.launch(slot.fileName)
+                                },
+                                onRestoreBackup = { slot, bak ->
+                                    confirm = Confirmation(
+                                        "Restore this backup?",
+                                        "${slot.fileName} goes back to an older state. The current version becomes " +
+                                            "backup 1 and the oldest backup is removed.",
+                                        "Restore"
+                                    ) {
+                                        inBackground({ SaveManager.restoreBackup(bak.file, slot.file).second }) {
+                                            saveDialogStatus = it
                                         }
+                                    }
+                                },
+                                onDeleteSlot = { slot ->
+                                    confirm = Confirmation(
+                                        "Delete ${slot.fileName}?",
+                                        "It stays in the list as a backup that you can restore. The oldest backup is removed.",
+                                        "Delete"
+                                    ) {
+                                        inBackground({
+                                            if (SaveManager.deleteSlotKeepingBackup(slot.file)) {
+                                                "Deleted ${slot.fileName} (kept as a backup)"
+                                            } else {
+                                                "Delete failed"
+                                            }
+                                        }) { saveDialogStatus = it }
+                                    }
+                                },
+                                onSyncMirror = {
+                                    val mirror = Uri.parse(config.saveMirrorTreeUri)
+                                    inBackground({
+                                        SaveManager.syncSavesToMirror(context, context.filesDir, mirror).second
                                     }) { saveDialogStatus = it }
                                 }
-                            },
-                            onSyncMirror = {
-                                val mirror = Uri.parse(config.saveMirrorTreeUri)
-                                inBackground({
-                                    SaveManager.syncSavesToMirror(context, context.filesDir, mirror).second
-                                }) { saveDialogStatus = it }
-                            }
-                        )
-                    }
-                    LauncherPage.MODS -> PageDialog(
-                        current, "Profile: ${config.activeProfile}", { goTo(LauncherPage.MENU) }
-                    ) {
-                        ModsPage(
-                            config = config,
-                            dlcs = dlcs,
-                            mods = mods,
-                            onSelectProfile = { profile ->
-                                updateConfig(config.copy(activeProfile = profile))
-                                ++refreshTick
-                            },
-                            onToggleMod = { mod, enabled ->
-                                BBModManager.toggleMod(context.filesDir, config.activeProfile, mod.fileName, enabled)
-                                ++refreshTick
-                            }
-                        )
-                    }
-                    LauncherPage.OPTIONS -> PageDialog(
-                        current, "Display, controls and saves", { goTo(LauncherPage.MENU) }
-                    ) {
-                        OptionsPage(config, ::updateConfig) { pickMirrorFolder.launch(null) }
-                    }
-                    LauncherPage.FILES -> PageDialog(
-                        current, if (ready) "Ready to play" else "Setup needed", { goTo(LauncherPage.MENU) }
-                    ) {
-                        GameFilesPage(
-                            folderChosen = config.installTreeUri.isNotBlank(),
-                            hasGogBinaries = hasGogBinaries,
-                            arm64BatchCount = arm64BatchCount,
-                            busy = busy,
-                            status = prepStatus,
-                            onPickInstall = { pickInstallFolder.launch(null) },
-                            onImportPreparedZip = { importPreparedZip.launch(arrayOf("application/zip", "*/*")) }
-                        )
-                    }
-                    LauncherPage.STORAGE -> PageDialog(
-                        current, "Caches and backups", { goTo(LauncherPage.MENU) }
-                    ) {
-                        StoragePage(context, refreshTick, { confirm = it }) { ++refreshTick }
+                            )
+                        }
+                        LauncherPage.MODS -> PageDialog(
+                            current, "Profile: ${config.activeProfile}", { goTo(LauncherPage.MENU) }
+                        ) {
+                            ModsPage(
+                                config = config,
+                                dlcs = dlcs,
+                                mods = mods,
+                                onSelectProfile = { profile ->
+                                    updateConfig(config.copy(activeProfile = profile))
+                                    ++refreshTick
+                                },
+                                onToggleMod = { mod, enabled ->
+                                    BBModManager.toggleMod(context.filesDir, config.activeProfile, mod.fileName, enabled)
+                                    ++refreshTick
+                                }
+                            )
+                        }
+                        LauncherPage.OPTIONS -> PageDialog(
+                            current, "Display, controls and saves", { goTo(LauncherPage.MENU) }
+                        ) {
+                            OptionsPage(config, ::updateConfig) { pickMirrorFolder.launch(null) }
+                        }
+                        LauncherPage.FILES -> PageDialog(
+                            current, "Ready to play", { goTo(LauncherPage.MENU) }
+                        ) {
+                            PageList { item(key = "steps") { importSteps() } }
+                        }
+                        LauncherPage.STORAGE -> PageDialog(
+                            current, "Caches and backups", { goTo(LauncherPage.MENU) }
+                        ) {
+                            StoragePage(context, refreshTick, { confirm = it }) { ++refreshTick }
+                        }
                     }
                 }
             }
@@ -540,7 +581,7 @@ private fun MainMenu(
                     Modifier.weight(1f).fillMaxHeight().padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    MenuLogo(Modifier.weight(1f).fillMaxWidth().introDrop(intro, 0, 14.dp))
+                    OpenBrosLogo(Modifier.weight(1f).fillMaxWidth().introDrop(intro, 0, 14.dp))
                     statusBox(Modifier.introDrop(intro, 5, 0.dp))
                 }
                 Box(
@@ -579,7 +620,7 @@ private fun MainMenu(
                         .introDrop(intro, 0, 32.dp)
                         .menuBanner(art)
                 )
-                MenuLogo(
+                OpenBrosLogo(
                     Modifier
                         .align(Alignment.TopCenter)
                         .offset(y = unit * -4.5f)
@@ -675,27 +716,34 @@ private fun StatusBox(
     latestSave: SaveSlotEntry?,
     enabledMods: Int,
     dlcs: List<BBDlcStatus>,
-    ready: Boolean,
     busy: Boolean,
+    progress: Float,
     status: String
 ) {
     val colors = LocalObsColors.current
     val icons = LocalGameMenuArt.current.dlcIcons
     MenuCard(modifier.widthIn(max = 380.dp).fillMaxWidth().animateContentSize(tween(220))) {
         Text(
-            if (ready) "Profile: ${config.activeProfile} • $enabledMods mod(s) on"
-            else "Setup needed: open Game Files",
-            color = if (ready) colors.textPrimary else colors.accent
+            "Profile: ${config.activeProfile} • " + when (enabledMods) {
+                0 -> "no mods on"
+                1 -> "1 mod on"
+                else -> "$enabledMods mods on"
+            },
+            color = colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         if (latestSave != null) {
             Text(
                 "Latest save: ${latestSave.fileName}",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 color = colors.textSecondary,
                 style = MaterialTheme.typography.bodySmall
             )
         }
         if (status.isNotBlank()) Text(status, color = colors.textPrimary, style = MaterialTheme.typography.bodySmall)
-        if (busy) BusyBar()
+        if (busy) BusyBar(progress)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             dlcs.forEach { dlc ->
                 val icon = icons[dlc.archiveName]
@@ -705,7 +753,9 @@ private fun StatusBox(
             }
             Spacer(Modifier.weight(1f))
             Text(
-                "OpenBros ${BuildConfig.VERSION_NAME}",
+                "v${BuildConfig.VERSION_NAME}",
+                maxLines = 1,
+                softWrap = false,
                 color = colors.textSecondary,
                 style = MaterialTheme.typography.bodySmall
             )
@@ -713,14 +763,17 @@ private fun StatusBox(
     }
 }
 
+/** [progress] is 0..1, or negative when it is not known. */
 @Composable
-private fun BusyBar() {
+private fun BusyBar(progress: Float) {
     val colors = LocalObsColors.current
-    LinearProgressIndicator(
-        modifier = Modifier.fillMaxWidth().height(3.dp),
-        color = colors.accent,
-        trackColor = colors.border
-    )
+    val bar = Modifier.fillMaxWidth().height(4.dp)
+    if (progress < 0f) {
+        LinearProgressIndicator(bar, color = colors.accent, trackColor = colors.border)
+    } else {
+        val shown by animateFloatAsState(progress, tween(300), label = "progress")
+        LinearProgressIndicator(progress = { shown }, modifier = bar, color = colors.accent, trackColor = colors.border)
+    }
 }
 
 @Composable
@@ -736,15 +789,61 @@ private fun PageList(content: LazyListScope.() -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ButtonRow(content: @Composable () -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) { content() }
+}
+
+/** First start: nothing else is reachable until the player's own game is imported. */
+@Composable
+private fun SetupScreen(steps: @Composable () -> Unit) {
+    val colors = LocalObsColors.current
+
+    @Composable
+    fun Welcome(modifier: Modifier) = Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        OpenBrosLogo(Modifier.fillMaxWidth().height(190.dp))
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Import your game to get started",
+            color = colors.textPrimary,
+            textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.titleMedium
+        )
+    }
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF1C130C), Color.Black)))
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (maxWidth > 600.dp) {
+            Row(
+                Modifier.widthIn(max = 980.dp),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Welcome(Modifier.weight(0.42f))
+                Column(Modifier.weight(0.58f).verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) { steps() }
+            }
+        } else { // a narrow split-screen window
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
+                Welcome(Modifier.fillMaxWidth())
+                Spacer(Modifier.height(16.dp))
+                steps()
+            }
+        }
+    }
 }
 
 @Composable
-private fun GameFilesPage(
-    folderChosen: Boolean,
-    hasGogBinaries: Boolean,
-    arm64BatchCount: Int,
+private fun ImportSteps(
+    folderDone: Boolean,
+    parts: Int,
     busy: Boolean,
+    progress: Float,
     status: String,
     onPickInstall: () -> Unit,
     onImportPreparedZip: () -> Unit
@@ -754,90 +853,114 @@ private fun GameFilesPage(
     @Composable
     fun Step(title: String, text: String, state: String, done: Boolean, button: String, onClick: () -> Unit) {
         MenuCard(Modifier.fillMaxWidth()) {
-            Text(title, color = colors.accent, style = MaterialTheme.typography.titleMedium)
-            Text(text, color = colors.textSecondary)
-            Text(state, color = if (done) colors.ok else colors.danger, style = MaterialTheme.typography.bodySmall)
-            SmallButton(button, onClick, enabled = !busy)
-        }
-    }
-    PageList {
-        if (busy || status.isNotBlank()) {
-            item(key = "status") {
-                MenuCard(Modifier.fillMaxWidth().animateItem()) {
-                    if (status.isNotBlank()) Text(status, color = colors.textPrimary)
-                    if (busy) BusyBar()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(title, color = colors.accent, style = MaterialTheme.typography.titleMedium)
+                    Text(text, color = colors.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        state,
+                        color = if (done) colors.ok else colors.danger,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
+                SmallButton(button, onClick, Modifier.width(158.dp), enabled = !busy)
             }
         }
-        item(key = "folder") {
-            Step(
-                "1. Your game",
-                "Choose the Battle Brothers folder from your GOG copy. It is copied into the app.",
-                if (hasGogBinaries) "Game files are in place" else "Not imported yet",
-                hasGogBinaries,
-                if (folderChosen) "Sync Folder Again" else "Choose Folder",
-                onPickInstall
-            )
+    }
+    Column {
+        AnimatedVisibility(busy || status.isNotBlank()) {
+            MenuCard(Modifier.padding(bottom = 10.dp).fillMaxWidth()) {
+                if (status.isNotBlank()) {
+                    Text(status, color = colors.textPrimary, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (busy) BusyBar(progress)
+            }
         }
-        item(key = "zip") {
-            Step(
-                "2. Translated code",
-                "Import the openbros-prepared.zip that you made on your PC from the same copy of the game.",
-                if (arm64BatchCount > 0) "$arm64BatchCount part(s) installed" else "Not imported yet",
-                arm64BatchCount > 0,
-                "Import Zip",
-                onImportPreparedZip
-            )
-        }
+        Step(
+            "1. Your game",
+            "Choose your Battle Brothers folder (GOG version). A prepared zip inside it is imported too.",
+            if (folderDone) "Game files are in place" else "Not imported yet",
+            folderDone,
+            if (folderDone) "Sync Again" else "Choose Folder",
+            onPickInstall
+        )
+        Spacer(Modifier.height(10.dp))
+        Step(
+            "2. Translated code",
+            "Import the openbros-prepared.zip you made on your PC from the same copy of the game.",
+            if (parts > 0) "$parts parts installed" else "Not imported yet",
+            parts > 0,
+            "Import Zip",
+            onImportPreparedZip
+        )
     }
 }
 
-private fun syncSafInstallFolder(context: Context, treeUri: Uri, destInstallDir: File): String {
-    return runCatching {
-        val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return "Could not access selected SAF folder."
-        val win32Src = root.findFile("win32")
-        val dataSrc = root.findFile("data")
-        var copied = 0
-        val buf = ByteArray(1 shl 16)
+/** Unpacks a prepared zip that belongs to the imported game. Returns what to tell the player. */
+private fun importPreparedCode(context: Context, stream: InputStream, installDir: File): String {
+    val res = PreparedZipVerifier.verifyAndExtract(
+        zipStream = stream,
+        soDir = UserStorage.recompSoCacheDir(context.filesDir),
+        expectedSourceHashes = PreparedZipVerifier.installedSourceHashes(installDir),
+        pgoProfileDest = UserStorage.pgoProfileFile(context.filesDir)
+    )
+    return if (res.ok) "Translated code imported (${res.partsImported} parts)." else "The zip was refused: ${res.error}"
+}
 
-        fun copyDocFile(src: DocumentFile, dst: File) {
-            if (dst.isFile && src.length() > 0L && dst.length() == src.length()) return
-            dst.parentFile?.mkdirs()
-            context.contentResolver.openInputStream(src.uri)?.use { input ->
-                dst.outputStream().use { out ->
+/** Copies the needed game files into the app, then the prepared zip if it lies next to them. */
+private fun importGameFolder(
+    context: Context,
+    treeUri: Uri,
+    destInstallDir: File,
+    replaceAll: Boolean,
+    onProgress: (Float) -> Unit
+): String {
+    val root = DocumentFile.fromTreeUri(context, treeUri) ?: return "Could not open that folder."
+    val binaries = root.findFile("win32")?.listFiles().orEmpty()
+        .filter { it.isFile && it.name?.lowercase() in setOf("battlebrothers.exe", "msvcp140.dll", "vcruntime140.dll") }
+    val data = root.findFile("data")?.listFiles().orEmpty()
+        .filter { it.isFile && (it.name.orEmpty().endsWith(".dat", true) || it.name.orEmpty().endsWith(".zip", true)) }
+    if (binaries.size < 3 || data.none { it.name.equals("data_001.dat", ignoreCase = true) }) {
+        return "This is not the game folder. Choose the one that contains \"win32\" and \"data\"."
+    }
+    val todo = (binaries.map { it to File(destInstallDir, "win32/${it.name}") } +
+        data.map { it to File(destInstallDir, "data/${it.name}") })
+        .filter { (src, dst) -> replaceAll || !dst.isFile || dst.length() != src.length() }
+    val total = todo.sumOf { (src, _) -> src.length() }.coerceAtLeast(1L)
+    var done = 0L
+    var shown = -1L
+    val buf = ByteArray(1 shl 18)
+    for ((src, dst) in todo) {
+        dst.parentFile?.mkdirs()
+        // An interrupted copy must not look like a finished file.
+        val part = File(dst.parentFile, dst.name + ".part")
+        try {
+            val input = context.contentResolver.openInputStream(src.uri) ?: return "Could not read ${src.name}."
+            input.use {
+                part.outputStream().use { out ->
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
+                        done += n
+                        val percent = done * 100L / total
+                        if (percent != shown) {
+                            shown = percent
+                            onProgress((percent / 100f).coerceAtMost(1f))
+                        }
                     }
                 }
             }
-            ++copied
+            if (!part.renameTo(dst)) return "Could not store ${src.name}."
+        } finally {
+            part.delete()
         }
-
-        if (win32Src != null && win32Src.isDirectory) {
-            val wanted = setOf("battlebrothers.exe", "msvcp140.dll", "vcruntime140.dll")
-            for (child in win32Src.listFiles()) {
-                val name = child.name ?: continue
-                if (child.isFile && name.lowercase() in wanted) {
-                    copyDocFile(child, File(destInstallDir, "win32/$name"))
-                }
-            }
-        }
-        if (dataSrc != null && dataSrc.isDirectory) {
-            for (child in dataSrc.listFiles()) {
-                val name = child.name ?: continue
-                val lower = name.lowercase()
-                if (child.isFile && (lower.endsWith(".dat") || lower.endsWith(".zip"))) {
-                    copyDocFile(child, File(destInstallDir, "data/$name"))
-                }
-            }
-        }
-        "Synced Battle Brothers folder ($copied new/updated file(s))."
-    }.getOrElse { t ->
-        "SAF sync error: ${t.message ?: t.javaClass.simpleName}"
     }
+    val copied = "Game folder synced (${todo.size} file(s) copied)."
+    val zip = root.findFile("openbros-prepared.zip") ?: return copied
+    onProgress(-1f)
+    val code = context.contentResolver.openInputStream(zip.uri)?.use { importPreparedCode(context, it, destInstallDir) }
+    return if (code == null) copied else "$copied $code"
 }
 
 @Composable
@@ -1041,7 +1164,7 @@ private fun StorageCard(title: String, size: String, detail: String, button: Str
                 Text(title, color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 Text("$size • $detail", color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
             }
-            SmallButton(button, onClick)
+            SmallButton(button, onClick, Modifier.width(120.dp))
         }
     }
 }

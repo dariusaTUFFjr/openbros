@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +20,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -51,10 +56,17 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.FirstBaseline
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -63,7 +75,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.openbros.android.R
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // Building blocks that look like Battle Brothers' own main menu and dialogs.
 
@@ -71,9 +87,9 @@ private val TextShadow = Shadow(Color.Black, Offset(2f, 2f), 3f)
 private val CardShape = RoundedCornerShape(2.dp)
 
 /** Heights of the title plank, the iron strip and the bottom plank of a dialog. */
-private val PlankHeight = 48.dp
+private val PlankHeight = 44.dp
 private val StripHeight = 26.dp
-private val FooterHeight = 60.dp
+private val FooterHeight = 54.dp
 
 /** Full-screen painting that drifts very slowly. [dim] (0..1) darkens it behind a dialog. */
 @Composable
@@ -90,7 +106,7 @@ fun MenuBackground(dim: Float) {
         Modifier
             .fillMaxSize()
             .clipToBounds()
-            .background(Brush.verticalGradient(listOf(Color(0xFF2B1D13), Color(0xFF120C08), Color.Black)))
+            .background(Color.Black)
     ) {
         Crossfade(art.background, animationSpec = tween(700), label = "background") { picture ->
             if (picture != null) {
@@ -114,49 +130,79 @@ fun MenuBackground(dim: Float) {
 
 /** The hanging red cloth the menu buttons sit on. */
 fun Modifier.menuBanner(art: GameMenuArt): Modifier = drawBehind {
-    val cloth = art.banner
-    if (cloth != null) {
-        drawImage(cloth, dstSize = size.toIntSize())
-        return@drawBehind
-    }
-    val w = size.width
-    val h = size.height
-    val edge = Path().apply {
-        moveTo(w * 0.04f, h * 0.02f)
-        lineTo(w * 0.96f, h * 0.02f)
-        lineTo(w * 0.96f, h * 0.93f)
-        val teeth = 8
-        for (i in 0..teeth) {
-            val x = w * (0.96f - 0.92f * i / teeth)
-            lineTo(x, h * if (i % 2 == 0) 0.93f else 0.985f)
-        }
-        close()
-    }
-    drawPath(edge, Brush.verticalGradient(listOf(Color(0xFF6B1826), Color(0xFF3E0E17))))
-    drawPath(edge, Color(0xFF7A5A24), style = Stroke(2.dp.toPx()))
-    drawRect(Color(0xFF1B120C), size = Size(w, h * 0.022f))
+    art.banner?.let { drawImage(it, dstSize = size.toIntSize()) }
 }
 
+private val LetterMetal = Brush.verticalGradient(
+    0f to Color(0xFFFFF6DF), 0.45f to Color(0xFFD9BE8C), 0.55f to Color(0xFF9C7A45), 1f to Color(0xFFE2C793)
+)
+
+/** The OpenBros name in raised letters, over a round shield: made of the game's wood once that was imported. */
 @Composable
-fun MenuLogo(modifier: Modifier = Modifier) {
+fun OpenBrosLogo(modifier: Modifier = Modifier) {
     val art = LocalGameMenuArt.current
-    val colors = LocalObsColors.current
-    val logo = art.logo
-    if (logo != null) {
-        Image(logo, contentDescription = "Battle Brothers", contentScale = ContentScale.Fit, modifier = modifier)
-    } else {
-        Box(modifier, contentAlignment = Alignment.Center) {
-            Text(
-                "OPENBROS",
-                color = colors.accent,
-                fontFamily = art.titleFont,
-                fontSize = 32.sp,
-                maxLines = 1,
-                softWrap = false,
-                style = TextStyle(shadow = TextShadow)
-            )
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val shield = minOf(maxWidth * 0.6f, maxHeight * 0.69f)
+        val wood = art.dialog
+        if (wood != null) {
+            Canvas(Modifier.size(shield)) { drawShield(wood) }
+        } else {
+            // The app icon's shield is 62 of 108 units wide.
+            Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.requiredSize(shield * (108f / 62f)))
         }
+        // The name is 1.5 shields wide; "OPENBROS" measures about 5.9 em in the game's title font.
+        val letters = with(LocalDensity.current) { (shield * 1.5f / 5.9f).toSp() }
+        Text(
+            "OPENBROS",
+            fontFamily = art.titleFont,
+            fontWeight = FontWeight.Bold,
+            fontSize = letters,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.centerCapitals(letters),
+            overflow = TextOverflow.Visible,
+            style = TextStyle(brush = LetterMetal, shadow = Shadow(Color.Black, Offset(0f, 6f), 14f))
+        )
     }
+}
+
+private fun DrawScope.drawShield(wood: ImageBitmap) {
+    val radius = size.minDimension / 2f
+    val rim = radius * 0.11f
+    val disc = Path().apply { addOval(Rect(center, radius - rim / 2f)) }
+    clipPath(disc) {
+        // A square of plain boards from the middle of the game's dialog picture.
+        val side = wood.height / 2
+        drawImage(
+            wood,
+            srcOffset = IntOffset((wood.width - side) / 2, wood.height / 5),
+            srcSize = IntSize(side, side),
+            dstSize = size.toIntSize()
+        )
+        drawRect(Color(0x33C08A4A))
+        drawRect(Brush.radialGradient(0.5f to Color.Transparent, 1f to Color(0xB0000000), center = center, radius = radius))
+    }
+    drawCircle(Color(0xFF26242A), radius - rim / 2f, style = Stroke(rim))
+    drawCircle(Color(0xFF77727C), radius - rim * 0.12f, style = Stroke(rim * 0.12f))
+    drawCircle(Color(0xFF0E0D10), radius - rim, style = Stroke(rim * 0.16f))
+    for (i in 0 until 12) {
+        val angle = (i + 0.5f) * PI.toFloat() / 6f
+        val at = center + Offset(cos(angle), sin(angle)) * (radius - rim / 2f)
+        drawCircle(Color(0xFF0E0D10), rim * 0.3f, at)
+        drawCircle(Color(0xFF8E8892), rim * 0.2f, at - Offset(rim * 0.05f, rim * 0.05f))
+    }
+}
+
+/**
+ * Centres one line of text by its capital letters. The game's fonts have more room below the letters than
+ * above, so centring the whole line would leave the letters too high.
+ */
+fun Modifier.centerCapitals(fontSize: TextUnit): Modifier = layout { measurable, constraints ->
+    val line = measurable.measure(constraints)
+    val baseline = line[FirstBaseline]
+    val capitals = fontSize.toPx() * 0.7f
+    val shift = if (baseline == AlignmentLine.Unspecified) 0f else line.height / 2f - (baseline - capitals / 2f)
+    layout(line.width, line.height) { line.place(0, shift.roundToInt()) }
 }
 
 /** Wide main menu button. */
@@ -191,7 +237,7 @@ fun SmallButton(
 private fun ButtonLabel(text: String, fontSize: TextUnit, modifier: Modifier = Modifier) {
     Text(
         text,
-        modifier = modifier,
+        modifier = modifier.centerCapitals(fontSize),
         color = LocalObsColors.current.accent,
         fontFamily = LocalGameMenuArt.current.titleFont,
         fontSize = fontSize,
@@ -282,6 +328,7 @@ fun MenuDialog(
         Box(Modifier.fillMaxWidth().height(PlankHeight), contentAlignment = Alignment.Center) {
             Text(
                 title,
+                modifier = Modifier.centerCapitals(22.sp),
                 color = colors.accent,
                 fontFamily = art.titleFont,
                 fontSize = 22.sp,
@@ -295,6 +342,7 @@ fun MenuDialog(
         ) {
             Text(
                 subtitle,
+                modifier = Modifier.centerCapitals(MaterialTheme.typography.bodySmall.fontSize),
                 color = colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -312,13 +360,7 @@ private fun DrawScope.drawDialog(picture: ImageBitmap?) {
     val foot = FooterHeight.toPx().roundToInt()
     val w = size.width.roundToInt()
     val h = size.height.roundToInt()
-    if (picture == null) {
-        drawRect(Brush.verticalGradient(listOf(Color(0xFF2E2116), Color(0xFF1D140D))))
-        drawRect(Color(0xFF39323A), Offset(0f, plank.toFloat()), Size(size.width, strip.toFloat()))
-        drawRect(Color(0xFF241910), Offset(0f, (h - foot).toFloat()), Size(size.width, foot.toFloat()))
-        drawRect(Color(0xFF6A4E24), style = Stroke(1.dp.toPx()))
-        return
-    }
+    if (picture == null) return
     // Rows of the 1024x768 picture where the strip, the boards and the bottom plank start.
     fun row(y: Int) = y * picture.height / 768
     fun part(from: Int, to: Int, y: Int, height: Int) {

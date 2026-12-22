@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "obs/platform/big_stack_thread.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
@@ -81,7 +82,7 @@ public:
     void stop_and_join() {
         rt_.request_stop();
         wake_all();
-        std::vector<std::thread> threads;
+        std::vector<platform::BigStackThread> threads;
         {
             std::lock_guard<std::mutex> lock(sync_mu_);
             threads.swap(worker_threads_);
@@ -91,7 +92,7 @@ public:
         }
     }
 
-    // Spawns a real host `std::thread` running a 32-bit `__stdcall` guest thread proc
+    // Spawns a real host thread running a 32-bit `__stdcall` guest thread proc
     // (`unsigned __stdcall proc(void* arg)`), with its own 512 KiB guest stack, TEB, and PE `.tls`.
     std::uint32_t spawn_guest_thread(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out = nullptr) {
         if (rt_.find(start_va) == nullptr || rt_.stopping()) return 0U;
@@ -1523,7 +1524,7 @@ private:
     std::mutex sync_mu_;
     std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_timed_mutex>> crit_sections_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
-    std::vector<std::thread> worker_threads_;
+    std::vector<platform::BigStackThread> worker_threads_;
     GuestAddr galaxy_obj_va_ = 0U;
     GuestAddr irrklang_obj_va_ = 0U;
     std::mt19937 rng_{0x53454544U};

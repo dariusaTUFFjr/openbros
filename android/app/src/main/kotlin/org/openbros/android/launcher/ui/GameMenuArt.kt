@@ -16,12 +16,11 @@ data class ButtonArt(val normal: ImageBitmap?, val lit: ImageBitmap?)
 
 /**
  * The game's own main menu pictures and fonts, read from the copy the player imported. OpenBros ships
- * none of them: every field is optional and the launcher draws a plain look for what is missing.
+ * none of them, so there is no menu until a game was imported.
  */
 data class GameMenuArt(
     val background: ImageBitmap? = null,
     val banner: ImageBitmap? = null,
-    val logo: ImageBitmap? = null,
     val dialog: ImageBitmap? = null,
     val menuButton: ButtonArt = ButtonArt(null, null),
     val smallButton: ButtonArt = ButtonArt(null, null),
@@ -30,6 +29,11 @@ data class GameMenuArt(
     val titleFont: FontFamily = FontFamily.Serif,
     val textFont: FontFamily = FontFamily.Default
 ) {
+    /** Whether the menu can be drawn. False means that the imported archive is damaged. */
+    val complete: Boolean
+        get() = background != null && banner != null && dialog != null &&
+            menuButton.normal != null && smallButton.normal != null
+
     companion object {
         private const val SKIN = "gfx/ui/skin"
 
@@ -78,7 +82,6 @@ data class GameMenuArt(
                 return GameMenuArt(
                     background = picture(BACKGROUNDS[Math.floorMod(seed, BACKGROUNDS.size)]),
                     banner = picture("$SKIN/main_menu_banner.png"),
-                    logo = picture("$SKIN/main_menu_logo.png"),
                     dialog = picture("$SKIN/dialog_background_01.png"),
                     menuButton = ButtonArt(
                         picture("$SKIN/button_04_default.png"), picture("$SKIN/button_04_hovered.png")

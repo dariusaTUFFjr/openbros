@@ -618,7 +618,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         window.attributes = lp
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
-            window.insetsController?.let { ctrl ->
+            // Through the decor view, which this creates: `window.insetsController` crashes before that.
+            window.decorView.windowInsetsController?.let { ctrl ->
                 ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
                 ctrl.systemBarsBehavior =
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

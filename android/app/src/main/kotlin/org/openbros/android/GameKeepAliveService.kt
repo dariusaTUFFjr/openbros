@@ -28,14 +28,14 @@ class GameKeepAliveService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
-                "Battle Brothers session",
+                "Running game",
                 NotificationManager.IMPORTANCE_LOW
             )
         )
         val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_shield)
             .setContentTitle("OpenBros is running")
-            .setContentText("Keeping Battle Brothers active in memory")
+            .setContentText("Keeping your game in memory")
             .setOngoing(true)
             .build()
         try {

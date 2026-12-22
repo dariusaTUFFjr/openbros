@@ -11,6 +11,7 @@
 #include <fstream>
 #include <string>
 
+#include "obs/platform/big_stack_thread.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
@@ -335,9 +336,28 @@ void test_pe_tls_and_indirect_iat_stub() {
     CHECK(arena.read<std::int32_t>(major_va) == 3);
 }
 
+// More host stack than `std::thread` gets on Linux (8 MiB) or Android (1 MiB).
+void test_big_stack_thread() {
+    int touched = 0;
+    obs::platform::BigStackThread t([&touched] {
+        volatile char deep[12U * 1024U * 1024U];
+        for (std::size_t i = sizeof(deep); i > 0U; i -= 4096U) {
+            deep[i - 1U] = 1;
+            touched += deep[i - 1U];
+        }
+    });
+    obs::platform::BigStackThread moved = std::move(t);
+    CHECK(!t.joinable());
+    CHECK(moved.joinable());
+    moved.join();
+    CHECK(!moved.joinable());
+    CHECK(touched == 3072);
+}
+
 }  // namespace
 
 int main() {
+    test_big_stack_thread();
     test_heap_and_ucrt_and_seh();
     test_window_procedure();
     test_win32_fs_and_window_wgl();

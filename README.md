@@ -26,14 +26,14 @@ testing. The Steam executable is DRM-protected and is refused.
 
 ## The launcher
 
-The launcher looks like Battle Brothers' own main menu: a painted background, the hanging red banner with
-the logo, and a column of buttons that open wooden dialogs. The pictures and fonts are read from **your**
-copy of the game after you import it. OpenBros ships none of them, so before that you see the same menu in
-plain colours. It works with touch, a gamepad or a keyboard, upright or sideways.
+On first start, OpenBros asks for your copy of the game. Once it is imported, you get a menu styled after
+Battle Brothers' own main menu: a painted background, a hanging red banner, the OpenBros shield, and a column
+of buttons that open wooden dialogs. The pictures and fonts are read from **your** copy of the game; OpenBros
+ships none of them. It works with touch, a gamepad or a keyboard, always in landscape.
 
 | Button | What it does |
 | --- | --- |
-| **Play** | Starts the game, or opens Game Files if something is still missing. |
+| **Play** | Starts the game. |
 | **Saved Games** | Import, export, delete and restore saves. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
 | **Options** | Game menu size, frame rate, screen shape, vibration, hotkey buttons and save backups. |
@@ -93,11 +93,13 @@ build the project in `android/`.
 **3. Import and launch**
 
 1. Copy the Battle Brothers folder and `openbros-prepared.zip` to your device.
-2. In **Game Files**, tap **Choose Folder** and pick the folder that contains `win32` and `data`.
-3. Tap **Import Zip** and choose `openbros-prepared.zip`.
-4. When both steps show as done, go back and tap **Play**.
+2. Open the launcher, tap **Choose Folder** and pick the folder that contains `win32` and `data`. If the zip
+   is in that folder, it is imported too. Otherwise, tap **Import Zip** and choose it.
+3. When the menu appears, tap **Play**.
 
-After a game update, sync the folder again, then prepare and import a new zip.
+After a game update, prepare a new zip, then sync the folder again in **Game Files**.
+
+The app from a CI run is called **OpenBros Test** and installs next to a release version, with its own data.
 
 > [!CAUTION]
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
