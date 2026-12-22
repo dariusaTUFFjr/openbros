@@ -189,7 +189,10 @@ public:
         coherent_ = std::make_unique<shim::CoherentUigtShim>(*rt_, *heap_);
         coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
         coherent_->on_load_url = cbs_.on_load_url;
-        coherent_->on_advance = [this] { hide_drawn_cursor(); };
+        coherent_->on_advance = [this, &input_hub] {
+            hide_drawn_cursor(rt_->arena());
+            set_pointer_over_menu(rt_->arena(), input_hub.begin_frame());
+        };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
         coherent_->on_resolve_call = cbs_.on_resolve_call;
 
@@ -459,9 +462,19 @@ public:
         arena.write<std::uint8_t>(p + 0x18U, 1U);
     }
 
-private:
-    void hide_drawn_cursor() { hide_drawn_cursor(rt_->arena()); }
+    // Before this frame's `UISystem::Advance` the game reads the menu picture under the pointer and notes
+    // whether it is on a menu (0x570599); it then ignores the map (0x56cb98). The menus are not in that
+    // picture here, so the answer comes from the touches.
+    static void set_pointer_over_menu(GuestArena& arena, bool over_menu) {
+        constexpr GuestAddr kUiManager = 0x00666A40U;
+        if (!arena.is_committed(kUiManager, 4U)) return;
+        const GuestAddr manager = arena.read<std::uint32_t>(kUiManager);
+        if (manager == 0U || !arena.is_committed(manager + 0x0CU, 4U)) return;
+        const GuestAddr ui = arena.read<std::uint32_t>(manager + 0x0CU);
+        if (ui != 0U && arena.is_committed(ui + 0x38U)) arena.write<std::uint8_t>(ui + 0x38U, over_menu ? 1U : 0U);
+    }
 
+private:
     struct LoadedPe {
         std::string dll_key;
         std::string tag;

@@ -9,7 +9,7 @@
 //      `play2D` -> `StereoMixer` playback + `ISound` vtable `setVolume`/`stop`/`isFinished` +
 //      haptic pulse emission).
 //   4. `InputHub` Hex Touch Gestures (1-finger tap -> LMB, 250 ms hold -> hover-only tooltip,
-//      1-finger drag -> middle-button camera pan, 2-finger tap -> RMB, 2-finger pinch -> wheel),
+//      1-finger drag -> left-button camera pan, 2-finger tap -> RMB, 2-finger pinch -> wheel),
 //      `Win32Shim` `PeekMessageW` / `GetAsyncKeyState` bridge, and Issue #16 Unicode JSON codec.
 
 #include <cmath>
@@ -307,23 +307,34 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonDown);
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonUp);
+    CHECK(!hub.peek_message(m, true));  // the pointer leaves the map in the next frame
+    CHECK(hub.begin_frame());
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
     CHECK(!hub.peek_message(m, true));
 
     // 2. 250 ms press-and-hold -> hover tooltip ONLY (NO LMB click on release!)
     hub.on_touch_down(0, 600.0f, 350.0f, 500U);
     hub.tick_hover(760U);
     hub.on_touch_up(0, 600.0f, 350.0f, 900U);
+    CHECK(!hub.peek_message(m, true) && !hub.begin_frame());  // back on the map from this frame on
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(!hub.peek_message(m, true));  // Confirmed: zero click!
+    CHECK(!hub.peek_message(m, true));  // no click; the pointer leaves the map in the next frame
+    CHECK(hub.begin_frame());
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
+    CHECK(!hub.peek_message(m, true));
 
     // 3. 2-finger tap -> instant right-click (WM_RBUTTONDOWN + WM_RBUTTONUP)
     hub.on_touch_down(0, 500.0f, 400.0f, 1000U);
     hub.on_touch_down(1, 560.0f, 400.0f, 1010U);
     hub.on_touch_up(1, 560.0f, 400.0f, 1060U);
     hub.on_touch_up(0, 500.0f, 400.0f, 1070U);
+    CHECK(!hub.begin_frame());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonDown);
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonUp);
+    CHECK(!hub.peek_message(m, true));  // the pointer leaves the map in the next frame
+    CHECK(hub.begin_frame());
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
     CHECK(!hub.peek_message(m, true));
 
     // 4. 2-finger pinch -> WM_MOUSEWHEEL zoom
@@ -332,8 +343,11 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     hub.on_touch_move(1, 560.0f, 400.0f, 2040U);  // Spread apart -> zoom in (+120)
     hub.on_touch_up(1, 560.0f, 400.0f, 2060U);
     hub.on_touch_up(0, 400.0f, 400.0f, 2070U);
+    CHECK(!hub.begin_frame());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseWheel);
     CHECK(static_cast<std::int16_t>(m.wparam >> 16U) > 0);
+    CHECK(hub.begin_frame() && hub.peek_message(m, true) && m.over_page);
+    CHECK(!hub.peek_message(m, true));
 
     // 5. Issue #16 Non-ASCII / Unicode custom hotkey label round-trip (Cyrillic + CJK + Arabic).
     const std::string cyr = "\xD0\x91\xD0\xBE\xD0\xB9";           // "Бой"
@@ -350,16 +364,19 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         h.on_touch_down(0, 100.0f, 100.0f, 0U);
         h.on_touch_cancel(20U);
         obs::recomp::shim::Win32Msg m{};
+        CHECK(h.begin_frame());
         while (h.peek_message(m, true)) CHECK(m.message == obs::recomp::shim::wm::kMouseMove);
         h.on_touch_down(0, 100.0f, 100.0f, 30U);
         h.on_touch_move(0, 160.0f, 100.0f, 40U);
         h.on_touch_cancel(50U);
         int down = 0, up = 0;
+        CHECK(!h.begin_frame());
         while (h.peek_message(m, true)) {
-            down += m.message == obs::recomp::shim::wm::kMButtonDown ? 1 : 0;
-            up += m.message == obs::recomp::shim::wm::kMButtonUp ? 1 : 0;
+            down += m.message == obs::recomp::shim::wm::kLButtonDown ? 1 : 0;
+            up += m.message == obs::recomp::shim::wm::kLButtonUp ? 1 : 0;
         }
         CHECK(down == 1 && up == 1);
+        CHECK(h.begin_frame() && h.peek_message(m, true) && m.over_page);
         h.push_char(0x1F43AU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xD83DU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xDC3AU);

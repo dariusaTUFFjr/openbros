@@ -175,7 +175,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 virtualCursorY = y
                 padCursor.visibility = View.GONE
             },
-            onPageTouched = { x, y -> if (OpenBrosNative.loaded) OpenBrosNative.nativeOnMouseMove(x, y) }
+            onPointerOverPage = { x, y -> if (OpenBrosNative.loaded) OpenBrosNative.nativeOnPointerOverPage(x, y) }
         )
         rootContainer.addView(
             inputRouter,

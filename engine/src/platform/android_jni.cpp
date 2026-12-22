@@ -589,6 +589,19 @@ Java_org_openbros_android_OpenBrosNative_nativeOnMouseMove(
 }
 
 JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativeOnPointerOverPage(
+    JNIEnv*, jclass, jfloat phys_x, jfloat phys_y) {
+    auto& st = state();
+    float gx = phys_x;
+    float gy = phys_y;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.gles.scaler().physical_to_guest(phys_x, phys_y, gx, gy);
+    }
+    st.input.push_pointer_off_world(static_cast<std::int32_t>(gx), static_cast<std::int32_t>(gy));
+}
+
+JNIEXPORT void JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeOnMouseButton(
     JNIEnv*, jclass, jint button, jboolean down, jfloat phys_x, jfloat phys_y) {
     auto& st = state();

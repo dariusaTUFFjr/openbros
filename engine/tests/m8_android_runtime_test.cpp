@@ -479,6 +479,10 @@ void test_drawn_cursor_is_hidden() {
     arena.write<std::uint32_t>(block + 0x200U, 0x0062A400U);
     obs::recomp::GuestSession::hide_drawn_cursor(arena);
     CHECK(arena.read<std::uint8_t>(block + 0x218U) == 1U);
+    obs::recomp::GuestSession::set_pointer_over_menu(arena, true);
+    CHECK(arena.read<std::uint8_t>(block + 0x138U) == 1U);
+    obs::recomp::GuestSession::set_pointer_over_menu(arena, false);
+    CHECK(arena.read<std::uint8_t>(block + 0x138U) == 0U);
 }
 
 void test_guest_session_clean_validation() {

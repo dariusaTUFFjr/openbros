@@ -121,6 +121,9 @@ object OpenBrosNative {
     external fun nativeOnMouseMove(physX: Float, physY: Float)
 
     @JvmStatic
+    external fun nativeOnPointerOverPage(physX: Float, physY: Float)
+
+    @JvmStatic
     external fun nativeOnMouseButton(button: Int, down: Boolean, physX: Float, physY: Float)
 
     @JvmStatic
