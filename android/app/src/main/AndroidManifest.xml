@@ -36,7 +36,8 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="false"
             android:process=":recomp"
-            android:screenOrientation="sensorLandscape" />
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustNothing" />
 
         <!-- Keeps the :recomp process alive across brief app switches so Android does not
              immediately evict the 4 GiB GuestArena. -->

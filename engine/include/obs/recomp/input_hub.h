@@ -49,7 +49,6 @@ struct HexGestureConfig {
     std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
     float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
     float pinch_wheel_sensitivity = 1.0f;   // Pinch distance -> WM_MOUSEWHEEL delta multiplier
-    bool right_click_mode = false;          // HUD toggle: single tap acts as right-click
 };
 
 // Issue #16 (OpenWSE2): UTF-8 <-> `\uXXXX` JSON string escaping so Cyrillic, CJK, and Arabic
@@ -377,10 +376,9 @@ public:
 
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
             if (gesture_ == GestureState::pending_tap) {
-                const int btn = hex_cfg_.right_click_mode ? 1 : 0;
                 queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
-                emit_mouse_btn_locked(btn, true, ix, iy, static_cast<std::uint32_t>(now_ms));
-                emit_mouse_btn_locked(btn, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(0, true, ix, iy, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(0, false, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
                 emit_mouse_btn_locked(2, false, ix, iy, static_cast<std::uint32_t>(now_ms));
             }

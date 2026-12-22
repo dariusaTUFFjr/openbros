@@ -99,7 +99,6 @@ object OpenBrosNative {
     external fun nativeUpdateRuntimeSettings(
         fpsCap: Int,
         hoverHoldMs: Int,
-        rightClickMode: Boolean,
         masterVolume: Float
     )
 

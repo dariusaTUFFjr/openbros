@@ -521,8 +521,7 @@ Java_org_openbros_android_OpenBrosNative_nativeSetAudioPaused(
 
 JNIEXPORT void JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeUpdateRuntimeSettings(
-    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jboolean right_click_mode,
-    jfloat master_volume) {
+    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jfloat master_volume) {
     auto& st = state();
     {
         std::lock_guard<std::mutex> lock(st.mu);
@@ -532,7 +531,6 @@ Java_org_openbros_android_OpenBrosNative_nativeUpdateRuntimeSettings(
     }
     auto hcfg = st.input.hex_config();
     hcfg.hover_hold_ms = static_cast<std::uint32_t>(hover_hold_ms > 0 ? hover_hold_ms : 250);
-    hcfg.right_click_mode = (right_click_mode == JNI_TRUE);
     st.input.set_hex_config(hcfg);
     st.mixer.set_output_gain(master_volume);
 }

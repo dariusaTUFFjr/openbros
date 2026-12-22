@@ -41,41 +41,10 @@ data class QuickOptionsState(
     val uiScale: Float = 1.0f,                  // 0.75f .. 1.75f (Coherent `setUIScale`)
     val fpsCap: Int = 60,                       // 30 or 60 FPS
     val hoverHoldMs: Int = 250,                 // 150 .. 400 ms long-press hover tooltip delay
-    val showHotkeyDock: Boolean = true,
-    val rightClickMode: Boolean = false,
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
 )
-
-/**
- * Custom hotkey dock button (supports Issue #16 arbitrary Unicode/non-ASCII labels natively via Compose).
- */
-data class HotkeyDockButton(
-    val id: String,
-    val label: String,
-    val vkCode: Int,
-    val scene: String = "tactical",  // "tactical" or "world"
-) {
-    companion object {
-        val DEFAULT_TACTICAL = listOf(
-            HotkeyDockButton("end_turn", "End", 0x20, "tactical"),
-            HotkeyDockButton("wait", "Wait", 0x0D, "tactical"),
-            HotkeyDockButton("bags", "Bags", 0x49, "tactical"),
-            HotkeyDockButton("center", "Cam", 0x43, "tactical"),
-            HotkeyDockButton("elev", "Elev", 0x54, "tactical"),
-            HotkeyDockButton("block", "Tile", 0x42, "tactical"),
-        )
-        val DEFAULT_WORLD = listOf(
-            HotkeyDockButton("pause", "Pause", 0x20, "world"),
-            HotkeyDockButton("spd1", "1x", 0x31, "world"),
-            HotkeyDockButton("spd2", "2x", 0x32, "world"),
-            HotkeyDockButton("camp", "Camp", 0x54, "world"),
-            HotkeyDockButton("roster", "Bros", 0x43, "world"),
-            HotkeyDockButton("qsave", "F5", 0x74, "world"),
-        )
-    }
-}
 
 private val IronBg = Color(0xEC14110E)
 private val GoldAccent = Color(0xFFD99B38)
@@ -90,7 +59,6 @@ private val MutedText = Color(0xFFA69B8D)
 fun QuickOptionsOverlay(
     state: QuickOptionsState,
     onUpdate: (QuickOptionsState) -> Unit,
-    onOpenSoftKeyboard: () -> Unit,
     onDismiss: () -> Unit,
     onExitToLauncher: () -> Unit,
 ) {
@@ -157,24 +125,6 @@ fun QuickOptionsOverlay(
                             onValueChange = { onUpdate(state.copy(hoverHoldMs = it.roundToInt())) },
                             valueRange = 150f..400f,
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("Combat/World Hotkey Dock", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.showHotkeyDock,
-                                onCheckedChange = { onUpdate(state.copy(showHotkeyDock = it)) },
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("Right-Click Tap Mode", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.rightClickMode,
-                                onCheckedChange = { onUpdate(state.copy(rightClickMode = it)) },
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = onOpenSoftKeyboard, modifier = Modifier.fillMaxWidth()) {
-                            Text("Open In-Game Keyboard", color = GoldAccent)
-                        }
                     }
                     2 -> { // Audio & Combat Haptics
                         Text("Master Volume: ${(state.masterVolume * 100).roundToInt()}%", color = BoneText)

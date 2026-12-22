@@ -28,28 +28,10 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.GamepadBindings
 import org.openbros.android.launcher.QuickOptionsStore
@@ -68,8 +50,8 @@ import kotlin.math.abs
  *  2. Middle layer: Transparent hardware-accelerated `WebView` powered by `CoherentWebViewBridge`
  *     streaming `coui://` assets straight out of `data_001.dat..data_010.dat` and enabled mods,
  *     bridging `window.engine.call` / `trigger` bidirectionally with the guest Squirrel VM.
- *  3. Top layer: Safe-area-inset-aware Compose overlay container hosting the Battle Brothers
- *     Combat/World Hotkey Dock and 4-tab Iron & Gold `QuickOptionsOverlay`.
+ *  3. Top layer: Compose container for the quick options (gamepad Start or F11). The game is played
+ *     with touch alone: tap, drag, pinch, hold for a tooltip, two fingers for a right click.
  */
 class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBrosNative.NativeCallback {
 
@@ -100,7 +82,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
-    private var dockSceneWorld by mutableStateOf(false)
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
@@ -116,8 +97,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         quickOptionsState = (QuickOptionsStore.load(filesDir) ?: QuickOptionsState()).copy(
             uiScale = intent.getIntExtra("ui_scale_percent", 125).coerceIn(75, 175) / 100f,
             fpsCap = requestedFpsCap,
-            hapticsEnabled = intent.getBooleanExtra("combat_haptics", true),
-            showHotkeyDock = intent.getBooleanExtra("show_hotkey_dock", true)
+            hapticsEnabled = intent.getBooleanExtra("combat_haptics", true)
         )
 
         configureFullscreenAndCutouts()
@@ -133,7 +113,14 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
         rootContainer = AspectFrameLayout(this, intent.getStringExtra("aspect_mode") == "fit_16_9")
         rootContainer.setBackgroundColor(Color.BLACK)
-        onBackPressedDispatcher.addCallback(this) { showQuickOptions = !showQuickOptions }
+        onBackPressedDispatcher.addCallback(this) {
+            when {
+                showQuickOptions -> showQuickOptions = false
+                // Escape closes a dialog of the game or opens its own menu.
+                nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
+                else -> showQuickOptions = true // still loading: the way out
+            }
+        }
 
         gameSurfaceView = SurfaceView(this).apply {
             holder.addCallback(this@RecompGameActivity)
@@ -158,7 +145,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 if (OpenBrosNative.loaded) {
                     OpenBrosNative.nativeOnCoherentCall(callId, name, argsJson)
                 }
-            }
+            },
+            onTextFocus = ::showSoftKeyboard
         )
         coherentBridge.attach()
 
@@ -203,20 +191,14 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         overlayContainer = FrameLayout(this)
         val composeHud = ComposeView(this).apply {
             setContent {
-                GameHudOverlay(
-                    options = quickOptionsState,
-                    showMenu = showQuickOptions,
-                    worldMode = dockSceneWorld,
-                    onToggleMenu = { showQuickOptions = !showQuickOptions },
-                    onToggleScene = { dockSceneWorld = !dockSceneWorld },
-                    onToggleRightClick = {
-                        applyQuickOptions(quickOptionsState.copy(rightClickMode = !quickOptionsState.rightClickMode))
-                    },
-                    onPressHotkey = { vk -> sendSyntheticKeyTap(vk) },
-                    onUpdateOptions = { next -> applyQuickOptions(next) },
-                    onOpenKeyboard = { openSoftKeyboard() },
-                    onExit = { finish() }
-                )
+                if (showQuickOptions) {
+                    QuickOptionsOverlay(
+                        state = quickOptionsState,
+                        onUpdate = ::applyQuickOptions,
+                        onDismiss = { showQuickOptions = false },
+                        onExitToLauncher = { finish() }
+                    )
+                }
             }
         }
         overlayContainer.addView(
@@ -274,12 +256,11 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         requestedFpsCap = next.fpsCap
         applyPreferredRefreshRate(next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
-        coherentBridge.setPageSettings(next.uiScale, next.rightClickMode, next.hoverHoldMs)
+        coherentBridge.setPageSettings(next.uiScale, next.hoverHoldMs)
         if (OpenBrosNative.loaded) {
             OpenBrosNative.nativeUpdateRuntimeSettings(
                 next.fpsCap,
                 next.hoverHoldMs,
-                next.rightClickMode,
                 next.masterVolume
             )
         }
@@ -291,11 +272,15 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         OpenBrosNative.nativeOnKeyEvent(vk, false)
     }
 
-    private fun openSoftKeyboard() {
+    /** Follows the focus of the game's text fields, for example a company name. */
+    private fun showSoftKeyboard(show: Boolean) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        coherentWebView.requestFocus()
-        @Suppress("DEPRECATION")
-        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        if (show) {
+            coherentWebView.requestFocus()
+            imm.showSoftInput(coherentWebView, 0)
+        } else {
+            imm.hideSoftInputFromWindow(coherentWebView.windowToken, 0)
+        }
     }
 
     override fun onPause() {
@@ -666,94 +651,5 @@ private class AspectFrameLayout(context: Context, private val fit16by9: Boolean)
             setPadding(barX, barY, barX, barY)
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-    }
-}
-
-@Composable
-private fun GameHudOverlay(
-    options: QuickOptionsState,
-    showMenu: Boolean,
-    worldMode: Boolean,
-    onToggleMenu: () -> Unit,
-    onToggleScene: () -> Unit,
-    onToggleRightClick: () -> Unit,
-    onPressHotkey: (Int) -> Unit,
-    onUpdateOptions: (QuickOptionsState) -> Unit,
-    onOpenKeyboard: () -> Unit,
-    onExit: () -> Unit
-) {
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Top-right quick menu pill (Shift+Esc / F11 / Gamepad START also toggles it).
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(ComposeColor(0xB814110E))
-                .border(1.dp, ComposeColor(0xFFD99B38), RoundedCornerShape(8.dp))
-                .clickable(onClick = onToggleMenu)
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-        ) {
-            Text("Menu", color = ComposeColor(0xFFD99B38), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        }
-
-        // Bottom Combat / World Hotkey Dock (with Right-Click mode toggle).
-        if (options.showHotkeyDock && !showMenu) {
-            val buttons = if (worldMode) HotkeyDockButton.DEFAULT_WORLD else HotkeyDockButton.DEFAULT_TACTICAL
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 8.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ComposeColor(0xAA14110E))
-                    .border(1.dp, ComposeColor(0x88D99B38), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                DockChip(
-                    label = if (worldMode) "World" else "Battle",
-                    highlighted = false,
-                    onClick = onToggleScene
-                )
-                buttons.forEach { btn ->
-                    DockChip(label = btn.label, highlighted = false, onClick = { onPressHotkey(btn.vkCode) })
-                }
-                DockChip(
-                    label = "R-Click",
-                    highlighted = options.rightClickMode,
-                    onClick = onToggleRightClick
-                )
-            }
-        }
-
-        if (showMenu) {
-            QuickOptionsOverlay(
-                state = options,
-                onUpdate = onUpdateOptions,
-                onOpenSoftKeyboard = onOpenKeyboard,
-                onDismiss = onToggleMenu,
-                onExitToLauncher = onExit
-            )
-        }
-    }
-}
-
-@Composable
-private fun DockChip(label: String, highlighted: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (highlighted) ComposeColor(0xFFD99B38) else ComposeColor(0xCC241E18))
-            .border(1.dp, ComposeColor(0x99D99B38), RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp)
-    ) {
-        Text(
-            text = label,
-            color = if (highlighted) ComposeColor(0xFF14110E) else ComposeColor(0xFFECE4D8),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold
-        )
     }
 }

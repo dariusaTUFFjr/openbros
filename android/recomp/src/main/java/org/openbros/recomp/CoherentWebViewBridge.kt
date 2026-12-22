@@ -28,6 +28,7 @@ class CoherentWebViewBridge(
     private val webView: WebView,
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
+    private val onTextFocus: (focused: Boolean) -> Unit,
 ) {
     /** Layout width of the page in CSS pixels: the width the game renders at. */
     @Volatile
@@ -43,7 +44,6 @@ class CoherentWebViewBridge(
         private set
     private val waiting = ArrayDeque<String>()
     private var uiScale = 1f
-    private var rightClickMode = false
     private var hoverHoldMs = 250
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -123,7 +123,7 @@ class CoherentWebViewBridge(
         if (!pageReady) return // `onPageReady` applies the current values
         val scale = String.format(Locale.US, "%.3f", uiScale)
         webView.evaluateJavascript(
-            "window.__obsRightClickMode = $rightClickMode; window.__obsHoverMs = $hoverHoldMs;" +
+            "window.__obsHoverMs = $hoverHoldMs;" +
                 "window.__obsTrigger('setUIScale', [$scale]);",
             null
         )
@@ -153,9 +153,8 @@ class CoherentWebViewBridge(
     }
 
     /** Main thread. [scale] is the game's own CSS zoom (`ui/screens.js: setUIScale`). */
-    fun setPageSettings(scale: Float, rightClickMode: Boolean, hoverHoldMs: Int) {
+    fun setPageSettings(scale: Float, hoverHoldMs: Int) {
         uiScale = scale.coerceIn(0.75f, 2.0f)
-        this.rightClickMode = rightClickMode
         this.hoverHoldMs = hoverHoldMs
         applyPageSettings()
     }
@@ -188,6 +187,7 @@ class CoherentWebViewBridge(
         @JavascriptInterface
         fun textFocus(focused: Boolean) {
             textFieldFocused = focused
+            webView.post { onTextFocus(focused) }
         }
     }
 
@@ -257,7 +257,6 @@ class CoherentWebViewBridge(
             (function() {
                 if (window.__obsBridgeInstalled) return;
                 window.__obsBridgeInstalled = true;
-                window.__obsRightClickMode = false;
                 window.__obsHoverMs = 250;
                 var nextCallId = 1;
                 var pendingCalls = {};
@@ -399,7 +398,7 @@ class CoherentWebViewBridge(
                     if (e.touches.length !== 1) return;
                     active = true; held = false; moved = false;
                     startX = x; startY = lastY = y; scrollRest = 0;
-                    button = window.__obsRightClickMode ? 2 : 0;
+                    button = 0;
                     var target = document.elementFromPoint(x, y);
                     hover(target, x, y);
                     fireMouse(target, 'mousemove', x, y, 0);

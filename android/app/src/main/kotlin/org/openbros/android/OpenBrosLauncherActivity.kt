@@ -184,7 +184,6 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                         putExtra("fps_cap", cfg.fpsCap)
                         putExtra("combat_haptics", cfg.combatHaptics)
                         putExtra("ironman_crash_backup", cfg.ironmanCrashBackup)
-                        putExtra("show_hotkey_dock", cfg.showCombatHotkeyDock)
                     }
                     startActivity(intent)
                 },
@@ -373,8 +372,7 @@ private fun OpenBrosLauncherScreen(
             (QuickOptionsStore.load(context.filesDir) ?: QuickOptionsState()).copy(
                 uiScale = next.uiScalePercent / 100f,
                 fpsCap = next.fpsCap,
-                hapticsEnabled = next.combatHaptics,
-                showHotkeyDock = next.showCombatHotkeyDock
+                hapticsEnabled = next.combatHaptics
             )
         )
     }
@@ -1048,11 +1046,6 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                 Text("Controls", color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 SwitchRow(
                     "Vibrate on hits", config.combatHaptics, { onConfigChange(config.copy(combatHaptics = it)) }
-                )
-                SwitchRow(
-                    "Show hotkey buttons",
-                    config.showCombatHotkeyDock,
-                    { onConfigChange(config.copy(showCombatHotkeyDock = it)) }
                 )
             }
         }

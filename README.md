@@ -36,7 +36,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Play** | Starts the game. |
 | **Saved Games** | Import, export, delete and restore saves. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
-| **Options** | Game menu size, frame rate, screen shape, vibration, hotkey buttons and save backups. |
+| **Options** | Game menu size, frame rate, screen shape, vibration and save backups. |
 | **Game Files** | Import your GOG folder and the prepared zip, and see whether both are in place. |
 | **Storage** | See and clear caches and old save backups. |
 
@@ -52,9 +52,9 @@ of your choice.
 > Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Export anything
 > you care about first.
 
-**In-game menu.** Open it with the on-screen **Menu** button, Back, Start on a gamepad, or F11. It has UI
-scale, a 30 FPS battery saver, volume, vibration and a hotkey dock with separate Battle and World
-buttons. Exiting to the launcher does not save your game.
+**Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
+fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
+field. Start on a gamepad or F11 opens quick options for menu size, frame rate, volume and vibration.
 
 ## Trying it out
 
@@ -115,7 +115,7 @@ Nothing below has been confirmed on a real Android device yet.
 | Translating the game's code to ARM64 | Builds |
 | Booting and drawing first frames | Recorded on Linux only |
 | Game menus and touch on Android | Written; checked against the game's menu pages in a desktop browser only |
-| Mouse, keyboard and gamepad in the game | Written, untested. The actions behind the hotkey buttons are unconfirmed |
+| Mouse, keyboard and gamepad in the game | Written, untested |
 | Sound effects and music | Written, untested on Android |
 | Automatic save backups | Written, tested on Linux |
 | Leaving the app and coming back | Meant to keep the game running; untested |
