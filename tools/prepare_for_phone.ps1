@@ -16,6 +16,8 @@ param(
     [string]$PgoProfile = "",
     [string]$TranslatorFingerprint = "openbros-llvm18-arm64-v1",
     [switch]$RunWslCrossCompile,
+    # The m2_headless_boot program inside WSL (built with -DOPENBROS_ENABLE_LLVM=ON).
+    [string]$WslTranslator = "/root/openbros/build-recomp/m2_headless_boot",
     [ValidateRange(0, 2)]
     [int]$OptLevel = 1
 )
@@ -38,28 +40,31 @@ foreach ($bin in $requiredBins) {
     Write-Host ("  [OK] {0,-20} sha256={1}" -f $bin, $hash.Substring(0, 16))
 }
 
-# Verify BattleBrothers.exe is NOT SteamStub/DRM-packed using M0 audit tool if Python is present.
-$auditScript = Join-Path $PSScriptRoot "audit_bb_pe32.py"
+# Refuse a SteamStub/DRM-packed BattleBrothers.exe (it has a .bind section). Reads the PE section
+# table directly, so this check never depends on Python being installed.
 $bbExe = Join-Path $win32Dir "BattleBrothers.exe"
-if ((Get-Command python -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $auditScript)) {
-    $auditOut = Join-Path ([System.IO.Path]::GetTempPath()) ("openbros_audit_" + [System.Guid]::NewGuid().ToString("N") + ".json")
-    try {
-        & python $auditScript $bbExe --json $auditOut | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $auditOut)) {
-            throw "PE32 audit failed on $bbExe — ensure this is a genuine DRM-free GOG Battle Brothers install."
-        }
-        $parsed = (Get-Content -LiteralPath $auditOut -Raw) | ConvertFrom-Json
-        $hasBind = $false
-        if ($parsed.PSObject.Properties["has_bind_section"]) {
-            $hasBind = [bool]$parsed.has_bind_section
-        }
-        if ($hasBind) {
+$stream = [System.IO.File]::OpenRead($bbExe)
+try {
+    $reader = New-Object System.IO.BinaryReader($stream)
+    $stream.Position = 0x3C
+    $peOffset = $reader.ReadInt32()
+    if ($peOffset -le 0 -or $peOffset + 24 -gt $stream.Length) { throw "$bbExe is not a Windows program." }
+    $stream.Position = $peOffset
+    if ($reader.ReadUInt32() -ne 0x4550) { throw "$bbExe is not a Windows program." }
+    $stream.Position = $peOffset + 6
+    $sectionCount = $reader.ReadUInt16()
+    $stream.Position = $peOffset + 20
+    $optionalSize = $reader.ReadUInt16()
+    for ($i = 0; $i -lt $sectionCount; $i++) {
+        $stream.Position = $peOffset + 24 + $optionalSize + 40 * $i
+        $sectionName = [System.Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)).TrimEnd([char]0)
+        if ($sectionName -eq ".bind") {
             throw "Refused SteamStub/DRM-packed BattleBrothers.exe (.bind section detected). OpenBros requires DRM-free GOG Battle Brothers."
         }
-        Write-Host "  [OK] Confirmed DRM-free PE32 (no .bind section)."
-    } finally {
-        if (Test-Path -LiteralPath $auditOut) { Remove-Item -LiteralPath $auditOut -Force }
     }
+    Write-Host "  [OK] Confirmed DRM-free PE32 (no .bind section)."
+} finally {
+    $stream.Dispose()
 }
 
 if ([string]::IsNullOrWhiteSpace($OutZip)) {
@@ -78,7 +83,7 @@ try {
         $wslGameDir = (& wsl -e wslpath -a $GameDir).Trim()
         $wslCacheDir = (& wsl -e wslpath -a $CacheDir).Trim()
         Write-Host "== Running WSL ARM64 cross-compiler (opt=O$OptLevel) =="
-        & wsl -e /root/openbros/build-recomp/m2_headless_boot $wslGameDir --cache $wslCacheDir --opt $OptLevel --target arm64
+        & wsl -e $WslTranslator $wslGameDir --cache $wslCacheDir --opt $OptLevel --target arm64
         if ($LASTEXITCODE -ne 0) {
             throw "WSL ARM64 cross-compilation failed (exit code $LASTEXITCODE)."
         }
@@ -96,6 +101,12 @@ try {
         Write-Host ("  [OK] Staged {0} compiled ARM64 cache file(s)." -f $parts.Count)
     }
 
+    foreach ($image in @("bb", "msvcp140", "vcruntime140")) {
+        if (-not ($fileHashes.Keys | Where-Object { $_ -like "batch_${image}_*.so" -or $_ -match "^(${image}|${image}_exe)_.*\.so$" })) {
+            throw "No translated ARM64 code for '$image'. Pass -RunWslCrossCompile, or -CacheDir with a finished ARM64 cache. No zip was created."
+        }
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($PgoProfile) -and (Test-Path -LiteralPath $PgoProfile)) {
         $destPgo = Join-Path $staging "obs_pgo.txt"
         Copy-Item -LiteralPath $PgoProfile -Destination $destPgo
@@ -111,7 +122,8 @@ try {
         files = $fileHashes
     }
     $manifestPath = Join-Path $staging "manifest.json"
-    ($manifest | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    # Not Set-Content: Windows PowerShell 5.1 would add a byte order mark that JSON readers reject.
+    [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5))
 
     if (Test-Path -LiteralPath $OutZip) { Remove-Item -LiteralPath $OutZip -Force }
     Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $OutZip -CompressionLevel Optimal

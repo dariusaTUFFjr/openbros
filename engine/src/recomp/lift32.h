@@ -37,8 +37,12 @@ void set_code_target(const CodeTarget& target);
 bool link_shared_object(const std::vector<std::string>& objects, const std::string& output,
                         std::string* log = nullptr);
 
+// Raise when the generated code changes, so that cached modules are rebuilt.
+inline constexpr std::uint32_t kTranslatorVersion = 2U;
+
 struct ImageInfo32 {
     std::uint32_t base = 0U;
+    std::uint64_t content_hash = 0U;  // `content_hash64` of the source file
     std::uint32_t iat_begin = 0U;
     std::uint32_t iat_end = 0U;
     bool fast_nan = false;  // false for bit-exact differential tests; true optional for release
@@ -62,6 +66,7 @@ public:
     [[nodiscard]] const std::string& init_error() const noexcept;
 
     void declare(const std::vector<std::uint32_t>& entries);
+    void set_batch(std::uint32_t index, std::uint32_t count) noexcept;  // recorded in `obs_batch_info`
     bool lift(const DFunction32& fn, std::string* why = nullptr);
 
     bool emit_object(int opt_level, std::vector<char>& object, TranslateTimings* timings = nullptr,

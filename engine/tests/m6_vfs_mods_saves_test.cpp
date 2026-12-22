@@ -298,6 +298,22 @@ void test_save_inspector_and_ironman_backups(const std::filesystem::path& tmp_ro
     CHECK(bak1_info.valid && bak1_info.day == 142U);
 
     // Non-destructive delete moves Day 143 to `.bak1` and Day 142 to `.bak2`.
+    {
+        // The game overwrites a save in place: the version before must survive.
+        const auto live = save_path.parent_path() / "ironman.sav";
+        std::ofstream(live, std::ios::binary) << "day one";
+        CHECK(obs::platform::SaveInspector::backup_before_overwrite(live));
+        std::ofstream(live, std::ios::binary) << "day two";
+        CHECK(obs::platform::SaveInspector::backup_before_overwrite(live));
+        auto text = [](const std::filesystem::path& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        CHECK(text(live) == "day two");
+        CHECK(text(obs::platform::SaveInspector::backup_path(live, 1)) == "day two");
+        CHECK(text(obs::platform::SaveInspector::backup_path(live, 2)) == "day one");
+        CHECK(!obs::platform::SaveInspector::backup_before_overwrite(save_path.parent_path() / "log.html"));
+    }
     CHECK(obs::platform::SaveInspector::delete_slot_keeping_backup(save_path));
     CHECK(!std::filesystem::exists(save_path));
     const auto bak2 = obs::platform::SaveInspector::backup_path(save_path, 2);

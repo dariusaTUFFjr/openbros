@@ -10,6 +10,7 @@ extern int32_t __stdcall dll_scale_stdcall(int32_t x, int32_t mul, int32_t add);
 extern uint32_t __cdecl test_x87_suite(void);
 extern uint32_t __cdecl test_sse_suite(void);
 extern uint32_t __cdecl test_string_suite(void);
+extern uint32_t __cdecl test_edge_suite(void);
 
 // Dense switch table (>= 10 cases so Clang emits a 32-bit jump table in .rdata/.text).
 __attribute__((noinline))
@@ -53,9 +54,10 @@ typedef struct CorpusReport {
     uint32_t str_result;
     uint32_t dll_cdecl_result;
     int32_t dll_stdcall_result;
+    uint32_t edge_result;
 } CorpusReport;
 
-// Main PE32 entry called by `recomp32_llvm_test`: writes all 6 sub-suite results into `*out`.
+// Main PE32 entry called by `recomp32_llvm_test`: writes all 7 sub-suite results into `*out`.
 void __cdecl corpus_entry(CorpusReport* out) {
     out->int_result = test_int_suite();
     out->x87_result = test_x87_suite();
@@ -63,4 +65,5 @@ void __cdecl corpus_entry(CorpusReport* out) {
     out->str_result = test_string_suite();
     out->dll_cdecl_result = dll_mix_cdecl(0x11223344u, 0x55667788u);
     out->dll_stdcall_result = dll_scale_stdcall(17, -4, 100);  // 32
+    out->edge_result = test_edge_suite();
 }

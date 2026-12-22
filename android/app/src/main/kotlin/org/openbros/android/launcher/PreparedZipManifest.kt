@@ -84,6 +84,25 @@ object PreparedZipVerifier {
         }
     }
 
+    /** Hashes of the game files on this device, or null if they are not all here yet. */
+    fun installedSourceHashes(installDir: File): Map<String, String>? {
+        val files = File(installDir, "win32").listFiles()
+            ?.filter { it.isFile && it.name.lowercase(Locale.US) in REQUIRED_SOURCE_BINARIES } ?: return null
+        if (files.size < REQUIRED_SOURCE_BINARIES.size) return null
+        return files.associate { f ->
+            val md = MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            f.name.lowercase(Locale.US) to digestHex(md.digest())
+        }
+    }
+
     fun sha256Hex(bytes: ByteArray): String = digestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun verifyAndExtract(
@@ -111,7 +130,7 @@ object PreparedZipVerifier {
                     if (entry.isDirectory) continue
                     val name = entry.name.substringAfterLast('/').substringAfterLast('\\')
                     if (name == MANIFEST_NAME) {
-                        manifest = parseManifest(zip.readBytes().toString(Charsets.UTF_8))
+                        manifest = parseManifest(zip.readBytes().toString(Charsets.UTF_8).removePrefix("\uFEFF"))
                             ?: return PreparedZipImportResult(ok = false, error = "Invalid manifest.json in PC zip.")
                         continue
                     }
@@ -174,6 +193,12 @@ object PreparedZipVerifier {
                     return PreparedZipImportResult(ok = false, error = "Manifest file '$expectedName' missing from zip.")
                 }
             }
+
+            if (stagedParts.isEmpty()) {
+                return PreparedZipImportResult(ok = false, error = "This zip holds no translated code. Re-run prepare_for_phone.")
+            }
+            // Everything is verified: the old set goes first, or parts of two versions would mix.
+            soDir.listFiles()?.filter { PREPARED_PART.matches(it.name) }?.forEach { it.delete() }
 
             var committed = 0
             for ((part, stagedSo) in stagedParts) {

@@ -110,6 +110,28 @@ void test_heap_and_ucrt_and_seh() {
     cpu.gpr[4] += 28U;  // cdecl caller cleanup
     CHECK(arena.read_cstr(buf_va) == "Day 42: BattleBros");
 
+    // Precision limits how much of an unterminated string is read; `*` takes it from the arguments.
+    arena.write<std::uint32_t>(va_list + 0U, 3U);
+    arena.write<std::uint32_t>(va_list + 4U, name_va);
+    arena.write<std::uint32_t>(va_list + 8U, 7U);
+    call_import(rt, cpu, 0x00600008U, {0U, 0U, buf_va, 128U, heap.alloc_cstr("[%.*s|%04d]"), 0U, va_list});
+    cpu.gpr[4] += 28U;
+    CHECK(arena.read_cstr(buf_va) == "[Bat|0007]");
+
+    CHECK(ucrt.bind(0x0060000CU, "__stdio_common_vsscanf"));
+    const auto num_va = heap.alloc(8U, true);
+    const auto word_va = heap.alloc(32U, true);
+    arena.write<std::uint32_t>(va_list + 0U, num_va);
+    arena.write<std::uint32_t>(va_list + 4U, word_va);
+    arena.write<std::uint32_t>(va_list + 8U, num_va + 4U);
+    call_import(rt, cpu, 0x0060000CU,
+                {0U, 0U, heap.alloc_cstr("-17 wolf 2.5"), 0xFFFFFFFFU, heap.alloc_cstr("%d %s %f"), 0U, va_list});
+    cpu.gpr[4] += 28U;
+    CHECK(cpu.gpr[0] == 3U);
+    CHECK(arena.read<std::int32_t>(num_va) == -17);
+    CHECK(arena.read_cstr(word_va) == "wolf");
+    CHECK(arena.read<float>(num_va + 4U) == 2.5f);
+
     // 32-bit FS:[0] SEH RaiseException walks chain and invokes registered guest handler.
     const obs::recomp::FnRow rows[] = {{0x00405555U, 0U, &fake_guest_seh_handler}};
     rt.add_table(rows, 1U);
@@ -124,6 +146,62 @@ void test_heap_and_ucrt_and_seh() {
     call_import(rt, cpu, 0x00600010U, {0xE06D7363U, 0U, 0U, 0U});
     CHECK(g_seh_handler_calls == 1);
     CHECK(g_seh_last_code == 0xE06D7363U);
+}
+
+int g_wnd_creates = 0;
+int g_wnd_messages = 0;
+std::uint32_t g_wnd_create_param = 0U;
+
+void fake_wnd_proc(obs::recomp::CpuState* s) {
+    auto* rt = static_cast<obs::recomp::Runtime*>(s->hooks->context);
+    const std::uint32_t msg = rt->stack_arg32(*s, 1U);
+    if (msg == 0x0001U) {  // WM_CREATE: lParam -> CREATESTRUCT, whose first field is lpCreateParams
+        ++g_wnd_creates;
+        g_wnd_create_param = rt->arena().read<std::uint32_t>(rt->stack_arg32(*s, 3U));
+    }
+    if (msg == 0x0405U) ++g_wnd_messages;
+    s->gpr[0] = msg == 0x0405U ? rt->stack_arg32(*s, 2U) + 1U : 0U;
+    rt->return_from_import(*s, 16U);  // stdcall, 4 arguments
+}
+
+void test_window_procedure() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, {});
+    CHECK(win32.bind(0x00602000U, "USER32.dll", "RegisterClassW"));
+    CHECK(win32.bind(0x00602004U, "USER32.dll", "CreateWindowExW"));
+    CHECK(win32.bind(0x00602008U, "USER32.dll", "SendMessageW"));
+    CHECK(win32.bind(0x0060200CU, "KERNEL32.dll", "SetFilePointerEx"));
+    static const obs::recomp::FnRow row{0x00406666U, 0U, &fake_wnd_proc};
+    rt.add_table(&row, 1U);
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+    const std::uint32_t esp = cpu.gpr[4];
+
+    const auto cls = heap.alloc(40U, true);
+    arena.write<std::uint32_t>(cls + 4U, 0x00406666U);  // lpfnWndProc
+    call_import(rt, cpu, 0x00602000U, {cls});
+    CHECK(cpu.gpr[0] != 0U);
+    call_import(rt, cpu, 0x00602004U, {0U, 0U, 0U, 0U, 0U, 0U, 640U, 480U, 0U, 0U, 0U, 0xABCD0123U});
+    const std::uint32_t hwnd = cpu.gpr[0];
+    CHECK(hwnd != 0U);
+    CHECK(g_wnd_creates == 1);
+    CHECK(g_wnd_create_param == 0xABCD0123U);
+    call_import(rt, cpu, 0x00602008U, {hwnd, 0x0405U, 41U, 0U});
+    CHECK(cpu.gpr[0] == 42U);
+    CHECK(g_wnd_messages == 1);
+    // The 64-bit distance takes two stack slots: 5 slots leave the stack.
+    call_import(rt, cpu, 0x0060200CU, {0x9999U, 0U, 0U, 0U, 0U});
+    CHECK(cpu.gpr[4] == esp);
 }
 
 void test_win32_fs_and_window_wgl() {
@@ -261,6 +339,7 @@ void test_pe_tls_and_indirect_iat_stub() {
 
 int main() {
     test_heap_and_ucrt_and_seh();
+    test_window_procedure();
     test_win32_fs_and_window_wgl();
     test_pe_tls_and_indirect_iat_stub();
     if (g_failures != 0) {

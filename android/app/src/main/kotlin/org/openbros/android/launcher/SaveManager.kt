@@ -203,7 +203,8 @@ object SaveManager {
     fun restoreBackup(backup: File, target: File): Pair<Boolean, String> {
         if (!backup.isFile) return false to "Backup file not found."
         val header = inspectSaveFile(backup)
-        if (!header.valid) return false to "Backup is corrupted: ${header.error}"
+        // The header layout is only partly known, so an unreadable one does not mean a damaged file.
+        if (!header.valid && backup.length() < 16L) return false to "Backup is empty or cut off."
         val bytes = runCatching { backup.readBytes() }
             .getOrElse { return false to "Failed to read backup: ${it.message}" }
         return if (writeAtomicWithBackup(target, bytes)) {
@@ -238,15 +239,15 @@ object SaveManager {
             return false to "Open failed: ${t.message ?: t.javaClass.simpleName}"
         }
         val header = parseHeaderBytes(bytes)
-        if (!header.valid) {
-            return false to "Refused import: ${header.error}"
+        if (bytes.size < 16 || (!header.valid && !targetFileName.trim().endsWith(".sav", ignoreCase = true))) {
+            return false to "Refused import: ${header.error.ifEmpty { "the file is too small." }}"
         }
-        val safeName = targetFileName.trim().ifEmpty { "imported_company.sav" }.let {
+        val safeName = targetFileName.trim().replace(Regex("""[\\\\/:*?"<>|]"""), "_").ifEmpty { "imported_company.sav" }.let {
             if (it.lowercase().endsWith(".sav")) it else "$it.sav"
         }
         val dest = File(primarySaveDir(filesDir), safeName)
         return if (writeAtomicWithBackup(dest, bytes)) {
-            true to "Imported ${header.companyName.ifBlank { safeName }} (Day ${header.day})"
+            true to "Imported $safeName"
         } else {
             false to "Failed to save $safeName"
         }

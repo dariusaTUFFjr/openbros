@@ -229,6 +229,24 @@ public:
         return p;
     }
 
+    // Call right before a save is overwritten: keeps the current version as `.bak1` (older ones move
+    // to `.bak2` and `.bak3`). The save itself stays in place. Does nothing for other files.
+    static bool backup_before_overwrite(const std::filesystem::path& target) {
+        std::string ext = target.extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::error_code ec;
+        if (ext != ".sav" || !std::filesystem::is_regular_file(target, ec) ||
+            std::filesystem::file_size(target, ec) == 0U) {
+            return false;
+        }
+        std::filesystem::path tmp = target;
+        tmp += ".bak_tmp";
+        if (!std::filesystem::copy_file(target, tmp, std::filesystem::copy_options::overwrite_existing, ec)) return false;
+        rotate_backups(target);
+        std::filesystem::rename(tmp, backup_path(target, 1), ec);
+        return !ec;
+    }
+
 private:
     static void rotate_backups(const std::filesystem::path& target) {
         std::error_code ec;

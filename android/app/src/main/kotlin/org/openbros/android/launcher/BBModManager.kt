@@ -1,9 +1,6 @@
 package org.openbros.android.launcher
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import java.io.File
-import java.util.zip.ZipFile
 
 /**
  * Official Battle Brothers GOG/PC DLC archive descriptor (`data_001.dat`..`data_010.dat`).
@@ -35,7 +32,7 @@ data class BBModProfile(
 )
 
 /**
- * Battle Brothers Mod & DLC Manager + dynamic banner art extractor.
+ * Battle Brothers Mod & DLC Manager.
  *
  * Unlike Warband (`Modules/<Name>/`), Battle Brothers mounts stacked `data/<mod>.zip` mods via PhysFS.
  * Disabling a mod NEVER deletes or moves the user's `.zip` — instead, the disabled archive name is
@@ -137,37 +134,6 @@ object BBModManager {
         if (enabled) next.remove(key) else next.add(key)
         saveHiddenMods(filesDir, profileName, next)
         return next
-    }
-
-    /**
-     * Extracts dynamic hero artwork (`ModuleArt` equivalent) from the highest-priority enabled
-     * mod `.zip` or `data_001.dat` (`gfx/ui/screens/title_screen.jpg` / `loading_screen_01.jpg`).
-     */
-    fun extractBannerArt(installDir: File, enabledMods: List<BBModEntry>): Bitmap? {
-        val dataDir = File(installDir, "data")
-        val candidates = enabledMods.filter { it.enabled }.map { File(dataDir, it.fileName) }.reversed() +
-            listOf(File(dataDir, "data_010.dat"), File(dataDir, "data_008.dat"), File(dataDir, "data_001.dat"))
-        val artPaths = listOf(
-            "gfx/ui/screens/title_screen.jpg",
-            "gfx/ui/screens/title_screen.png",
-            "gfx/ui/screens/loading_screen_01.jpg",
-            "gfx/ui/screens/loading_screen_02.jpg"
-        )
-        for (archive in candidates) {
-            if (!archive.isFile) continue
-            runCatching {
-                ZipFile(archive).use { zip ->
-                    for (entryPath in artPaths) {
-                        val entry = zip.getEntry(entryPath) ?: continue
-                        zip.getInputStream(entry).use { stream ->
-                            val bmp = BitmapFactory.decodeStream(stream)
-                            if (bmp != null) return bmp
-                        }
-                    }
-                }
-            }
-        }
-        return null
     }
 
     private fun prettifyModName(fileName: String): String =

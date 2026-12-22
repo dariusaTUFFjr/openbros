@@ -29,27 +29,6 @@
 
 namespace obs::recomp::shim {
 
-// Helper to invoke a 32-bit guest `cdecl` callback from inside a host shim (e.g. `_initterm`, `bsearch`).
-inline std::uint32_t call_guest_cdecl(Runtime& rt, CpuState& caller, GuestAddr fn_va,
-                                      std::initializer_list<std::uint32_t> args) {
-    GuestFn fn = rt.find(fn_va);
-    if (fn == nullptr) return 0U;
-    CpuState sub = caller;
-    auto& arena = rt.arena();
-    constexpr std::uint32_t kRetSentinel = 0x0000CAFEU;
-    sub.gpr[4] = (sub.gpr[4] - 64U) & ~15U;
-    std::vector<std::uint32_t> rev(args.begin(), args.end());
-    for (auto it = rev.rbegin(); it != rev.rend(); ++it) {
-        sub.gpr[4] -= 4U;
-        arena.write<std::uint32_t>(sub.gpr[4], *it);
-    }
-    sub.gpr[4] -= 4U;
-    arena.write<std::uint32_t>(sub.gpr[4], kRetSentinel);
-    sub.eip = fn_va;
-    fn(&sub);
-    return sub.gpr[0];
-}
-
 // Formats a guest `printf`-family format string reading 32-bit `va_list` arguments from `GuestArena`.
 inline std::string format_guest_printf(const GuestArena& arena, const std::string& fmt,
                                        GuestAddr va_list_ptr) {
@@ -82,96 +61,243 @@ inline std::string format_guest_printf(const GuestArena& arena, const std::strin
             i += 2U;
             continue;
         }
-        const std::size_t spec_start = i++;
-        // Parse flags/width/precision
-        while (i < fmt.size() && std::strchr("-+ #0", fmt[i]) != nullptr) ++i;
-        int dyn_width = -1;
+        ++i;
+        // `*` widths and precisions are read from the arguments and written into the host format.
+        std::string spec = "%";
+        while (i < fmt.size() && std::strchr("-+ #0", fmt[i]) != nullptr) spec.push_back(fmt[i++]);
+        int width = 0;
+        int prec = -1;
         if (i < fmt.size() && fmt[i] == '*') {
-            dyn_width = static_cast<int>(next_u32());
+            width = static_cast<std::int32_t>(next_u32());
             ++i;
+            if (width < 0) spec.push_back('-');
+            width = std::abs(std::max(width, -65536));
         } else {
-            while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) ++i;
-        }
-        int dyn_prec = -1;
-        if (i < fmt.size() && fmt[i] == '.') {
-            ++i;
-            if (i < fmt.size() && fmt[i] == '*') {
-                dyn_prec = static_cast<int>(next_u32());
-                ++i;
-            } else {
-                while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) ++i;
+            while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                width = std::min(width * 10 + (fmt[i++] - '0'), 65536);
             }
         }
+        if (i < fmt.size() && fmt[i] == '.') {
+            ++i;
+            prec = 0;
+            if (i < fmt.size() && fmt[i] == '*') {
+                prec = static_cast<std::int32_t>(next_u32());
+                ++i;
+            } else {
+                while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                    prec = std::min(prec * 10 + (fmt[i++] - '0'), 65536);
+                }
+            }
+        }
+        width = std::min(width, 65536);
+        prec = std::min(prec, 65536);
+        if (width > 0) spec += std::to_string(width);
+        if (prec >= 0) spec += "." + std::to_string(prec);
         // Length modifiers
         bool is_ll = false;
         bool is_l = false;
-        if (i + 1U < fmt.size() && fmt[i] == 'l' && fmt[i + 1U] == 'l') { is_ll = true; i += 2U; }
-        else if (i + 2U < fmt.size() && fmt[i] == 'I' && fmt[i + 1U] == '6' && fmt[i + 2U] == '4') { is_ll = true; i += 3U; }
-        else if (i + 2U < fmt.size() && fmt[i] == 'I' && fmt[i + 1U] == '3' && fmt[i + 2U] == '2') { i += 3U; }
-        else if (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'z' || fmt[i] == 'j' || fmt[i] == 't')) {
-            is_l = (fmt[i] == 'l');
+        const auto has = [&](const char* m) { return fmt.compare(i, std::strlen(m), m) == 0; };
+        if (has("ll")) { is_ll = true; i += 2U; }
+        else if (has("I64")) { is_ll = true; i += 3U; }
+        else if (has("I32")) { i += 3U; }
+        else if (has("hh")) { spec += "hh"; i += 2U; }
+        else if (has("h")) { spec += "h"; ++i; }
+        else if (i < fmt.size() && std::strchr("lwzjtLI", fmt[i]) != nullptr) {
+            is_l = fmt[i] == 'l' || fmt[i] == 'w';
+            is_ll = fmt[i] == 'j';
             ++i;
-            if (i < fmt.size() && fmt[i] == 'h') ++i;
         }
         if (i >= fmt.size()) break;
         const char conv = fmt[i++];
-        std::string spec = fmt.substr(spec_start, i - spec_start);
-        // Normalize MSVC `I64` -> `ll` for host snprintf.
-        if (const auto pos = spec.find("I64"); pos != std::string::npos) {
-            spec.replace(pos, 3U, "ll");
-        }
-        if (const auto pos = spec.find("I32"); pos != std::string::npos) {
-            spec.erase(pos, 3U);
-        }
-        char buf[512] = {};
-        auto emit_fmt = [&](auto val) {
-            int n = 0;
-            if (dyn_width >= 0 && dyn_prec >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_width, dyn_prec, val);
-            else if (dyn_width >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_width, val);
-            else if (dyn_prec >= 0) n = std::snprintf(buf, sizeof(buf), spec.c_str(), dyn_prec, val);
-            else n = std::snprintf(buf, sizeof(buf), spec.c_str(), val);
-            if (n > 0) out.append(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+        auto emit_fmt = [&](const std::string& host_spec, auto val) {
+            const int n = std::snprintf(nullptr, 0, host_spec.c_str(), val);
+            if (n <= 0) return;
+            std::string buf(static_cast<std::size_t>(n) + 1U, '\0');
+            (void)std::snprintf(buf.data(), buf.size(), host_spec.c_str(), val);
+            out.append(buf, 0U, static_cast<std::size_t>(n));
         };
 
         switch (conv) {
             case 'd': case 'i':
-                if (is_ll) emit_fmt(static_cast<long long>(next_u64()));
-                else emit_fmt(static_cast<int>(next_u32()));
+                if (is_ll) emit_fmt(spec + "ll" + conv, static_cast<long long>(next_u64()));
+                else emit_fmt(spec + conv, static_cast<int>(next_u32()));
                 break;
             case 'u': case 'x': case 'X': case 'o':
-                if (is_ll) emit_fmt(static_cast<unsigned long long>(next_u64()));
-                else emit_fmt(static_cast<unsigned int>(next_u32()));
+                if (is_ll) emit_fmt(spec + "ll" + conv, static_cast<unsigned long long>(next_u64()));
+                else emit_fmt(spec + conv, static_cast<unsigned int>(next_u32()));
                 break;
             case 'p': {
                 const std::uint32_t pv = next_u32();
+                char buf[16];
                 const int n = std::snprintf(buf, sizeof(buf), "%08X", pv);
                 if (n > 0) out.append(buf, static_cast<std::size_t>(n));
                 break;
             }
             case 'c':
-                emit_fmt(static_cast<int>(next_u32()));
+                emit_fmt("%" + (width > 0 ? std::to_string(width) : std::string()) + "c", static_cast<int>(next_u32()));
                 break;
-            case 's': {
+            case 's': case 'S': {
                 const GuestAddr p = next_u32();
-                const std::string str = p != 0U ? arena.read_cstr(p) : "(null)";
-                (void)is_l;
-                if (dyn_width >= 0 && dyn_prec >= 0) {
-                    const int n = std::snprintf(buf, sizeof(buf), "%*.*s", dyn_width, dyn_prec, str.c_str());
-                    if (n > 0) out.append(buf, static_cast<std::size_t>(std::min<int>(n, 511)));
-                } else {
-                    out.append(str);
+                std::string str = "(null)";
+                if (p != 0U && (is_l || conv == 'S')) {
+                    str.clear();
+                    for (std::uint32_t k = 0; k < 65536U && (prec < 0 || k < static_cast<std::uint32_t>(prec)); ++k) {
+                        const std::uint16_t ch = arena.read<std::uint16_t>(p + k * 2U);
+                        if (ch == 0U) break;
+                        str.push_back(ch < 128U ? static_cast<char>(ch) : '?');
+                    }
+                } else if (p != 0U) {
+                    // The precision also bounds how far an unterminated string may be read.
+                    str = arena.read_cstr(p, prec >= 0 ? static_cast<std::size_t>(prec) : 65536U);
                 }
+                if (prec >= 0 && str.size() > static_cast<std::size_t>(prec)) str.resize(static_cast<std::size_t>(prec));
+                const std::size_t pad = static_cast<std::size_t>(width) > str.size() ? static_cast<std::size_t>(width) - str.size() : 0U;
+                const bool left = spec.find('-') != std::string::npos;
+                if (!left) out.append(pad, ' ');
+                out += str;
+                if (left) out.append(pad, ' ');
                 break;
             }
             case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
-                emit_fmt(next_dbl());
+                emit_fmt(spec + conv, next_dbl());
                 break;
             default:
-                out.append(spec);
+                out += spec + conv;
                 break;
         }
     }
     return out;
+}
+
+// Parses `text` with a guest `scanf`-family format string, storing through the 32-bit pointers in
+// `va_list_ptr`. `secure` (`sscanf_s`) means %s, %c and %[ are followed by a buffer size.
+inline std::int32_t scan_guest_scanf(GuestArena& arena, const std::string& text, const std::string& fmt,
+                                     GuestAddr ap, bool secure) {
+    auto next_u32 = [&]() {
+        const std::uint32_t v = arena.read<std::uint32_t>(ap);
+        ap += 4U;
+        return v;
+    };
+    auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    std::size_t t = 0U;
+    std::int32_t stored = 0;
+    bool converted = false;
+    for (std::size_t i = 0U; i < fmt.size();) {
+        if (space(fmt[i])) {
+            while (t < text.size() && space(text[t])) ++t;
+            ++i;
+            continue;
+        }
+        if (fmt[i] != '%' || (i + 1U < fmt.size() && fmt[i + 1U] == '%')) {
+            if (fmt[i] == '%') {
+                ++i;
+                while (t < text.size() && space(text[t])) ++t;
+            }
+            if (t >= text.size()) return converted ? stored : -1;
+            if (text[t] != fmt[i]) return stored;
+            ++t;
+            ++i;
+            continue;
+        }
+        ++i;
+        bool discard = false;
+        if (i < fmt.size() && fmt[i] == '*') { discard = true; ++i; }
+        std::size_t width = 0U;
+        while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+            width = std::min<std::size_t>(width * 10U + static_cast<std::size_t>(fmt[i++] - '0'), 65536U);
+        }
+        unsigned bytes = 4U;
+        bool is_long = false;
+        const auto has = [&](const char* m) { return fmt.compare(i, std::strlen(m), m) == 0; };
+        if (has("hh")) { bytes = 1U; i += 2U; }
+        else if (has("h")) { bytes = 2U; ++i; }
+        else if (has("ll")) { bytes = 8U; is_long = true; i += 2U; }
+        else if (has("I64")) { bytes = 8U; i += 3U; }
+        else if (has("I32")) { i += 3U; }
+        else if (has("l") || has("L")) { is_long = true; ++i; }
+        else if (has("j")) { bytes = 8U; ++i; }
+        else if (has("z") || has("t")) { ++i; }
+        if (i >= fmt.size()) break;
+        const char conv = fmt[i++];
+        if (conv == 'n') {
+            if (!discard) arena.write<std::uint32_t>(next_u32(), static_cast<std::uint32_t>(t));
+            continue;
+        }
+        if (conv != 'c' && conv != '[') {
+            while (t < text.size() && space(text[t])) ++t;
+        }
+        std::string set;
+        bool negate = false;
+        if (conv == '[') {
+            if (i < fmt.size() && fmt[i] == '^') { negate = true; ++i; }
+            const std::size_t first = i;
+            while (i < fmt.size() && (fmt[i] != ']' || i == first)) {
+                if (fmt[i] == '-' && i > first && i + 1U < fmt.size() && fmt[i + 1U] != ']') {
+                    for (int ch = static_cast<unsigned char>(fmt[i - 1U]); ch <= static_cast<unsigned char>(fmt[i + 1U]); ++ch) {
+                        set.push_back(static_cast<char>(ch));
+                    }
+                    i += 2U;
+                } else {
+                    set.push_back(fmt[i++]);
+                }
+            }
+            if (i < fmt.size()) ++i;
+        }
+        if (t >= text.size()) return converted ? stored : -1;
+        const std::size_t limit = width != 0U ? std::min(text.size(), t + width) : text.size();
+        if (conv == 's' || conv == 'c' || conv == '[') {
+            std::size_t e = t;
+            if (conv == 'c') {
+                const std::size_t want = width != 0U ? width : 1U;
+                if (text.size() - t < want) return converted ? stored : -1;
+                e = t + want;
+            } else {
+                while (e < limit && (conv == 's' ? !space(text[e]) : (set.find(text[e]) != std::string::npos) != negate)) ++e;
+            }
+            if (e == t) return stored;
+            if (!discard) {
+                const GuestAddr dst = next_u32();
+                const std::size_t need = e - t + (conv == 'c' ? 0U : 1U);
+                if (secure && next_u32() < need) return stored;
+                if (void* p = arena.guest_ptr(dst)) std::memcpy(p, text.data() + t, e - t);
+                if (conv != 'c') arena.write<char>(dst + static_cast<std::uint32_t>(e - t), '\0');
+                ++stored;
+            }
+            converted = true;
+            t = e;
+            continue;
+        }
+        const std::string field = text.substr(t, limit - t);
+        char* end = nullptr;
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 'p') {
+            const int base = conv == 'i' ? 0 : (conv == 'x' || conv == 'X' || conv == 'p') ? 16 : conv == 'o' ? 8 : 10;
+            const std::uint64_t v = (conv == 'd' || conv == 'i')
+                                        ? static_cast<std::uint64_t>(std::strtoll(field.c_str(), &end, base))
+                                        : static_cast<std::uint64_t>(std::strtoull(field.c_str(), &end, base));
+            if (end == field.c_str()) return stored;
+            if (!discard) {
+                const GuestAddr dst = next_u32();
+                if (bytes == 1U) arena.write<std::uint8_t>(dst, static_cast<std::uint8_t>(v));
+                else if (bytes == 2U) arena.write<std::uint16_t>(dst, static_cast<std::uint16_t>(v));
+                else if (bytes == 8U) arena.write<std::uint64_t>(dst, v);
+                else arena.write<std::uint32_t>(dst, static_cast<std::uint32_t>(v));
+                ++stored;
+            }
+        } else if (std::strchr("fFeEgGaA", conv) != nullptr) {
+            const double v = std::strtod(field.c_str(), &end);
+            if (end == field.c_str()) return stored;
+            if (!discard) {
+                if (is_long) arena.write<double>(next_u32(), v);
+                else arena.write<float>(next_u32(), static_cast<float>(v));
+                ++stored;
+            }
+        } else {
+            return stored;
+        }
+        converted = true;
+        t += static_cast<std::size_t>(end - field.c_str());
+    }
+    return stored;
 }
 
 class Ucrt32Shim {
@@ -226,6 +352,7 @@ public:
     }
 
     // Optional path translator (Win32 path -> host path) wired by Win32Shim.
+    std::function<void(const std::string& host_path)> before_overwrite;  // a file is opened for writing
     std::function<std::string(const std::string&)> map_path;
     // Optional callback invoked when guest calls `exit`/`_exit`/`abort`.
     std::function<void(int)> on_exit;
@@ -236,6 +363,14 @@ public:
         auto reg = [&](Runtime::ImportShim fn) {
             rt_.register_import(slot_va, std::move(fn));
             return true;
+        };
+
+        // The stream table is shared by every guest thread; the stream itself has the C library's lock.
+        auto reg_file = [&](Runtime::ImportShim fn) {
+            return reg([this, fn = std::move(fn)](CpuState& s, GuestArena& a) {
+                std::lock_guard<std::recursive_mutex> lock(files_mu_);
+                fn(s, a);
+            });
         };
 
         auto read_xmm0_f64 = [](const CpuState& s) -> double {
@@ -294,9 +429,9 @@ public:
             return reg([this](CpuState& s, GuestArena& a) {
                 const GuestAddr first = rt_.stack_arg32(s, 0U);
                 const GuestAddr last = rt_.stack_arg32(s, 1U);
-                for (GuestAddr p = first; p < last; p += 4U) {
+                for (GuestAddr p = first; p < last && s.unwind_esp == 0U; p += 4U) {
                     const GuestAddr fn = a.read<std::uint32_t>(p);
-                    if (fn != 0U) (void)call_guest_cdecl(rt_, s, fn, {});
+                    if (fn != 0U) (void)rt_.call_guest(s, fn, {});
                 }
                 rt_.return_from_import(s);
             });
@@ -306,9 +441,9 @@ public:
                 const GuestAddr first = rt_.stack_arg32(s, 0U);
                 const GuestAddr last = rt_.stack_arg32(s, 1U);
                 std::uint32_t rc = 0U;
-                for (GuestAddr p = first; p < last && rc == 0U; p += 4U) {
+                for (GuestAddr p = first; p < last && rc == 0U && s.unwind_esp == 0U; p += 4U) {
                     const GuestAddr fn = a.read<std::uint32_t>(p);
-                    if (fn != 0U) rc = call_guest_cdecl(rt_, s, fn, {});
+                    if (fn != 0U) rc = rt_.call_guest(s, fn, {});
                 }
                 s.gpr[0] = rc;
                 rt_.return_from_import(s);
@@ -483,7 +618,7 @@ public:
             });
         }
         if (name == "__stdio_common_vfprintf") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 const GuestAddr stream = rt_.stack_arg32(s, 2U);
                 const GuestAddr fmt_va = rt_.stack_arg32(s, 3U);
                 const GuestAddr ap = rt_.stack_arg32(s, 5U);
@@ -497,16 +632,22 @@ public:
             });
         }
         if (name == "__stdio_common_vsscanf") {
-            return reg([this](CpuState& s, GuestArena&) {
-                s.gpr[0] = 0U;
+            return reg_file([this](CpuState& s, GuestArena& a) {
+                // (uint64 options, const char* buf, size_t buf_cnt, const char* fmt, locale, va_list)
+                const std::uint32_t count = rt_.stack_arg32(s, 3U);
+                const std::string text = a.read_cstr(rt_.stack_arg32(s, 2U), count == 0xFFFFFFFFU ? 1U << 20U : count);
+                s.gpr[0] = static_cast<std::uint32_t>(
+                    scan_guest_scanf(a, text, a.read_cstr(rt_.stack_arg32(s, 4U)), rt_.stack_arg32(s, 6U),
+                                     (rt_.stack_arg32(s, 0U) & 1U) != 0U));
                 rt_.return_from_import(s);
             });
         }
         if (name == "fopen_s") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 const GuestAddr out_fp = rt_.stack_arg32(s, 0U);
                 const std::string path = translate_path(a.read_cstr(rt_.stack_arg32(s, 1U)));
                 const std::string mode = a.read_cstr(rt_.stack_arg32(s, 2U));
+                if (before_overwrite && mode.find_first_of("wa+") != std::string::npos) before_overwrite(path);
                 std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
                 if (fp != nullptr) {
                     if (path.find("log.html") != std::string::npos) std::setvbuf(fp, nullptr, _IONBF, 0);
@@ -521,13 +662,14 @@ public:
             });
         }
         if (name == "_fsopen" || name == "_wfsopen") {
-            return reg([this, name](CpuState& s, GuestArena& a) {
+            return reg_file([this, name](CpuState& s, GuestArena& a) {
                 const std::string path = translate_path(
                     name == "_wfsopen" ? read_utf16_as_ascii(rt_.stack_arg32(s, 0U))
                                        : a.read_cstr(rt_.stack_arg32(s, 0U)));
                 const std::string mode = name == "_wfsopen"
                                              ? read_utf16_as_ascii(rt_.stack_arg32(s, 1U))
                                              : a.read_cstr(rt_.stack_arg32(s, 1U));
+                if (before_overwrite && mode.find_first_of("wa+") != std::string::npos) before_overwrite(path);
                 std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
                 if (fp != nullptr && path.find("log.html") != std::string::npos) {
                     std::setvbuf(fp, nullptr, _IONBF, 0);
@@ -537,7 +679,7 @@ public:
             });
         }
         if (name == "fclose") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 const GuestAddr h = rt_.stack_arg32(s, 0U);
                 auto it = files_.find(h);
                 if (it != files_.end()) {
@@ -551,7 +693,7 @@ public:
             });
         }
         if (name == "fread") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 const GuestAddr dst = rt_.stack_arg32(s, 0U);
                 const std::size_t sz = rt_.stack_arg32(s, 1U);
                 const std::size_t cnt = rt_.stack_arg32(s, 2U);
@@ -563,7 +705,7 @@ public:
             });
         }
         if (name == "fwrite") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 const GuestAddr src = rt_.stack_arg32(s, 0U);
                 const std::size_t sz = rt_.stack_arg32(s, 1U);
                 const std::size_t cnt = rt_.stack_arg32(s, 2U);
@@ -575,7 +717,7 @@ public:
             });
         }
         if (name == "fseek" || name == "_fseeki64") {
-            return reg([this, name](CpuState& s, GuestArena& a) {
+            return reg_file([this, name](CpuState& s, GuestArena& a) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 long off = 0;
                 int origin = 0;
@@ -591,42 +733,42 @@ public:
             });
         }
         if (name == "ftell") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ftell(fp)) : ~0U;
                 rt_.return_from_import(s);
             });
         }
         if (name == "fflush") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fflush(fp)) : 0U;
                 rt_.return_from_import(s);
             });
         }
         if (name == "feof") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::feof(fp)) : 1U;
                 rt_.return_from_import(s);
             });
         }
         if (name == "ferror") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ferror(fp)) : 0U;
                 rt_.return_from_import(s);
             });
         }
         if (name == "fgetc" || name == "fgetwc") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fgetc(fp)) : ~0U;
                 rt_.return_from_import(s);
             });
         }
         if (name == "fputc" || name == "fputwc") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 const int ch = static_cast<int>(rt_.stack_arg32(s, 0U));
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fputc(ch, fp)) : ~0U;
@@ -634,7 +776,7 @@ public:
             });
         }
         if (name == "fputs") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 const std::string txt = a.read_cstr(rt_.stack_arg32(s, 0U));
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::fputs(txt.c_str(), fp)) : ~0U;
@@ -642,7 +784,7 @@ public:
             });
         }
         if (name == "ungetc" || name == "ungetwc") {
-            return reg([this](CpuState& s, GuestArena&) {
+            return reg_file([this](CpuState& s, GuestArena&) {
                 const int ch = static_cast<int>(rt_.stack_arg32(s, 0U));
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 1U));
                 s.gpr[0] = fp != nullptr ? static_cast<std::uint32_t>(std::ungetc(ch, fp)) : ~0U;
@@ -650,7 +792,7 @@ public:
             });
         }
         if (name == "fgetpos") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 const GuestAddr out_pos = rt_.stack_arg32(s, 1U);
                 if (fp != nullptr && out_pos != 0U) {
@@ -663,7 +805,7 @@ public:
             });
         }
         if (name == "fsetpos") {
-            return reg([this](CpuState& s, GuestArena& a) {
+            return reg_file([this](CpuState& s, GuestArena& a) {
                 std::FILE* fp = resolve_file(rt_.stack_arg32(s, 0U));
                 const GuestAddr pos_ptr = rt_.stack_arg32(s, 1U);
                 if (fp != nullptr && pos_ptr != 0U) {
@@ -676,7 +818,7 @@ public:
             });
         }
         if (name == "setvbuf" || name == "_get_stream_buffer_pointers") {
-            return reg([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
+            return reg_file([this](CpuState& s, GuestArena&) { s.gpr[0] = 0U; rt_.return_from_import(s); });
         }
 
         // --- Strings & Convert ---
@@ -940,7 +1082,8 @@ public:
                 while (lo < hi) {
                     const std::uint32_t mid = lo + (hi - lo) / 2U;
                     const GuestAddr elem = base + mid * size;
-                    const std::int32_t c = static_cast<std::int32_t>(call_guest_cdecl(rt_, s, cmp, {key, elem}));
+                    const std::int32_t c = static_cast<std::int32_t>(rt_.call_guest(s, cmp, {key, elem}));
+                    if (s.unwind_esp != 0U) break;
                     if (c == 0) { found = elem; break; }
                     if (c < 0) hi = mid; else lo = mid + 1U;
                 }
@@ -1083,6 +1226,7 @@ private:
     Runtime& rt_;
     GuestArena& arena_;
     GuestHeap& heap_;
+    std::recursive_mutex files_mu_;
     GuestAddr errno_va_ = 0U;
     GuestAddr commode_va_ = 0U;
     GuestAddr argc_va_ = 0U;

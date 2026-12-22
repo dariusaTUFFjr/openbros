@@ -26,30 +26,35 @@ testing. The Steam executable is DRM-protected and is refused.
 
 ## The launcher
 
-A dark, iron-and-gold launcher with a bottom bar on phones and a side rail on tablets.
+The launcher looks like Battle Brothers' own main menu: a painted background, the hanging red banner with
+the logo, and a column of buttons that open wooden dialogs. The pictures and fonts are read from **your**
+copy of the game after you import it. OpenBros ships none of them, so before that you see the same menu in
+plain colours. It works with touch, a gamepad or a keyboard, upright or sideways.
 
-| Tab | What you can do |
+| Button | What it does |
 | --- | --- |
-| **Home** | Import your GOG folder and prepared ARM64 zip, see whether both are ready, pick a mod profile, open your saves, and press **PLAY**. |
-| **Mods** | See which official DLCs were found and switch individual mods on or off. |
-| **Settings** | Choose 30 FPS, 60 FPS or uncapped, and pick a folder for mirroring saves. |
-| **Advanced** | Clear the translated-code cache or old save backups, and open the save manager. |
+| **Play** | Starts the game, or opens Game Files if something is still missing. |
+| **Saved Games** | Import, export, delete and restore saves. |
+| **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
+| **Options** | Game menu size, frame rate, screen shape, vibration, hotkey buttons and save backups. |
+| **Game Files** | Import your GOG folder and the prepared zip, and see whether both are in place. |
+| **Storage** | See and clear caches and old save backups. |
 
 **Mod profiles.** *Vanilla*, *Legends*, *Reforged* and *Custom* each remember their own set of enabled
 mods. Switching a mod off hides it from the game and never deletes the file. The profiles do not
-include any mods: add mod zips to the `data` folder of your game, then use **Resync Folder**.
+include any mods: add mod zips to the `data` folder of your game, then use **Sync Folder Again**.
 
-**Save manager.** Export saves, restore the latest backup, delete a save while keeping a backup, or
-copy saves to a mirror folder with **Sync Mirror Now**. Importing PC saves exists but has not been
-tested thoroughly.
+**Save backups.** Before the game overwrites a save, the old version is kept as a backup, up to three per
+save, also for Ironman. You can restore the latest one in **Saved Games**, or copy all saves to a folder
+of your choice.
 
 > [!IMPORTANT]
 > Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Export anything
-> you care about first. Automatic Ironman backups during play do not work yet.
+> you care about first.
 
-**In-game menu.** Open it with the on-screen **Menu** button, Start on a gamepad, or F11. It has UI
+**In-game menu.** Open it with the on-screen **Menu** button, Back, Start on a gamepad, or F11. It has UI
 scale, a 30 FPS battery saver, volume, vibration and a hotkey dock with separate Battle and World
-buttons, though most dock keys do not reach the game yet. Exiting to the launcher does not save your game.
+buttons. Exiting to the launcher does not save your game.
 
 ## Trying it out
 
@@ -88,11 +93,11 @@ build the project in `android/`.
 **3. Import and launch**
 
 1. Copy the Battle Brothers folder and `openbros-prepared.zip` to your device.
-2. On **Home**, tap **Select GOG Folder** and choose the folder that contains `win32` and `data`.
-3. Tap **Import ARM64 Zip** and choose `openbros-prepared.zip`.
-4. When Home shows the GOG binaries as ready and at least one ARM64 batch, tap **PLAY**.
+2. In **Game Files**, tap **Choose Folder** and pick the folder that contains `win32` and `data`.
+3. Tap **Import Zip** and choose `openbros-prepared.zip`.
+4. When both steps show as done, go back and tap **Play**.
 
-After a game update, clear the ARM64 cache in **Advanced**, then prepare and import a new zip.
+After a game update, sync the folder again, then prepare and import a new zip.
 
 > [!CAUTION]
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
@@ -100,20 +105,19 @@ After a game update, clear the ARM64 cache in **Advanced**, then prepare and imp
 
 ## Project status
 
+Nothing below has been confirmed on a real Android device yet.
+
 | Area | State |
 | --- | --- |
 | Launcher, mod switches, save manager | Usable |
-| Translating the game's code to ARM64 | Builds, with known accuracy bugs |
+| Translating the game's code to ARM64 | Builds |
 | Booting and drawing first frames | Recorded on Linux only |
-| Game menus and touch on Android | Not working: the UI connection and touch routing are incomplete |
-| Mouse, keyboard and gamepad in the game | Incomplete: most input does not reach the game yet |
-| Sound effects | Implemented, with a known playback-timing bug; not confirmed on a device |
-| Music | Not implemented (no OGG decoder yet) |
-| Leaving the app and coming back | Restarts the game; unsaved progress is lost |
+| Game menus and touch on Android | Written; checked against the game's menu pages in a desktop browser only |
+| Mouse, keyboard and gamepad in the game | Written, untested. The actions behind the hotkey buttons are unconfirmed |
+| Sound effects and music | Written, untested on Android |
+| Automatic save backups | Written, tested on Linux |
+| Leaving the app and coming back | Meant to keep the game running; untested |
 | Large mods such as Legends and Reforged | Untested |
-
-Some launcher options are visible but do nothing yet: **Resume Day**, the UI scale and aspect-ratio
-controls, haptics, the Ironman backup and hotkey-dock switches in Settings, and the app language.
 
 ## How it works
 

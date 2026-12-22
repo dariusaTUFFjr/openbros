@@ -71,10 +71,10 @@ android {
         release {
             isMinifyEnabled = false
             val ksPath = System.getenv("OPENBROS_KEYSTORE_PATH")
-            signingConfig = if (!ksPath.isNullOrBlank() && File(ksPath).isFile) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // Without a keystore the release APK stays unsigned. The debug key would be a trap: a later
+            // properly signed version could not be installed over it.
+            if (!ksPath.isNullOrBlank() && File(ksPath).isFile) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
     }

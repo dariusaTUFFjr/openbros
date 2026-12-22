@@ -18,8 +18,10 @@ struct RuntimeHooks {
     void (*dispatch)(CpuState* state, std::uint32_t va) = nullptr;
     // Call through an IAT slot at `slot_va` (Win32 / UCRT / GL / Coherent / irrKlang shims).
     void (*import_call)(CpuState* state, std::uint32_t slot_va) = nullptr;
-    // Callee returned to `state->eip` instead of `expected`.
-    void (*bad_return)(CpuState* state, std::uint32_t expected) = nullptr;
+    // Callee left `state->eip` != `expected` (the return address pushed at `slot`). Finishes a
+    // non-local transfer that belongs to this call and returns 1 once eip == `expected`, or returns
+    // 0 when the transfer belongs to an outer frame and the calling function must return as well.
+    std::uint32_t (*bad_return)(CpuState* state, std::uint32_t expected, std::uint32_t slot) = nullptr;
     // Instruction or dynamic target not lifted offline.
     void (*unsupported)(CpuState* state, std::uint32_t va, const char* what) = nullptr;
     // `fs:`/`gs:` segment base (32-bit Win32 TEB uses `fs:`).
@@ -63,9 +65,11 @@ struct alignas(16) CpuState {
     const RuntimeHooks* hooks = nullptr;
     // 272: 32-bit guest VA of this thread's TEB (`fs:` base, `NT_TIB` at `fs:[0]`).
     std::uint32_t teb = 0;
-    // 276: Non-zero while unwinding frames during Win32 SEH / C++ EH (`fs:[0]` chain).
+    // 276: Non-zero after a guest callback run by a host shim left through a non-local transfer:
+    // the shim must not pop its own return address (`Runtime::return_from_import`).
     std::uint32_t unwind_esp = 0;
-    std::uint64_t pad3 = 0;         // 280..287 (keep 16-byte struct alignment)
+    std::uint32_t unwind_eax = 0;   // 280: eax to restore when that transfer resumes
+    std::uint32_t pad3 = 0;         // 284 (keep 16-byte struct alignment)
 };
 
 namespace cpu_offset {

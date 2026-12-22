@@ -609,7 +609,7 @@ private:
                 const std::int32_t size = static_cast<std::int32_t>(rt_.stack_arg32(s, 1U));
                 const GuestAddr data_va = rt_.stack_arg32(s, 2U);
                 const std::uint32_t usage = rt_.stack_arg32(s, 3U);
-                buffer_sizes_[target] = static_cast<std::size_t>(std::max<std::int32_t>(0, size));
+                buffers_[buffer_key(target)] = {static_cast<std::size_t>(std::max<std::int32_t>(0, size)), data_va == 0U};
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles()) {
                     glBufferData(target, size, data_va != 0U ? arena_.guest_ptr(data_va) : nullptr, usage);
@@ -622,6 +622,7 @@ private:
         if (name == "glBufferSubData") {
             return make_void_std(4, [this](CpuState& s) {
                 const GuestAddr data_va = rt_.stack_arg32(s, 3U);
+                buffers_[buffer_key(rt_.stack_arg32(s, 0U))].undefined = false;
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles() && data_va != 0U) {
                     glBufferSubData(rt_.stack_arg32(s, 0U),
@@ -640,11 +641,32 @@ private:
                 const std::intptr_t offset = (name == "glMapBufferRange") ? static_cast<std::intptr_t>(rt_.stack_arg32(s, 1U)) : 0;
                 const std::size_t len = (name == "glMapBufferRange")
                                             ? static_cast<std::size_t>(rt_.stack_arg32(s, 2U))
-                                            : buffer_sizes_[target];
+                                            : buffers_[buffer_key(target)].size;
+                // Access: a bit field for glMapBufferRange, an enum for glMapBuffer.
+                const std::uint32_t access = rt_.stack_arg32(s, name == "glMapBufferRange" ? 3U : 1U);
+                const bool writes = name == "glMapBufferRange" ? (access & 0x2U) != 0U : access != 0x88B8U;
+                const bool invalidates = name == "glMapBufferRange" && (access & 0xCU) != 0U;
                 if (len == 0U) return 0U;
                 const GuestAddr staging = heap_.alloc(static_cast<std::uint32_t>(len), false);
                 if (staging == 0U) return 0U;
-                mapped_buffers_[target] = {staging, offset, len, true};
+                // The guest may read the mapping or write only part of it: start from the contents.
+                auto& info = buffers_[buffer_key(target)];
+                void* const host = arena_.guest_ptr(staging);
+                bool filled = false;
+#if defined(OBS_HAS_GLES32)
+                if (gl_.has_real_gles() && !invalidates && !info.undefined) {
+                    if (const void* src = glMapBufferRange(target, offset, static_cast<GLsizeiptr>(len), GL_MAP_READ_BIT)) {
+                        std::memcpy(host, src, len);
+                        glUnmapBuffer(target);
+                        filled = true;
+                    }
+                }
+#else
+                (void)invalidates;
+#endif
+                if (!filled) std::memset(host, 0, len);
+                if (writes) info.undefined = false;
+                mapped_buffers_[target] = {staging, offset, len, writes};
                 return staging;
             });
         }
@@ -1180,15 +1202,9 @@ private:
             return make_void_std(10, [this](CpuState& s) {
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles()) {
-                    glBlitFramebuffer(static_cast<GLint>(rt_.stack_arg32(s, 0U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 1U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 2U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 3U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 4U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 5U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 6U)),
-                                      static_cast<GLint>(rt_.stack_arg32(s, 7U)),
-                                      rt_.stack_arg32(s, 8U), rt_.stack_arg32(s, 9U));
+                    const auto arg = [&](std::uint32_t i) { return static_cast<std::int32_t>(rt_.stack_arg32(s, i)); };
+                    gl_.blit_framebuffer({arg(0U), arg(1U), arg(2U), arg(3U)}, {arg(4U), arg(5U), arg(6U), arg(7U)},
+                                         rt_.stack_arg32(s, 8U), rt_.stack_arg32(s, 9U));
                 }
 #else
                 (void)s;
@@ -1424,7 +1440,19 @@ private:
     obs::graphics::Gles32Backend& gl_;
     std::unordered_map<std::string, std::uint32_t> proc_cache_;
     std::unordered_map<std::string, GuestAddr> cstr_cache_;
-    std::unordered_map<std::uint32_t, std::size_t> buffer_sizes_;
+    struct BufferInfo {
+        std::size_t size = 0U;
+        bool undefined = true;  // allocated without data and not written since
+    };
+
+    // Sizes belong to the buffer object bound to `target`, not to the target.
+    [[nodiscard]] std::uint32_t buffer_key(std::uint32_t target) const noexcept {
+        if (target == 0x8892U) return gl_.bound_array_buffer();
+        if (target == 0x8893U) return gl_.bound_element_buffer();
+        return 0x80000000U | target;
+    }
+
+    std::unordered_map<std::uint32_t, BufferInfo> buffers_;
     std::unordered_map<std::uint32_t, MappedBuffer> mapped_buffers_;
     std::uint32_t next_fake_id_ = 1U;
     std::size_t wgl_create_count_ = 0U;

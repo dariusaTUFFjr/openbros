@@ -6,11 +6,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -31,7 +33,21 @@ struct FnRow {
 };
 static_assert(sizeof(FnRow) == 16U);
 
-enum class FaultKind { missing_function, bad_return, unsupported, missing_import, segment };
+// Version of the contract between translated code and this runtime (`CpuState`, `RuntimeHooks`).
+// Raise it when either changes: modules built for another version are refused.
+inline constexpr std::uint32_t kTranslationAbi = 2U;
+
+// Exported by every translated module as `obs_batch_info`.
+struct BatchInfo {
+    std::uint32_t abi = 0U;
+    std::uint32_t image_base = 0U;
+    std::uint64_t image_hash = 0U;  // `content_hash64` of the source .exe/.dll file
+    std::uint32_t index = 0U;       // this module, 0-based, out of
+    std::uint32_t count = 0U;       // the modules that make up the image
+};
+static_assert(sizeof(BatchInfo) == 24U);
+
+enum class FaultKind { missing_function, bad_return, unsupported, missing_import, segment, unhandled_exception };
 
 struct Fault {
     FaultKind kind = FaultKind::missing_function;
@@ -47,6 +63,7 @@ struct Fault {
         case FaultKind::unsupported:      return "untranslated instruction";
         case FaultKind::missing_import:   return "import with no shim";
         case FaultKind::segment:          return "segment base not provided";
+        case FaultKind::unhandled_exception: return "unhandled guest exception";
     }
     return "fault";
 }
@@ -116,7 +133,13 @@ public:
     }
 
     // Standard 32-bit cdecl/stdcall/thiscall return helper: pops 32-bit return address + `clean_bytes`.
+    // Does nothing when a guest callback run by the shim already transferred control elsewhere.
     void return_from_import(CpuState& s, std::uint32_t clean_bytes = 0U) const noexcept {
+        if (s.unwind_esp != 0U) {
+            s.unwind_esp = 0U;
+            s.gpr[0] = s.unwind_eax;
+            return;
+        }
         const std::uint32_t ret_va = arena_.read<std::uint32_t>(s.gpr[4]);
         s.gpr[4] += 4U + clean_bytes;
         s.eip = ret_va;
@@ -128,15 +151,88 @@ public:
         return arena_.read<std::uint32_t>(s.gpr[4] + 4U + index * 4U);
     }
 
+    // Runs guest code at `va` until it returns to `return_va`, which the caller pushed at [esp].
+    // Returns false if control went elsewhere: a fault (`eip == kFaultEip`) or a transfer to a frame
+    // above this call.
+    bool run_guest(CpuState& s, std::uint32_t va, std::uint32_t return_va) {
+        const std::uint32_t slot = s.gpr[4];
+        hook_dispatch(&s, va);
+        return resume_at(s, return_va, slot);
+    }
+
+    // Calls a guest cdecl or stdcall function from inside a host shim, on the caller's stack below
+    // its frame. If the callback transferred control elsewhere, `caller.unwind_esp` is set and the
+    // shim must return at once.
+    std::uint32_t call_guest(CpuState& caller, std::uint32_t fn_va, std::initializer_list<std::uint32_t> args) {
+        constexpr std::uint32_t kSentinel = 0x0000CAFEU;
+        CpuState sub = caller;
+        sub.gpr[4] = (sub.gpr[4] - 64U) & ~15U;
+        for (auto it = args.end(); it != args.begin();) {
+            sub.gpr[4] -= 4U;
+            arena_.write<std::uint32_t>(sub.gpr[4], *--it);
+        }
+        sub.gpr[4] -= 4U;
+        arena_.write<std::uint32_t>(sub.gpr[4], kSentinel);
+        if (!run_guest(sub, fn_va, kSentinel)) {
+            adopt_transfer(caller, sub);
+            return 0U;
+        }
+        return sub.gpr[0];
+    }
+
+    // Ends the session: every guest thread returns out of its host frames at its next call to the
+    // runtime. Shims that block must watch `stopping()`.
+    void request_stop() noexcept { stopping_.store(true, std::memory_order_release); }
+    [[nodiscard]] bool stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
+
+    // A host shim ran a callback on `sub`, and `run_guest` returned false: continue `s` from there.
+    static void adopt_transfer(CpuState& s, const CpuState& sub) noexcept {
+        s = sub;
+        s.unwind_esp = 1U;
+        s.unwind_eax = sub.gpr[0];
+    }
+
+    void raise_fault(const Fault& f) {
+        if (on_fault) {
+            on_fault(f);
+        }
+    }
+
     std::function<void(const Fault&)> on_fault;
 
 private:
+    bool leave_if_stopping(CpuState& s) const noexcept {
+        if (!stopping()) return false;
+        s.unwind_esp = 0U;
+        s.eip = kFaultEip;
+        return true;
+    }
+
+    bool resume_at(CpuState& s, std::uint32_t expected, std::uint32_t slot) {
+        while (s.eip != expected) {
+            if (s.eip == kFaultEip) return false;
+            if (s.gpr[4] > slot) {
+                // Either control moved to an outer frame, or the callee was a thunk that popped its
+                // own frame and jumped on (`pop eax; pop ecx; xchg eax,[esp]; jmp eax`). The thunk
+                // leaves this call's return address on top of the stack.
+                if (!arena_.is_committed(s.gpr[4], 4U) ||
+                    arena_.read<std::uint32_t>(s.gpr[4]) != expected) {
+                    return false;
+                }
+                slot = s.gpr[4];
+            }
+            hook_dispatch(&s, s.eip);
+        }
+        return true;
+    }
+
     static Runtime& self(CpuState* s) noexcept {
         return *static_cast<Runtime*>(s->hooks->context);
     }
 
     static void hook_dispatch(CpuState* s, std::uint32_t va) {
         Runtime& r = self(s);
+        if (r.leave_if_stopping(*s)) return;
         if (GuestFn fn = r.find(va)) {
             s->eip = va;
             fn(s);
@@ -151,6 +247,7 @@ private:
         }
         if (shim) {
             shim(*s, r.arena_);
+            (void)r.leave_if_stopping(*s);
             return;
         }
         r.raise_fault({FaultKind::missing_function, va, s->eip, {}});
@@ -159,18 +256,19 @@ private:
 
     static void hook_import(CpuState* s, std::uint32_t slot_va) {
         Runtime& r = self(s);
+        if (r.leave_if_stopping(*s)) return;
         const auto it = r.imports_.find(slot_va);
         if (it != r.imports_.end()) {
             it->second(*s, r.arena_);
+            (void)r.leave_if_stopping(*s);
             return;
         }
         r.raise_fault({FaultKind::missing_import, slot_va, s->eip, {}});
         s->eip = kFaultEip;
     }
 
-    static void hook_bad_return(CpuState* s, std::uint32_t expected) {
-        self(s).raise_fault({FaultKind::bad_return, expected, s->eip, {}});
-        s->eip = kFaultEip;
+    static std::uint32_t hook_bad_return(CpuState* s, std::uint32_t expected, std::uint32_t slot) {
+        return self(s).resume_at(*s, expected, slot) ? 1U : 0U;
     }
 
     static void hook_unsupported(CpuState* s, std::uint32_t va, const char* what) {
@@ -197,15 +295,9 @@ private:
             s->gpr[0] = 0x000206A7U;
             s->gpr[3] = 0x00010800U;
             s->gpr[1] = (1U << 0) | (1U << 9) | (1U << 19);  // SSE3, SSSE3, SSE4.1
-            s->gpr[2] = (1U << 0) | (1U << 15) | (1U << 23) | (1U << 25) | (1U << 26);  // FPU, CMOV, MMX, SSE, SSE2
+            s->gpr[2] = (1U << 0) | (1U << 15) | (1U << 25) | (1U << 26);  // FPU, CMOV, SSE, SSE2 (MMX is not translated)
         } else {
             s->gpr[0] = s->gpr[1] = s->gpr[2] = s->gpr[3] = 0U;
-        }
-    }
-
-    void raise_fault(const Fault& f) {
-        if (on_fault) {
-            on_fault(f);
         }
     }
 
@@ -216,6 +308,7 @@ private:
     mutable std::shared_mutex stub_mu_;
     std::unordered_map<std::uint32_t, ImportShim> stub_shims_;
     std::uint32_t next_stub_id_ = 1U;
+    std::atomic<bool> stopping_{false};
 };
 
 }  // namespace obs::recomp

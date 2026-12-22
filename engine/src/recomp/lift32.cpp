@@ -11,6 +11,7 @@
 #include <llvm/IR/Verifier.h>
 
 #include "lift32_ctx.h"
+#include "obs/recomp/runtime.h"
 #include "llvm_common.h"
 
 namespace obs::recomp {
@@ -41,6 +42,7 @@ bool fn_uses_x87(const DFunction32& fn) {
     for (const auto& [va, d] : fn.insns) {
         (void)va;
         if (d.ins.meta.category == ZYDIS_CATEGORY_X87_ALU ||
+            d.ins.meta.category == ZYDIS_CATEGORY_FCMOV ||
             d.ins.meta.isa_set == ZYDIS_ISA_SET_X87) {
             return true;
         }
@@ -58,6 +60,16 @@ Ctx::Ctx(llvm::Module& m, llvm::Function* f, const DFunction32& fn_in, const Ima
     : C(m.getContext()), M(m), B(m.getContext()), F(f), fn(fn_in), image(image_in) {
     state = F->getArg(0);
     uses_x87 = fn_uses_x87(fn_in);
+    // `push ebp; mov ebp, esp` at the entry: ebp addresses this function's own frame.
+    if (const DInsn32* p = fn_in.at(fn_in.entry); p != nullptr && p->ins.mnemonic == ZYDIS_MNEMONIC_PUSH &&
+        p->ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && p->ops[0].reg.value == ZYDIS_REGISTER_EBP) {
+        const DInsn32* m2 = fn_in.at(p->next());
+        ebp_is_frame = m2 != nullptr && m2->ins.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                       m2->ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       m2->ops[0].reg.value == ZYDIS_REGISTER_EBP &&
+                       m2->ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       m2->ops[1].reg.value == ZYDIS_REGISTER_ESP;
+    }
 }
 
 int Ctx::gpr_index(ZydisRegister r) {
@@ -285,6 +297,9 @@ llvm::Value* Ctx::address(const DInsn32&, const ZydisDecodedOperand& o) {
         reload();
         a = B.CreateAdd(a, base);
     }
+    last_address_stack = o.mem.segment != ZYDIS_REGISTER_FS && o.mem.segment != ZYDIS_REGISTER_GS &&
+                         (o.mem.base == ZYDIS_REGISTER_ESP ||
+                          (ebp_is_frame && o.mem.base == ZYDIS_REGISTER_EBP));
     return a;
 }
 
@@ -296,21 +311,99 @@ llvm::Value* Ctx::host_ptr(llvm::Value* guest_addr) {
     return B.CreateIntToPtr(host_va, ptr());
 }
 
-llvm::Value* Ctx::load(llvm::Value* guest_addr, unsigned bits_in, Mem) {
-    llvm::LoadInst* l = B.CreateLoad(ity(bits_in), host_ptr(guest_addr));
-    l->setAlignment(llvm::Align(1));
-    return l;
+// Shared accesses keep x86's ordering on ARM64 (adapted from OpenWSE2 `lift_r1.cpp`): a naturally
+// aligned load is an acquire load and a store is a release store; a misaligned or 128-bit access is
+// plain with a barrier after the load / before the store. On x86 hosts these are plain moves. They
+// also stop LLVM from hoisting a flag polled by a spin loop out of that loop.
+llvm::Value* Ctx::load(llvm::Value* guest_addr, unsigned bits_in, Mem kind) {
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    last_address_stack = false;
+    llvm::Type* t = ity(bits_in);
+    llvm::Value* p = host_ptr(guest_addr);
+    auto plain = [&]() {
+        llvm::LoadInst* l = B.CreateLoad(t, p);
+        l->setAlignment(llvm::Align(1));
+        return l;
+    };
+    if (stack) return plain();
+    if (bits_in != 8U && bits_in != 16U && bits_in != 32U && bits_in != 64U) {
+        llvm::LoadInst* l = plain();
+        B.CreateFence(llvm::AtomicOrdering::Acquire);
+        return l;
+    }
+    auto ordered = [&]() {
+        llvm::LoadInst* l = B.CreateLoad(t, p);
+        l->setAlignment(llvm::Align(bits_in / 8U));
+        l->setAtomic(llvm::AtomicOrdering::Acquire);
+        return l;
+    };
+    if (bits_in == 8U) return ordered();
+    llvm::Value* low = B.CreateAnd(B.CreateZExtOrTrunc(guest_addr, B.getInt32Ty()), B.getInt32(bits_in / 8U - 1U));
+    llvm::BasicBlock* atomic_bb = llvm::BasicBlock::Create(C, "ld_acq", F);
+    llvm::BasicBlock* plain_bb = llvm::BasicBlock::Create(C, "ld_unaligned", F);
+    llvm::BasicBlock* done = llvm::BasicBlock::Create(C, "ld_done", F);
+    B.CreateCondBr(B.CreateICmpEQ(low, B.getInt32(0)), atomic_bb, plain_bb);
+    B.SetInsertPoint(atomic_bb);
+    llvm::Value* a = ordered();
+    B.CreateBr(done);
+    B.SetInsertPoint(plain_bb);
+    llvm::Value* u = plain();
+    B.CreateFence(llvm::AtomicOrdering::Acquire);
+    B.CreateBr(done);
+    B.SetInsertPoint(done);
+    llvm::PHINode* phi = B.CreatePHI(t, 2);
+    phi->addIncoming(a, atomic_bb);
+    phi->addIncoming(u, plain_bb);
+    return phi;
 }
 
-llvm::Value* Ctx::load_vec128(llvm::Value* guest_addr, Mem) {
+llvm::Value* Ctx::load_vec128(llvm::Value* guest_addr, Mem kind) {
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    last_address_stack = false;
     llvm::LoadInst* l = B.CreateLoad(v2i64(), host_ptr(guest_addr));
     l->setAlignment(llvm::Align(1));
+    if (!stack) B.CreateFence(llvm::AtomicOrdering::Acquire);
     return l;
 }
 
-void Ctx::store(llvm::Value* guest_addr, llvm::Value* v, Mem) {
-    llvm::StoreInst* s = B.CreateStore(v, host_ptr(guest_addr));
-    s->setAlignment(llvm::Align(1));
+void Ctx::store(llvm::Value* guest_addr, llvm::Value* v, Mem kind) {
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    last_address_stack = false;
+    llvm::Value* p = host_ptr(guest_addr);
+    auto plain = [&]() { B.CreateStore(v, p)->setAlignment(llvm::Align(1)); };
+    if (stack) {
+        plain();
+        return;
+    }
+    const unsigned bits_in = static_cast<unsigned>(v->getType()->getPrimitiveSizeInBits().getFixedValue());
+    if (!v->getType()->isIntegerTy() ||
+        (bits_in != 8U && bits_in != 16U && bits_in != 32U && bits_in != 64U)) {
+        B.CreateFence(llvm::AtomicOrdering::Release);
+        plain();
+        return;
+    }
+    auto ordered = [&]() {
+        llvm::StoreInst* s = B.CreateStore(v, p);
+        s->setAlignment(llvm::Align(bits_in / 8U));
+        s->setAtomic(llvm::AtomicOrdering::Release);
+    };
+    if (bits_in == 8U) {
+        ordered();
+        return;
+    }
+    llvm::Value* low = B.CreateAnd(B.CreateZExtOrTrunc(guest_addr, B.getInt32Ty()), B.getInt32(bits_in / 8U - 1U));
+    llvm::BasicBlock* atomic_bb = llvm::BasicBlock::Create(C, "st_rel", F);
+    llvm::BasicBlock* plain_bb = llvm::BasicBlock::Create(C, "st_unaligned", F);
+    llvm::BasicBlock* done = llvm::BasicBlock::Create(C, "st_done", F);
+    B.CreateCondBr(B.CreateICmpEQ(low, B.getInt32(0)), atomic_bb, plain_bb);
+    B.SetInsertPoint(atomic_bb);
+    ordered();
+    B.CreateBr(done);
+    B.SetInsertPoint(plain_bb);
+    B.CreateFence(llvm::AtomicOrdering::Release);
+    plain();
+    B.CreateBr(done);
+    B.SetInsertPoint(done);
 }
 
 llvm::Value* Ctx::read(const DInsn32& d, int i) {
@@ -474,8 +567,10 @@ struct Pe32Translator::Impl {
             c.fpu_sw_slot = B.CreateAlloca(B.getInt16Ty());
             c.fpu_cw_slot = B.CreateAlloca(B.getInt16Ty());
         }
+        c.entry_esp_slot = B.CreateAlloca(B.getInt32Ty());
         c.arena_base = B.CreateLoad(B.getInt64Ty(), c.state_ptr(cpu_offset::arena_base));
         c.reload();
+        B.CreateStore(c.gpr32(4), c.entry_esp_slot);
 
         if (!fn.error.empty()) {
             c.emit_unsupported(fn.entry, fn.error);
@@ -516,9 +611,24 @@ struct Pe32Translator::Impl {
             return false;
         };
 
-        auto emit_dispatch = [&](llvm::Value* target_va) {
-            c.flush();
-            c.call_hook(offsetof(RuntimeHooks, dispatch), {target_va}, {B.getInt32Ty()});
+        // After a call: the callee must have returned to `expected`. If it did not, a non-local
+        // transfer (C++ catch, SEH handler, longjmp) or a fault is in progress. `bad_return` resumes
+        // the transfer here when it belongs to this call (nonzero), else this function returns too,
+        // so the host stack unwinds together with the guest stack.
+        auto finish_call = [&](std::uint32_t expected, llvm::Value* slot) {
+            llvm::Value* eip = B.CreateLoad(B.getInt32Ty(), c.state_ptr(cpu_offset::eip));
+            llvm::BasicBlock* cont = llvm::BasicBlock::Create(c.C, "ret_ok", F);
+            llvm::BasicBlock* slow = llvm::BasicBlock::Create(c.C, "ret_elsewhere", F);
+            llvm::BasicBlock* leave = llvm::BasicBlock::Create(c.C, "ret_leave", F);
+            B.CreateCondBr(B.CreateICmpEQ(eip, B.getInt32(expected)), cont, slow);
+            B.SetInsertPoint(slow);
+            llvm::Value* resumed =
+                c.call_hook(offsetof(RuntimeHooks, bad_return), {B.getInt32(expected), slot},
+                            {B.getInt32Ty(), B.getInt32Ty()}, B.getInt32Ty());
+            B.CreateCondBr(B.CreateICmpNE(resumed, B.getInt32(0)), cont, leave);
+            B.SetInsertPoint(leave);
+            B.CreateRetVoid();
+            B.SetInsertPoint(cont);
             c.reload();
         };
 
@@ -538,6 +648,7 @@ struct Pe32Translator::Impl {
                     break;
                 }
                 const DInsn32& d = *dp;
+                c.last_address_stack = false;
 
                 if (insn32_is_trap(d)) {
                     ++report.traps;
@@ -546,6 +657,8 @@ struct Pe32Translator::Impl {
                 }
                 if (const char* ext = insn32_gated_ext(d)) {
                     ++report.gated[ext];
+                    ok = false;
+                    if (first_err.empty()) first_err = std::string("gated ") + ext;
                     c.emit_unsupported(d.va, std::string("gated ") + ext);
                     break;
                 }
@@ -571,39 +684,43 @@ struct Pe32Translator::Impl {
                     B.CreateRetVoid();
                     break;
                 } else if (d.ins.meta.category == ZYDIS_CATEGORY_CALL) {
+                    // An indirect target is read before the push changes esp (`call [esp+N]`).
+                    std::uint32_t iat_slot = 0U;
+                    llvm::Value* indirect = nullptr;
+                    if (d.ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE && !is_iat_slot(d, iat_slot)) {
+                        indirect = c.read(d, 0);
+                        if (indirect == nullptr) {
+                            c.emit_unsupported(d.va, "indirect call non-GPR/far");
+                            ok = false;
+                            if (first_err.empty()) first_err = "indirect call non-GPR/far";
+                            break;
+                        }
+                    }
                     // Push 32-bit return address.
                     llvm::Value* new_esp = B.CreateSub(c.gpr32(4), B.getInt32(4U));
                     c.set_gpr32(4, new_esp);
                     c.store(new_esp, B.getInt32(d.next()), r1::Mem::stack);
 
-                    std::uint32_t iat_slot = 0U;
+                    c.flush();
                     if (d.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                         ZyanU64 t = 0;
                         ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.va, &t);
                         const std::uint32_t target = static_cast<std::uint32_t>(t);
                         auto dit = declared.find(target);
                         if (dit != declared.end()) {
-                            c.flush();
                             B.CreateCall(dit->second, {c.state});
-                            c.reload();
                         } else {
-                            emit_dispatch(B.getInt32(target));
+                            c.call_hook(offsetof(RuntimeHooks, dispatch), {B.getInt32(target)},
+                                        {B.getInt32Ty()});
                         }
-                    } else if (is_iat_slot(d, iat_slot)) {
-                        c.flush();
+                    } else if (indirect == nullptr) {
                         c.call_hook(offsetof(RuntimeHooks, import_call), {B.getInt32(iat_slot)},
                                     {B.getInt32Ty()});
-                        c.reload();
                     } else {
-                        llvm::Value* target = c.read(d, 0);
-                        if (target == nullptr) {
-                            c.emit_unsupported(d.va, "indirect call non-GPR/far");
-                            ok = false;
-                            if (first_err.empty()) first_err = "indirect call non-GPR/far";
-                            break;
-                        }
-                        emit_dispatch(B.CreateZExtOrTrunc(target, B.getInt32Ty()));
+                        c.call_hook(offsetof(RuntimeHooks, dispatch),
+                                    {B.CreateZExtOrTrunc(indirect, B.getInt32Ty())}, {B.getInt32Ty()});
                     }
+                    finish_call(d.next(), new_esp);
                 } else if (d.ins.meta.category == ZYDIS_CATEGORY_COND_BR) {
                     ZyanU64 t = 0;
                     ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.va, &t);
@@ -675,7 +792,8 @@ struct Pe32Translator::Impl {
                             }
                         }
                         B.SetInsertPoint(def_bb);
-                        emit_dispatch(target);
+                        c.flush();
+                        c.call_hook(offsetof(RuntimeHooks, dispatch), {target}, {B.getInt32Ty()});
                         B.CreateRetVoid();
                     } else {
                         llvm::Value* raw_target = c.read(d, 0);
@@ -687,6 +805,17 @@ struct Pe32Translator::Impl {
                         }
                         llvm::Value* target = B.CreateZExtOrTrunc(raw_target, B.getInt32Ty());
                         c.flush();
+                        // esp above its value at entry: control leaves this frame (e.g. the CRT's
+                        // `_JumpToContinuation` after a catch). Hand the target to the caller that
+                        // owns it instead of nesting it here.
+                        llvm::Value* entry_esp = B.CreateLoad(B.getInt32Ty(), c.entry_esp_slot);
+                        llvm::BasicBlock* leave = llvm::BasicBlock::Create(c.C, "jmp_leave", F);
+                        llvm::BasicBlock* tail = llvm::BasicBlock::Create(c.C, "jmp_tail", F);
+                        B.CreateCondBr(B.CreateICmpUGT(c.gpr32(4), entry_esp), leave, tail);
+                        B.SetInsertPoint(leave);
+                        B.CreateStore(target, c.state_ptr(cpu_offset::eip));
+                        B.CreateRetVoid();
+                        B.SetInsertPoint(tail);
                         c.call_hook(offsetof(RuntimeHooks, dispatch), {target}, {B.getInt32Ty()});
                         B.CreateRetVoid();
                     }
@@ -727,6 +856,9 @@ struct Pe32Translator::Impl {
         return ok;
     }
 
+    std::uint32_t batch_index = 0U;
+    std::uint32_t batch_count = 1U;
+
     void emit_dispatch_table() {
         auto* i32 = llvm::Type::getInt32Ty(*ctx);
         auto* i64 = llvm::Type::getInt64Ty(*ctx);
@@ -745,6 +877,16 @@ struct Pe32Translator::Impl {
                                  llvm::ConstantArray::get(arr_ty, rows), "obs_fn_table");
         new llvm::GlobalVariable(*mod, i64, true, llvm::GlobalValue::ExternalLinkage,
                                  llvm::ConstantInt::get(i64, rows.size()), "obs_fn_table_count");
+        // Matches `obs::recomp::BatchInfo`.
+        auto* info_ty = llvm::StructType::get(*ctx, {i32, i32, i64, i32, i32});
+        new llvm::GlobalVariable(
+            *mod, info_ty, true, llvm::GlobalValue::ExternalLinkage,
+            llvm::ConstantStruct::get(info_ty, {llvm::ConstantInt::get(i32, kTranslationAbi),
+                                                llvm::ConstantInt::get(i32, image.base),
+                                                llvm::ConstantInt::get(i64, image.content_hash),
+                                                llvm::ConstantInt::get(i32, batch_index),
+                                                llvm::ConstantInt::get(i32, batch_count)}),
+            "obs_batch_info");
     }
 };
 
@@ -756,6 +898,10 @@ Pe32Translator::Pe32Translator(const ImageInfo32& image) : impl_(std::make_uniqu
 }
 
 Pe32Translator::~Pe32Translator() = default;
+void Pe32Translator::set_batch(std::uint32_t index, std::uint32_t count) noexcept {
+    impl_->batch_index = index;
+    impl_->batch_count = count;
+}
 const std::string& Pe32Translator::init_error() const noexcept { return impl_->init_error; }
 const LiftReport32& Pe32Translator::report() const noexcept { return impl_->report; }
 double Pe32Translator::total_lift_ms() const noexcept { return impl_->total_lift_ms; }

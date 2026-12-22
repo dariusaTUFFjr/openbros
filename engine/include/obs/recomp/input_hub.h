@@ -214,7 +214,13 @@ public:
 
     void push_char(std::uint32_t codepoint, std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);
-        queue_.push_back({hwnd_, wm::kChar, codepoint, 1U, time_ms, cursor_x_, cursor_y_});
+        auto unit = [&](std::uint32_t u) { queue_.push_back({hwnd_, wm::kChar, u, 1U, time_ms, cursor_x_, cursor_y_}); };
+        if (codepoint > 0xFFFFU) {  // WM_CHAR carries UTF-16 code units
+            unit(0xD800U + ((codepoint - 0x10000U) >> 10U));
+            unit(0xDC00U + ((codepoint - 0x10000U) & 0x3FFU));
+        } else {
+            unit(codepoint);
+        }
     }
 
     void push_mouse_move(std::int32_t x, std::int32_t y, std::uint32_t time_ms = 0U) {
@@ -385,6 +391,23 @@ public:
         }
     }
 
+    // The system took the gesture away (ACTION_CANCEL): release what is held, never click.
+    void on_touch_cancel(std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (gesture_ == GestureState::panning) {
+            emit_mouse_btn_locked(2, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
+        }
+        reset_gesture_locked();
+    }
+
+    // New session or lost focus: nothing is held any more.
+    void reset() {
+        std::lock_guard<std::mutex> lock(mu_);
+        queue_.clear();
+        vk_down_.fill(false);
+        reset_gesture_locked();
+    }
+
     // --- Guest USER32 queries ---
     [[nodiscard]] bool peek_message(Win32Msg& out, bool remove) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -412,6 +435,12 @@ public:
 
 private:
     enum class GestureState { idle, pending_tap, hovering, panning, two_finger, consumed };
+
+    void reset_gesture_locked() noexcept {
+        active_pointers_ = 0;
+        p0_id_ = p1_id_ = -1;
+        gesture_ = GestureState::idle;
+    }
 
     std::uint32_t current_mouse_wparam_locked() const noexcept {
         std::uint32_t wp = 0U;

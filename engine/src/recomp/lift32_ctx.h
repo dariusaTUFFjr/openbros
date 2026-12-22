@@ -86,6 +86,10 @@ public:
     llvm::Value* load(llvm::Value* guest_addr, unsigned bits, Mem kind = Mem::automatic);
     llvm::Value* load_vec128(llvm::Value* guest_addr, Mem kind = Mem::automatic);
     void store(llvm::Value* guest_addr, llvm::Value* v, Mem kind = Mem::automatic);
+    // Set by `address()` when the operand is esp-relative (or ebp-relative in a function with an
+    // ebp frame) and consumed by the next access: private stack accesses need no ordering.
+    bool last_address_stack = false;
+    bool ebp_is_frame = false;
 
     llvm::Value* read(const DInsn32& d, int i);
     void write(const DInsn32& d, int i, llvm::Value* v);
@@ -103,6 +107,7 @@ public:
     llvm::AllocaInst* gpr_slot[8] = {};
     llvm::AllocaInst* flag_slot[kFlagCount] = {};
     llvm::AllocaInst* xmm_slot[8] = {};
+    llvm::AllocaInst* entry_esp_slot = nullptr;  // esp when this translated function was entered
     llvm::AllocaInst* fpu_st_arr = nullptr;  // [8 x double]
     llvm::AllocaInst* fpu_top_slot = nullptr;
     llvm::AllocaInst* fpu_sw_slot = nullptr;

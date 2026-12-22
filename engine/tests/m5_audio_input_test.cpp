@@ -232,6 +232,42 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(cjk)) == cjk);
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(ara)) == ara);
 
+    // A gesture that the system cancels must not click, and must release a drag. Characters beyond
+    // U+FFFF arrive as two WM_CHAR messages.
+    {
+        obs::recomp::shim::InputHub h;
+        h.on_touch_down(0, 100.0f, 100.0f, 0U);
+        h.on_touch_cancel(20U);
+        obs::recomp::shim::Win32Msg m{};
+        while (h.peek_message(m, true)) CHECK(m.message == obs::recomp::shim::wm::kMouseMove);
+        h.on_touch_down(0, 100.0f, 100.0f, 30U);
+        h.on_touch_move(0, 160.0f, 100.0f, 40U);
+        h.on_touch_cancel(50U);
+        int down = 0, up = 0;
+        while (h.peek_message(m, true)) {
+            down += m.message == obs::recomp::shim::wm::kMButtonDown ? 1 : 0;
+            up += m.message == obs::recomp::shim::wm::kMButtonUp ? 1 : 0;
+        }
+        CHECK(down == 1 && up == 1);
+        h.push_char(0x1F43AU);
+        CHECK(h.peek_message(m, true) && m.wparam == 0xD83DU);
+        CHECK(h.peek_message(m, true) && m.wparam == 0xDC3AU);
+    }
+    // A voice whose music is still being decoded stays silent, then plays.
+    {
+        obs::audio::StereoMixer mix(48000U);
+        auto pcm = std::make_shared<obs::audio::DecodedPcm>();
+        pcm->ready = std::make_shared<std::atomic<bool>>(false);
+        CHECK(mix.play(pcm) != 0U);
+        std::array<float, 64> buf{};
+        mix.render(buf.data(), 32U);
+        CHECK(buf[10] == 0.0f);
+        pcm->samples16.assign(256U, 16384);
+        pcm->ready->store(true);
+        mix.render(buf.data(), 32U);
+        CHECK(buf[10] > 0.0f);
+    }
+
     // 6. Win32Shim PeekMessageW & GetAsyncKeyState wired to InputHub.
     obs::recomp::GuestArena arena;
     CHECK(arena.init());

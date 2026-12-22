@@ -199,6 +199,20 @@ void test_coherent_uigt_abi_and_binder() {
     CHECK(coherent.triggered_events().size() == 2U);
     CHECK(coherent.triggered_events()[1].name == "setUIScale");
     CHECK(coherent.triggered_events()[1].json_args == "[1.250]");
+
+    // 5. An event that starts while another one is being built must not mix with it.
+    call_thiscall_vtable(rt, cpu, binder_va, 0x74U, {heap.alloc_cstr("outer"), 2U});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x3CU, {1U});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x74U, {heap.alloc_cstr("inner"), 1U});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x3CU, {5U});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x78U, {});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x3CU, {2U});
+    call_thiscall_vtable(rt, cpu, binder_va, 0x78U, {});
+    CHECK(coherent.triggered_events().size() == 4U);
+    CHECK(coherent.triggered_events()[2].name == "inner");
+    CHECK(coherent.triggered_events()[2].json_args == "[5]");
+    CHECK(coherent.triggered_events()[3].name == "outer");
+    CHECK(coherent.triggered_events()[3].json_args == "[1,2]");
 }
 
 }  // namespace

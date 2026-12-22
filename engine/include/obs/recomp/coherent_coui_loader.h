@@ -108,6 +108,7 @@ public:
         while (!out.empty() && out.front() == '/') out.erase(out.begin());
         if (out.rfind("data/", 0) == 0) {
             out.erase(0U, 5U);
+            while (!out.empty() && out.front() == '/') out.erase(out.begin());
         }
         return out;
     }
@@ -117,7 +118,7 @@ public:
     bool read_asset(std::string_view virtual_path, std::vector<std::uint8_t>& out) const {
         out.clear();
         const std::string key = normalize_virtual_path(virtual_path);
-        if (key.empty() || key.find("..") != std::string::npos) return false;
+        if (key.empty() || key.find("..") != std::string::npos || key.find(':') != std::string::npos) return false;
 
         std::filesystem::path loose_root;
         IndexedEntry loc{};
@@ -158,6 +159,8 @@ public:
     }
 
 private:
+    static constexpr std::uint32_t kMaxAssetBytes = 256U * 1024U * 1024U;
+
     struct IndexedEntry {
         std::uint32_t archive_idx = 0U;
         std::uint16_t method = 0U;
@@ -261,6 +264,11 @@ private:
         const std::uint64_t data_off =
             static_cast<std::uint64_t>(loc.local_header_off) + 30U + name_len + extra_len;
 
+        // Sizes come from the archive: never allocate more than it can hold or an asset can need.
+        in.seekg(0, std::ios::end);
+        const std::uint64_t file_size = static_cast<std::uint64_t>(in.tellg());
+        if (data_off + loc.comp_size > file_size || loc.uncomp_size > kMaxAssetBytes) return false;
+
         std::vector<std::uint8_t> comp(loc.comp_size);
         in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
         if (loc.comp_size > 0U &&
@@ -287,7 +295,7 @@ private:
             const int rc = inflate(&zs, Z_FINISH);
             const std::size_t produced = static_cast<std::size_t>(zs.total_out);
             inflateEnd(&zs);
-            if (rc != Z_STREAM_END && rc != Z_OK) {
+            if (rc != Z_STREAM_END || produced != loc.uncomp_size) {
                 out.clear();
                 return false;
             }

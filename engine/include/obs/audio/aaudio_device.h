@@ -119,6 +119,23 @@ public:
         return to_write == frames;
     }
 
+    // Frames to render now to keep about `target` frames queued: rendering more would only be dropped,
+    // which plays sounds too fast and with gaps.
+    [[nodiscard]] std::size_t frames_wanted(std::size_t target) const noexcept {
+        if (!is_open() || needs_reopen_.load(std::memory_order_acquire)) return 0U;
+        const std::size_t queued = write_pos_.load(std::memory_order_relaxed) - read_pos_.load(std::memory_order_acquire);
+        const std::size_t goal = target < ring_frames_ ? target : ring_frames_;
+        return queued < goal ? goal - queued : 0U;
+    }
+
+    // Reopens the stream after the output device went away (headphones unplugged). Call from the
+    // thread that submits frames. Returns true if the stream is usable.
+    bool recover() {
+        if (!needs_reopen_.load(std::memory_order_acquire) && is_open()) return true;
+        const AudioDeviceSpec spec = requested_spec_;
+        return spec.sample_rate != 0U && open(spec);
+    }
+
     void set_paused(bool paused) noexcept override {
         paused_.store(paused, std::memory_order_release);
     }
@@ -152,10 +169,8 @@ private:
     }
 
     static void on_error(AAudioStream*, void* user_data, aaudio_result_t error) {
-        if (error == AAUDIO_ERROR_DISCONNECTED) {
-            static_cast<AAudioDevice*>(user_data)->needs_reopen_.store(true,
-                                                                       std::memory_order_release);
-        }
+        (void)error;  // every error stops the stream
+        static_cast<AAudioDevice*>(user_data)->needs_reopen_.store(true, std::memory_order_release);
     }
 
     bool open_stream_internal(const AudioDeviceSpec& requested) {

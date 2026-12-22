@@ -38,7 +38,7 @@ import kotlin.math.roundToInt
  * Battle Brothers live in-game Quick Options state (adapted from OpenWSE2 `InGameOverlays.kt`).
  */
 data class QuickOptionsState(
-    val uiScale: Float = 1.0f,                  // 0.75f .. 1.50f (Coherent `setUIScale`)
+    val uiScale: Float = 1.0f,                  // 0.75f .. 1.75f (Coherent `setUIScale`)
     val fpsCap: Int = 60,                       // 30 or 60 FPS
     val hoverHoldMs: Int = 250,                 // 150 .. 400 ms long-press hover tooltip delay
     val showHotkeyDock: Boolean = true,
@@ -46,7 +46,6 @@ data class QuickOptionsState(
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
-    val virtualTrackpad: Boolean = false,
 )
 
 /**
@@ -140,7 +139,7 @@ fun QuickOptionsOverlay(
                         Slider(
                             value = state.uiScale,
                             onValueChange = { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
-                            valueRange = 0.75f..1.50f,
+                            valueRange = 0.75f..1.75f,
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -170,13 +169,6 @@ fun QuickOptionsOverlay(
                             Switch(
                                 checked = state.rightClickMode,
                                 onCheckedChange = { onUpdate(state.copy(rightClickMode = it)) },
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("Virtual Trackpad Cursor", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.virtualTrackpad,
-                                onCheckedChange = { onUpdate(state.copy(virtualTrackpad = it)) },
                             )
                         }
                         Spacer(Modifier.height(8.dp))

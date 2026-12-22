@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -99,7 +100,7 @@ public:
         std::memset(arena_.guest_ptr(tls_block_va), 0, 0x1000U);
         arena_.write<std::uint32_t>(tls_array_va, tls_block_va);
 
-        const std::uint32_t tid = next_tid_++;
+        const std::uint32_t tid = next_tid_.fetch_add(1U);
         arena_.write<std::uint32_t>(teb_va + tebo::seh_head, kSehChainEnd);
         arena_.write<std::uint32_t>(teb_va + tebo::stack_base, stack_base);
         arena_.write<std::uint32_t>(teb_va + tebo::stack_limit, stack_limit);
@@ -228,7 +229,7 @@ private:
     GuestArena& arena_;
     GuestAddr peb_va_ = 0U;
     std::uint32_t pid_ = 0x1000U;
-    std::uint32_t next_tid_ = 1U;
+    std::atomic<std::uint32_t> next_tid_{1U};
     std::uint32_t next_static_tls_idx_ = 0U;
     std::vector<StaticTlsTemplate> static_tls_templates_;
     std::mutex tls_mu_;

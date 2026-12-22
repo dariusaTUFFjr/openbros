@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -83,7 +84,9 @@ public:
             return false;
         }
 
-        const EGLint surface_bit = (native_window != nullptr) ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT;
+        // On a device also pbuffers: one keeps the context current while the window is away.
+        const EGLint surface_bit =
+            (native_window != nullptr) ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT) : EGL_PBUFFER_BIT;
         const EGLint cfg_attribs[] = {
             EGL_SURFACE_TYPE, surface_bit,
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
@@ -102,6 +105,7 @@ public:
             return false;
         }
 
+        config_ = cfg;
         if (native_window != nullptr) {
             surface_ = eglCreateWindowSurface(
                 display_, cfg, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
@@ -150,6 +154,62 @@ public:
 #endif
     }
 
+    // Moves the context to another window, or to a 1x1 pbuffer for `nullptr` (Android destroys the
+    // window whenever the app leaves the screen). Textures and buffers survive. Call on the GL thread.
+    bool set_native_window(void* native_window) {
+#if defined(OBS_HAS_GLES32)
+        if (!ready_ || display_ == EGL_NO_DISPLAY) return false;
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (surface_ != EGL_NO_SURFACE) eglDestroySurface(display_, surface_);
+        if (native_window != nullptr) {
+            surface_ = eglCreateWindowSurface(display_, config_,
+                                              reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
+        } else {
+            const EGLint attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+            surface_ = eglCreatePbufferSurface(display_, config_, attribs);
+        }
+        return surface_ != EGL_NO_SURFACE && eglMakeCurrent(display_, surface_, surface_, context_) == EGL_TRUE;
+#else
+        (void)native_window;
+        return true;
+#endif
+    }
+
+    // `glBlitFramebuffer` with the default framebuffer's rectangles scaled to physical pixels.
+    void blit_framebuffer(std::array<std::int32_t, 4> src, std::array<std::int32_t, 4> dst, std::uint32_t mask,
+                          std::uint32_t filter) {
+        auto scale = [this](std::array<std::int32_t, 4>& r) {
+            const auto& m = scaler_.metrics();
+            for (std::size_t i = 0; i < 4U; ++i) {
+                r[i] = static_cast<std::int32_t>(
+                    std::lround(static_cast<float>(r[i]) * ((i & 1U) == 0U ? m.scale_x : m.scale_y)));
+            }
+        };
+#if defined(OBS_HAS_GLES32)
+        if (!ready_) return;
+        GLint samples = 0;
+        glGetIntegerv(GL_SAMPLES, &samples);  // of the draw framebuffer
+        if (bound_read_fbo_ != bound_draw_fbo_) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bound_read_fbo_);
+            glGetIntegerv(GL_SAMPLES, &samples);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bound_draw_fbo_);
+        }
+        const bool scaled = scaler_.metrics().scale_x != 1.0f || scaler_.metrics().scale_y != 1.0f;
+        // Resolving a multisampled buffer must not scale, and depth/stencil allow only GL_NEAREST.
+        if (scaled && samples <= 1) {
+            if (bound_read_fbo_ == 0U) scale(src);
+            if (bound_draw_fbo_ == 0U) scale(dst);
+            if ((bound_read_fbo_ == 0U) != (bound_draw_fbo_ == 0U) && mask == GL_COLOR_BUFFER_BIT) filter = GL_LINEAR;
+        }
+        glBlitFramebuffer(src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, filter);
+#else
+        scale(src);
+        scale(dst);
+        (void)mask;
+        (void)filter;
+#endif
+    }
+
     void shutdown() noexcept {
 #if defined(OBS_HAS_GLES32)
         if (display_ != EGL_NO_DISPLAY) {
@@ -167,6 +227,13 @@ public:
         }
 #endif
         ready_ = false;
+        // Object names and bindings belong to the context that just went away.
+        bound_draw_fbo_ = bound_read_fbo_ = bound_vao_ = 0U;
+        bound_array_buffer_ = bound_element_buffer_ = active_tex_unit_ = 0U;
+        bound_tex_2d_.fill(0U);
+        tex_meta_.clear();
+        shader_stages_.clear();
+        attrib_stack_.clear();
     }
 
     [[nodiscard]] bool is_ready() const noexcept { return ready_; }
@@ -559,6 +626,7 @@ private:
     AspectScaler scaler_;
     bool ready_ = false;
 #if defined(OBS_HAS_GLES32)
+    EGLConfig config_ = nullptr;
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLSurface surface_ = EGL_NO_SURFACE;
     EGLContext context_ = EGL_NO_CONTEXT;

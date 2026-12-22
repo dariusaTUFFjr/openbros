@@ -13,18 +13,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <csetjmp>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "obs/audio/android_ogg_decoder.h"
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
 #include "obs/platform/vfs.h"
@@ -42,6 +43,7 @@
 #include "obs/recomp/shim_ucrt32.h"
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
+#include "obs/platform/save_inspector.h"
 
 namespace obs::recomp {
 
@@ -50,6 +52,7 @@ struct GuestSessionConfig {
     std::string user_docs_dir;     // Writable Battle Brothers Documents/saves/log directory
     std::string recomp_cache_dir;  // Directory holding translated `batch_*.so` modules
     bool auto_fire_registration_finished = false;
+    bool backup_saves = true;      // Keep `.bak1`..`.bak3` of a `.sav` the game overwrites
 };
 
 struct GuestSessionCallbacks {
@@ -64,7 +67,10 @@ struct GuestSessionCallbacks {
 class GuestSession {
 public:
     GuestSession() = default;
-    ~GuestSession() { stop_requested_.store(true, std::memory_order_release); }
+    // Guest worker threads run translated code on arena memory: end them before anything is freed.
+    ~GuestSession() {
+        if (win32_) win32_->stop_and_join();
+    }
 
     GuestSession(const GuestSession&) = delete;
     GuestSession& operator=(const GuestSession&) = delete;
@@ -81,7 +87,6 @@ public:
                  std::string* error = nullptr) {
         cfg_ = cfg;
         cbs_ = cbs;
-        stop_requested_.store(false, std::memory_order_release);
         presented_frames_.store(0U, std::memory_order_release);
 
         // 1. Mount `coui://` + audio archive index (`data/*.dat` + enabled `data/*.zip`).
@@ -123,6 +128,7 @@ public:
                 if (error) *error = "Missing PE32 binary: " + p.string();
                 return false;
             }
+            lp.content_hash = content_hash64(raw.data(), raw.size());
             std::string perr;
             if (!parse_pe32(raw.data(), raw.size(), lp.img, &perr)) {
                 if (error) *error = "Invalid PE32 " + p.string() + ": " + perr;
@@ -175,6 +181,9 @@ public:
         irrklang_->load_audio_file = [this](const std::string& path, std::vector<std::uint8_t>& out) {
             return coui_archive_.read_asset(path, out);
         };
+#ifdef __ANDROID__
+        irrklang_->decode_ogg_vorbis = obs::audio::decode_ogg_android;
+#endif
         irrklang_->on_haptic_pulse = cbs_.on_haptic_pulse;
 
         coherent_ = std::make_unique<shim::CoherentUigtShim>(*rt_, *heap_);
@@ -202,9 +211,6 @@ public:
             const bool ok = gles.swap_buffers();
             const std::size_t frame = presented_frames_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
             if (cbs_.on_after_swap_buffers) cbs_.on_after_swap_buffers(frame);
-            if (stop_requested_.load(std::memory_order_acquire)) {
-                trigger_stop("Stopped by host");
-            }
             return ok;
         };
 
@@ -213,6 +219,11 @@ public:
         ucrt_->on_spawn_thread = [this](GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out) {
             return win32_->spawn_guest_thread(start_va, arg_va, tid_out);
         };
+        if (cfg.backup_saves) {
+            ucrt_->before_overwrite = win32_->before_overwrite = [](const std::string& p) {
+                (void)obs::platform::SaveInspector::backup_before_overwrite(p);
+            };
+        }
         ucrt_->on_exit = [this](int code) {
             trigger_stop("Guest exited with code " + std::to_string(code));
         };
@@ -241,13 +252,7 @@ public:
                         arena_.write<std::uint32_t>(slot_va, target_va);
                         Runtime* rt_ptr = rt_.get();
                         rt_->register_import(slot_va, [rt_ptr, target_va](CpuState& s, GuestArena&) {
-                            if (GuestFn fn = rt_ptr->find(target_va)) {
-                                s.eip = target_va;
-                                fn(&s);
-                            } else {
-                                std::fprintf(stderr, "OpenBros: missing cross-DLL target 0x%08x\n", target_va);
-                                std::abort();
-                            }
+                            rt_ptr->hooks()->dispatch(&s, target_va);  // reports a missing target
                         }, /*patch_iat=*/false);
                         continue;
                     }
@@ -311,12 +316,40 @@ public:
                 if (error) *error = dl_err;
                 return false;
             }
+            const auto* info = static_cast<const BatchInfo*>(lc->symbol("obs_batch_info"));
+            LoadedPe* owner = nullptr;
+            for (auto& pe : pes_) {
+                if (info != nullptr && info->abi == kTranslationAbi && info->image_base == pe.base &&
+                    info->image_hash == pe.content_hash) {
+                    owner = &pe;
+                }
+            }
+            if (owner == nullptr) {
+                if (error) {
+                    *error = "Translated file " + p.filename().string() +
+                             " does not match this game copy or this version of OpenBros. "
+                             "Run prepare_for_phone on the PC again and import the new package.";
+                }
+                return false;
+            }
+            owner->batches_expected = info->count;
+            ++owner->batches_loaded;
             const auto* tbl = static_cast<const FnRow*>(lc->symbol("obs_fn_table"));
             const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
             if (tbl != nullptr && cnt != nullptr) {
                 rt_->add_table(tbl, static_cast<std::size_t>(*cnt));
             }
             loaded_batches_.push_back(std::move(lc));
+        }
+        for (const auto& pe : pes_) {
+            if (pe.batches_loaded == 0U || pe.batches_loaded != pe.batches_expected) {
+                if (error) {
+                    *error = "Translated files for " + pe.dll_key + " are incomplete (" +
+                             std::to_string(pe.batches_loaded) + " of " + std::to_string(pe.batches_expected) +
+                             "). Import the prepared package again.";
+                }
+                return false;
+            }
         }
         return rt_->function_count() > 0U;
     }
@@ -331,9 +364,6 @@ public:
             return false;
         }
 
-        main_tid_ = std::this_thread::get_id();
-        stop_reason_.clear();
-
         CpuState cpu{};
         cpu.arena_base = arena_.base_address();
         cpu.hooks = rt_->hooks();
@@ -344,36 +374,50 @@ public:
             char buf[256];
             std::snprintf(buf, sizeof(buf), "Guest fault: %s at 0x%08x (eip=0x%08x) %s",
                           fault_name(f.kind), f.va, f.eip, f.what.c_str());
-            trigger_stop(buf);
+            trigger_stop(buf);  // on any guest thread
         };
 
         auto call_stdcall3 = [&](std::uint32_t fn_va, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
-            GuestFn fn = rt_->find(fn_va);
-            if (fn == nullptr) return;
+            if (rt_->find(fn_va) == nullptr) return;
             cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a2);
             cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a1);
             cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], a0);
             cpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
-            cpu.eip = fn_va;
-            fn(&cpu);
+            (void)rt_->run_guest(cpu, fn_va, 0x0040DEADU);
         };
 
-        jmp_armed_ = true;
-        if (setjmp(stop_jmp_) == 0) {
+        // A stop makes every guest frame return (`Runtime::request_stop`), so this ends normally.
+        // Each step must be skipped once the previous one was stopped.
+        if (!rt_->stopping()) {
             call_stdcall3(pes_[2].base + pes_[2].img.entry_rva, pes_[2].base, 1U, 0U);
+        }
+        if (!rt_->stopping()) {
             call_stdcall3(pes_[1].base + pes_[1].img.entry_rva, pes_[1].base, 1U, 0U);
+        }
+        if (!rt_->stopping()) {
             cpu.gpr[4] -= 4U;
             arena_.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
-            cpu.eip = main_ep;
-            rt_->find(main_ep)(&cpu);
+            (void)rt_->run_guest(cpu, main_ep, 0x0040DEADU);
         }
-        jmp_armed_ = false;
-        if (stop_reason_out) *stop_reason_out = stop_reason_;
-        if (cbs_.on_stop && !stop_reason_.empty()) cbs_.on_stop(stop_reason_);
+        win32_->stop_and_join();
+        std::string reason;
+        {
+            std::lock_guard<std::mutex> lock(stop_mu_);
+            reason = stop_reason_;
+        }
+        if (stop_reason_out) *stop_reason_out = reason;
+        if (cbs_.on_stop) cbs_.on_stop(reason);
         return true;
     }
 
-    void request_stop() noexcept { stop_requested_.store(true, std::memory_order_release); }
+    // Ends the session from any thread, after `prepare` has returned. The first reason is reported.
+    void request_stop(const std::string& reason = "Stopped by host") { trigger_stop(reason); }
+
+    // Game thread: the drawable size changed. Updates what the game sees and tells its window.
+    void apply_resize(std::uint32_t logical_w, std::uint32_t logical_h, shim::InputHub& input) {
+        if (win32_) win32_->set_logical_display(logical_w, logical_h);
+        input.push_resize(logical_w, logical_h);
+    }
 
     bool read_coui_asset(std::string_view virtual_path, std::vector<std::uint8_t>& out) const {
         return coui_archive_.read_asset(virtual_path, out);
@@ -398,6 +442,9 @@ private:
         std::uint32_t base = 0U;
         Pe32Image img{};
         std::vector<std::uint8_t> mapped;
+        std::uint64_t content_hash = 0U;
+        std::uint32_t batches_expected = 0U;
+        std::uint32_t batches_loaded = 0U;
         std::unordered_map<std::string, std::uint32_t> exports_by_name;
         std::unordered_map<std::uint16_t, std::uint32_t> exports_by_ord;
     };
@@ -413,10 +460,12 @@ private:
     }
 
     void trigger_stop(std::string reason) {
-        if (std::this_thread::get_id() == main_tid_ && jmp_armed_) {
-            stop_reason_ = std::move(reason);
-            std::longjmp(stop_jmp_, 1);
+        {
+            std::lock_guard<std::mutex> lock(stop_mu_);
+            if (stop_reason_.empty()) stop_reason_ = std::move(reason);
         }
+        if (rt_) rt_->request_stop();
+        if (win32_) win32_->wake_all();
     }
 
     GuestSessionConfig cfg_{};
@@ -437,11 +486,8 @@ private:
     std::unique_ptr<shim::Win32Shim> win32_;
     std::unique_ptr<shim::Ucrt32Shim> ucrt_;
 
-    std::atomic<bool> stop_requested_{false};
     std::atomic<std::size_t> presented_frames_{0U};
-    std::thread::id main_tid_{};
-    std::jmp_buf stop_jmp_{};
-    bool jmp_armed_ = false;
+    std::mutex stop_mu_;
     std::string stop_reason_;
 };
 

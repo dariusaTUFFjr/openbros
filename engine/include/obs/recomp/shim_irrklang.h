@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +37,12 @@ public:
 
     IrrKlangShim(Runtime& rt, GuestHeap& heap, obs::audio::StereoMixer& mixer)
         : rt_(rt), arena_(rt.arena()), heap_(heap), mixer_(mixer) {}
+
+    ~IrrKlangShim() {
+        for (auto& t : decode_threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
 
     // Host hooks:
     AudioLoaderFn load_audio_file;     // Reads virtual sound/music bytes from PhysFS/VFS.
@@ -85,6 +93,9 @@ private:
         {
             std::lock_guard<std::mutex> lock(cache_mu_);
             if (auto it = pcm_cache_.find(path); it != pcm_cache_.end()) return it->second;
+            if (auto it = music_cache_.find(path); it != music_cache_.end()) {
+                if (auto music = it->second.lock()) return music;
+            }
         }
         if (!load_audio_file) return nullptr;
         std::vector<std::uint8_t> raw;
@@ -92,8 +103,20 @@ private:
 
         auto pcm = std::make_shared<obs::audio::DecodedPcm>();
         bool ok = obs::audio::decode_wav_pcm(raw.data(), raw.size(), *pcm);
-        if (!ok && decode_ogg_vorbis) {
-            ok = decode_ogg_vorbis(raw.data(), raw.size(), *pcm);
+        if (!ok && decode_ogg_vorbis && raw.size() > 4U && std::memcmp(raw.data(), "OggS", 4U) == 0) {
+            // A track takes a second or more to decode and tens of MiB: decode off the game thread,
+            // and keep it only while something plays it.
+            pcm->ready = std::make_shared<std::atomic<bool>>(false);
+            std::lock_guard<std::mutex> lock(cache_mu_);
+            music_cache_[path] = pcm;
+            decode_threads_.emplace_back([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
+                if (!decode(raw.data(), raw.size(), *pcm)) {
+                    pcm->samples.clear();
+                    pcm->samples16.clear();
+                }
+                pcm->ready->store(true, std::memory_order_release);
+            });
+            return pcm;
         }
         if (!ok) return nullptr;
         std::lock_guard<std::mutex> lock(cache_mu_);
@@ -253,6 +276,8 @@ private:
     GuestAddr file_factory_va_ = 0U;
     std::size_t play_count_ = 0U;
     std::mutex cache_mu_;
+    std::unordered_map<std::string, std::weak_ptr<const obs::audio::DecodedPcm>> music_cache_;
+    std::vector<std::thread> decode_threads_;
     std::unordered_map<std::string, std::shared_ptr<const obs::audio::DecodedPcm>> pcm_cache_;
 };
 

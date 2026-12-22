@@ -3,6 +3,8 @@ package org.openbros.android.launcher.ui
 import android.view.InputDevice
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -27,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -37,41 +41,52 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-/**
- * OpenBros Iron & Gold palette matching Battle Brothers' dark steel & parchment/gold aesthetic
- * and OpenWSE2's launcher design language.
- */
+/** Text and panel colours of Battle Brothers' own menus. */
 data class ObsColors(
-    val bg: Color = Color(0xFF101318),
-    val surface: Color = Color(0xFF171C24),
-    val surfaceHigh: Color = Color(0xFF202733),
-    val accent: Color = Color(0xFFD8A94B),
+    val bg: Color = Color.Black,
+    val surface: Color = Color(0x80000000),
+    val surfaceHigh: Color = Color(0xFF241910),
+    val accent: Color = Color(0xFFDDA21F),
     val accentDim: Color = Color(0xFF8C6B2A),
-    val textPrimary: Color = Color(0xFFF3EFE6),
-    val textSecondary: Color = Color(0xFFA6A9B0),
-    val danger: Color = Color(0xFFC94A4A),
-    val ok: Color = Color(0xFF5FA66E),
-    val border: Color = Color(0xFF2E3645)
+    val textPrimary: Color = Color(0xFFD7B174),
+    val textSecondary: Color = Color(0xFFBD9D71),
+    val danger: Color = Color(0xFFE5533D),
+    val ok: Color = Color(0xFF9DB35A),
+    val border: Color = Color(0xFF4A3722)
 )
 
 val LocalObsColors = compositionLocalOf { ObsColors() }
 
 @Composable
-fun OpenBrosTheme(content: @Composable () -> Unit) {
+fun OpenBrosTheme(art: GameMenuArt, content: @Composable () -> Unit) {
     val colors = remember { ObsColors() }
     val scheme = darkColorScheme(
         primary = colors.accent,
         onPrimary = Color(0xFF1A1407),
         background = colors.bg,
         onBackground = colors.textPrimary,
-        surface = colors.surface,
+        surface = colors.surfaceHigh,
         onSurface = colors.textPrimary,
-        surfaceVariant = colors.surfaceHigh,
+        surfaceVariant = Color(0xFF33241A),
         onSurfaceVariant = colors.textSecondary,
+        surfaceContainerHigh = colors.surfaceHigh,
         error = colors.danger
     )
-    CompositionLocalProvider(LocalObsColors provides colors) {
-        MaterialTheme(colorScheme = scheme, content = content)
+    val typography = remember(art.textFont, art.titleFont) {
+        val base = Typography()
+        Typography(
+            headlineSmall = base.headlineSmall.copy(fontFamily = art.titleFont),
+            titleLarge = base.titleLarge.copy(fontFamily = art.titleFont),
+            titleMedium = base.titleMedium.copy(fontFamily = art.titleFont),
+            bodyLarge = base.bodyLarge.copy(fontFamily = art.textFont),
+            bodyMedium = base.bodyMedium.copy(fontFamily = art.textFont),
+            bodySmall = base.bodySmall.copy(fontFamily = art.textFont),
+            labelLarge = base.labelLarge.copy(fontFamily = art.titleFont),
+            labelMedium = base.labelMedium.copy(fontFamily = art.textFont)
+        )
+    }
+    CompositionLocalProvider(LocalObsColors provides colors, LocalGameMenuArt provides art) {
+        MaterialTheme(colorScheme = scheme, typography = typography, content = content)
     }
 }
 
@@ -79,7 +94,7 @@ fun OpenBrosTheme(content: @Composable () -> Unit) {
  * Gold focus ring around items selected via controller D-pad or hardware keyboard
  * (ported from OpenWSE2 `WseFocus.kt`).
  */
-fun Modifier.obsFocusRing(shape: Shape = RoundedCornerShape(10.dp)): Modifier = composed {
+fun Modifier.obsFocusRing(shape: Shape = RoundedCornerShape(2.dp)): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
     val color = LocalObsColors.current.accent
     this
@@ -147,7 +162,7 @@ fun ProgressiveDisclosureCard(
 ) {
     val colors = LocalObsColors.current
     var expanded by remember { mutableStateOf(initiallyExpanded) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(2.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -168,11 +183,8 @@ fun ProgressiveDisclosureCard(
                 Text(title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
                 Text(summary, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
             }
-            Text(
-                text = if (expanded) "Hide ▲" else "Details ▼",
-                color = colors.accent,
-                style = MaterialTheme.typography.labelMedium
-            )
+            val turn by animateFloatAsState(if (expanded) 180f else 0f, tween(220), label = "arrow")
+            Text("▼", color = colors.accent, modifier = Modifier.rotate(turn))
         }
         AnimatedVisibility(visible = expanded) {
             Column(

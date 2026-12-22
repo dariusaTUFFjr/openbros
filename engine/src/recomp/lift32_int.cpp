@@ -27,8 +27,49 @@ void set_flag_if(Ctx& c, Flag f, Value* when, Value* v) {
     c.set_flag(f, c.B.CreateSelect(when, c.B.CreateTrunc(v, c.B.getInt1Ty()), c.flag(f)));
 }
 
+// `lock op [mem]` for operations without a matching atomicrmw flag story (neg, adc, sbb): replaces
+// the operand with `next(old)` in a compare-exchange loop and returns the old value.
+template <typename Next>
+Value* locked_update(Ctx& c, const DInsn32& d, Next next) {
+    auto& B = c.B;
+    Value* p = c.host_ptr(c.address(d, d.ops[0]));
+    llvm::Type* t = c.ity(d.ops[0].size);
+    llvm::LoadInst* first = B.CreateLoad(t, p);
+    first->setAlignment(llvm::Align(1));
+    llvm::BasicBlock* from = B.GetInsertBlock();
+    llvm::BasicBlock* loop = llvm::BasicBlock::Create(c.C, "lock_loop", c.F);
+    llvm::BasicBlock* done = llvm::BasicBlock::Create(c.C, "lock_done", c.F);
+    B.CreateBr(loop);
+    B.SetInsertPoint(loop);
+    llvm::PHINode* old = B.CreatePHI(t, 2);
+    old->addIncoming(first, from);
+    llvm::AtomicCmpXchgInst* x = B.CreateAtomicCmpXchg(p, old, next(old), atomic_align(d),
+                                                       llvm::AtomicOrdering::SequentiallyConsistent,
+                                                       llvm::AtomicOrdering::SequentiallyConsistent);
+    old->addIncoming(B.CreateExtractValue(x, 0), B.GetInsertBlock());
+    B.CreateCondBr(B.CreateExtractValue(x, 1), done, loop);
+    B.SetInsertPoint(done);
+    return old;
+}
+
 Lifted alu(Ctx& c, const DInsn32& d) {
     const auto mn = d.ins.mnemonic;
+    if (is_lock(d) && d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+        (mn == ZYDIS_MNEMONIC_ADC || mn == ZYDIS_MNEMONIC_SBB)) {
+        const bool add = mn == ZYDIS_MNEMONIC_ADC;
+        llvm::Type* t = c.ity(d.ops[0].size);
+        Value* src = c.B.CreateSExtOrTrunc(c.read(d, 1), t);
+        Value* carry = c.flag(CF);
+        Value* carry_wide = c.B.CreateZExt(carry, t);
+        auto next = [&](Value* v) -> Value* {
+            return add ? c.B.CreateAdd(c.B.CreateAdd(v, src), carry_wide)
+                       : c.B.CreateSub(c.B.CreateSub(v, src), carry_wide);
+        };
+        Value* old = locked_update(c, d, next);
+        if (add) c.set_add_flags(old, src, next(old), carry);
+        else c.set_sub_flags(old, src, next(old), carry);
+        return Lifted::yes;
+    }
     Value* a = c.read(d, 0);
     Value* b = c.B.CreateSExtOrTrunc(c.read(d, 1), a->getType());
     Value* cin = (mn == ZYDIS_MNEMONIC_ADC || mn == ZYDIS_MNEMONIC_SBB) ? c.flag(CF) : nullptr;
@@ -294,6 +335,23 @@ Lifted bit_test(Ctx& c, const DInsn32& d) {
     const auto mn = d.ins.mnemonic;
     const unsigned n = d.ops[0].size;
     Value* off = c.read(d, 1);
+    if (is_lock(d) && d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        // A register offset addresses the whole bit string; an immediate one stays in the operand.
+        Value* off32 = d.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                           ? c.B.CreateSExt(off, c.B.getInt32Ty())
+                           : c.B.CreateAnd(c.B.CreateZExtOrTrunc(off, c.B.getInt32Ty()), c.B.getInt32(n - 1U));
+        Value* addr = c.B.CreateAdd(c.address(d, d.ops[0]), c.B.CreateAShr(off32, 3));
+        Value* bit = c.B.CreateTrunc(c.B.CreateAnd(off32, c.B.getInt32(7)), c.B.getInt8Ty());
+        Value* m = c.B.CreateShl(c.B.getInt8(1), bit);
+        const auto op = mn == ZYDIS_MNEMONIC_BTS   ? llvm::AtomicRMWInst::Or
+                        : mn == ZYDIS_MNEMONIC_BTR ? llvm::AtomicRMWInst::And
+                                                   : llvm::AtomicRMWInst::Xor;
+        Value* old = c.B.CreateAtomicRMW(op, c.host_ptr(addr),
+                                         mn == ZYDIS_MNEMONIC_BTR ? c.B.CreateNot(m) : m, llvm::MaybeAlign(1),
+                                         llvm::AtomicOrdering::SequentiallyConsistent);
+        c.set_flag(CF, c.B.CreateTrunc(c.B.CreateLShr(old, bit), c.B.getInt1Ty()));
+        return Lifted::yes;
+    }
     if (d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && d.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
         Value* off32 = c.B.CreateSExt(off, c.B.getInt32Ty());
         Value* base = c.address(d, d.ops[0]);
@@ -554,14 +612,21 @@ Lifted lift_int(Ctx& c, const DInsn32& d) {
             return Lifted::yes;
         }
         case ZYDIS_MNEMONIC_NEG: {
-            Value* a = c.read(d, 0);
+            const bool locked = is_lock(d) && d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY;
+            Value* a = locked ? locked_update(c, d, [&](Value* v) { return B.CreateNeg(v); }) : c.read(d, 0);
             Value* zero = cint(a, 0);
             Value* r = B.CreateSub(zero, a);
             c.set_sub_flags(zero, a, r);
-            c.write(d, 0, r);
+            if (!locked) c.write(d, 0, r);
             return Lifted::yes;
         }
         case ZYDIS_MNEMONIC_NOT:
+            if (is_lock(d) && d.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                B.CreateAtomicRMW(llvm::AtomicRMWInst::Xor, c.host_ptr(c.address(d, d.ops[0])),
+                                  llvm::ConstantInt::getAllOnesValue(c.ity(d.ops[0].size)), atomic_align(d),
+                                  llvm::AtomicOrdering::SequentiallyConsistent);
+                return Lifted::yes;
+            }
             c.write(d, 0, B.CreateNot(c.read(d, 0)));
             return Lifted::yes;
         case ZYDIS_MNEMONIC_SHL:

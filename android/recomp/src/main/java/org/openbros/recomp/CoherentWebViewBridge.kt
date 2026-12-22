@@ -29,8 +29,22 @@ class CoherentWebViewBridge(
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
 ) {
+    /** Layout width of the page in CSS pixels: the width the game renders at. */
     @Volatile
-    var rightClickToggleActive: Boolean = false
+    var logicalWidth: Int = 1920
+
+    /** True while an HTML text field has the focus: key presses then belong to the page. */
+    @Volatile
+    var textFieldFocused: Boolean = false
+        private set
+
+    // Main thread only. Scripts wait here until the page has loaded all of its own scripts.
+    var pageReady: Boolean = false
+        private set
+    private val waiting = ArrayDeque<String>()
+    private var uiScale = 1f
+    private var rightClickMode = false
+    private var hoverHoldMs = 250
 
     @SuppressLint("SetJavaScriptEnabled")
     fun attach() {
@@ -66,6 +80,7 @@ class CoherentWebViewBridge(
                     mapOf("Access-Control-Allow-Origin" to "*"),
                     ByteArrayInputStream(ByteArray(0)),
                 )
+                val body = if (guessMimeType(virtualPath) == "text/html") injectBridge(bytes) else bytes
                 return WebResourceResponse(
                     guessMimeType(virtualPath),
                     if (isTextMime(virtualPath)) "UTF-8" else null,
@@ -75,13 +90,8 @@ class CoherentWebViewBridge(
                         "Access-Control-Allow-Origin" to "*",
                         "Cache-Control" to "no-store",
                     ),
-                    ByteArrayInputStream(bytes),
+                    ByteArrayInputStream(body),
                 )
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                super.onPageFinished(view, url)
-                view.evaluateJavascript(COHERENT_AND_TOUCH_BRIDGE_JS, null)
             }
         }
     }
@@ -90,55 +100,94 @@ class CoherentWebViewBridge(
     fun loadCouiUrl(couiUrl: String) {
         val cleaned = couiUrl.removePrefix("coui://").trimStart('/')
         webView.post {
+            pageReady = false
+            textFieldFocused = false
+            waiting.clear()
             webView.loadUrl("https://$VIRTUAL_HOST/$cleaned")
         }
+    }
+
+    private fun runScript(js: String) {
+        webView.post {
+            if (pageReady) webView.evaluateJavascript(js, null) else waiting.add(js)
+        }
+    }
+
+    private fun onPageReady() {
+        pageReady = true
+        applyPageSettings()
+        while (waiting.isNotEmpty()) webView.evaluateJavascript(waiting.removeFirst(), null)
+    }
+
+    private fun applyPageSettings() {
+        if (!pageReady) return // `onPageReady` applies the current values
+        val scale = String.format(Locale.US, "%.3f", uiScale)
+        webView.evaluateJavascript(
+            "window.__obsRightClickMode = $rightClickMode; window.__obsHoverMs = $hoverHoldMs;" +
+                "window.__obsTrigger('setUIScale', [$scale]);",
+            null
+        )
+    }
+
+    /** Puts the bridge in front of the page's own scripts, which call `engine` while they load. */
+    private fun injectBridge(html: ByteArray): ByteArray {
+        val text = html.toString(Charsets.UTF_8)
+        val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(text)
+        val at = head?.range?.last?.plus(1) ?: 0
+        val inject = "<meta name=\"viewport\" content=\"width=$logicalWidth\"/>" +
+            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script>"
+        return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
 
     /** Dispatches a C++ -> JS Coherent GT event (`callFromSQ`, `callFromSQNoArgs`, `preloadImage`, `setUIScale`). */
     fun triggerEvent(eventName: String, argsJsonArray: String) {
         val safeName = escapeJsString(eventName)
         val js = "window.__obsTrigger && window.__obsTrigger($safeName, $argsJsonArray);"
-        webView.post {
-            webView.evaluateJavascript(js, null)
-        }
+        runScript(js)
     }
 
     /** Resolves a pending `engine.call("callSQ", ...)` Promise back inside `ui/screens.js`. */
     fun resolveEngineCall(callId: Int, resultJson: String) {
         val js = "window.__obsResolve && window.__obsResolve($callId, $resultJson);"
-        webView.post {
-            webView.evaluateJavascript(js, null)
-        }
+        runScript(js)
     }
 
-    /** Applies Battle Brothers' built-in CSS zoom UI scaling (`ui/screens.js: setUIScale`). */
-    fun setUiScale(scale: Float) {
-        val clamped = scale.coerceIn(0.75f, 2.0f)
-        triggerEvent("setUIScale", "[${String.format(Locale.US, "%.3f", clamped)}]")
+    /** Main thread. [scale] is the game's own CSS zoom (`ui/screens.js: setUIScale`). */
+    fun setPageSettings(scale: Float, rightClickMode: Boolean, hoverHoldMs: Int) {
+        uiScale = scale.coerceIn(0.75f, 2.0f)
+        this.rightClickMode = rightClickMode
+        this.hoverHoldMs = hoverHoldMs
+        applyPageSettings()
     }
 
-    /** Updates whether single-tap synthesizes right-click (for fast equip / loot / move). */
-    fun setRightClickMode(enabled: Boolean) {
-        rightClickToggleActive = enabled
-        webView.post {
-            webView.evaluateJavascript("window.__obsRightClickMode = ${if (enabled) "true" else "false"};", null)
+    /** Asks the page whether an HTML element is at this position (0..1 of the view's size). */
+    fun hitTestUi(fx: Float, fy: Float, onResult: (hitsUi: Boolean) -> Unit) {
+        if (!pageReady) {
+            onResult(false)
+            return
         }
+        webView.evaluateJavascript("window.__obsHitTest($fx, $fy)") { raw -> onResult(raw == "true") }
     }
 
-    /** Synchronously queries whether a screen coordinate hits an interactive UI element vs empty canvas. */
-    fun hitTestUi(xPx: Float, yPx: Float, onResult: (hitsUi: Boolean) -> Unit) {
-        val js = "window.__obsHitTest ? window.__obsHitTest(${xPx}, ${yPx}) : false;"
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(raw == "true")
-            }
-        }
+    /** Gamepad cursor on the page. [type] is `move`, `down`, `up` or `wheel` ([value] = notches up). */
+    fun pointer(type: String, fx: Float, fy: Float, value: Int) {
+        if (pageReady) webView.evaluateJavascript("window.__obsPointer('$type', $fx, $fy, $value)", null)
     }
 
     private inner class JsBridge {
         @JavascriptInterface
         fun call(callId: Int, name: String, argsJson: String) {
             onEngineCall(callId, name, argsJson)
+        }
+
+        @JavascriptInterface
+        fun pageReady() {
+            webView.post { onPageReady() }
+        }
+
+        @JavascriptInterface
+        fun textFocus(focused: Boolean) {
+            textFieldFocused = focused
         }
     }
 
@@ -202,32 +251,37 @@ class CoherentWebViewBridge(
             return sb.toString()
         }
 
-        // Injected into `ui/main.html` to attach `window.engine` to `OpenBrosNative` and bridge
-        // mobile touch gestures to Battle Brothers' jQuery 2.1.4 + jquery.event.drag + aciScrollBar.
+        // Runs before every script of `ui/main.html`. Connects `window.engine` to `OpenBrosNative` and
+        // turns touches into the mouse events that the game's jQuery UI listens for.
         private const val COHERENT_AND_TOUCH_BRIDGE_JS = """
             (function() {
                 if (window.__obsBridgeInstalled) return;
                 window.__obsBridgeInstalled = true;
                 window.__obsRightClickMode = false;
+                window.__obsHoverMs = 250;
                 var nextCallId = 1;
                 var pendingCalls = {};
 
-                // 1. Attach Coherent GT `window.engine` calls directly to Android JNI.
-                if (window.engine) {
-                    window.engine.isAttached = true;
-                    window.engine.IsAttached = true;
-                    window.engine.call = function(name) {
-                        var args = Array.prototype.slice.call(arguments, 1);
-                        var id = nextCallId++;
-                        var promise = new Promise(function(resolve) {
-                            pendingCalls[id] = resolve;
-                        });
-                        if (window.OpenBrosNative) {
+                // 1. `ui/coherent.js` assigns `window.engine`: connect it at that moment, so that the
+                // calls the page makes while it loads already reach the game.
+                var engine;
+                Object.defineProperty(window, 'engine', {
+                    configurable: true,
+                    get: function() { return engine; },
+                    set: function(value) {
+                        engine = value;
+                        if (!engine) return;
+                        engine.isAttached = true;
+                        engine.IsAttached = true;
+                        engine.call = function(name) {
+                            var args = Array.prototype.slice.call(arguments, 1);
+                            var id = nextCallId++;
+                            var promise = new Promise(function(resolve) { pendingCalls[id] = resolve; });
                             window.OpenBrosNative.call(id, String(name), JSON.stringify(args));
-                        }
-                        return promise;
-                    };
-                }
+                            return promise;
+                        };
+                    }
+                });
                 window.__obsResolve = function(id, value) {
                     var fn = pendingCalls[id];
                     if (fn) {
@@ -236,109 +290,157 @@ class CoherentWebViewBridge(
                     }
                 };
                 window.__obsTrigger = function(name, args) {
-                    if (!window.engine || !window.engine.trigger) return;
-                    var list = Array.isArray(args) ? [name].concat(args) : [name];
-                    window.engine.trigger.apply(window.engine, list);
+                    if (!engine || !engine.trigger) return;
+                    engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
+                };
+                // Installed before jQuery's own handler: the page's scripts have run, `ready` has not.
+                document.addEventListener('DOMContentLoaded', function() { window.OpenBrosNative.pageReady(); });
+
+                function isTextField(el) {
+                    return !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable ||
+                        (el.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|range)$/i.test(el.type)));
+                }
+                document.addEventListener('focusin', function(e) { window.OpenBrosNative.textFocus(isTextField(e.target)); });
+                document.addEventListener('focusout', function() { window.OpenBrosNative.textFocus(false); });
+
+                // 2. `elementFromPoint` skips `pointer-events: none`, which the game's CSS sets on its
+                // see-through containers.
+                window.__obsHitTest = function(fx, fy) {
+                    var el = document.elementFromPoint(fx * window.innerWidth, fy * window.innerHeight);
+                    return !!el && el !== document.body && el !== document.documentElement &&
+                        !el.classList.contains('root-screen');
                 };
 
-                // 2. DOM hit-test: returns true when (x, y) lies on a visible, non-root UI element.
-                window.__obsHitTest = function(x, y) {
-                    var el = document.elementFromPoint(x, y);
-                    if (!el || el === document.body || el === document.documentElement) return false;
-                    var style = window.getComputedStyle(el);
-                    if (style.pointerEvents === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-                        return false;
-                    }
-                    return !el.classList.contains('root-screen');
-                };
-
-                // 3. Touch -> Mouse / Drag / Long-Press Tooltip / 2-Finger Right-Click / aciScrollBar Wheel
-                function fireMouse(target, type, x, y, button) {
+                // 3. Mouse events
+                var hovered = null;
+                function fireMouse(target, type, x, y, button, related) {
                     if (!target) return;
-                    var ev = new MouseEvent(type, {
+                    var held = type === 'mousedown' || (type === 'mousemove' && pressed);
+                    target.dispatchEvent(new MouseEvent(type, {
                         bubbles: true, cancelable: true, view: window,
                         clientX: x, clientY: y, screenX: x, screenY: y,
-                        button: button || 0, buttons: type === 'mouseup' ? 0 : (button === 2 ? 2 : 1)
-                    });
-                    target.dispatchEvent(ev);
+                        button: button || 0, buttons: held ? (button === 2 ? 2 : 1) : 0,
+                        relatedTarget: related || null
+                    }));
+                }
+                // jQuery derives mouseenter and mouseleave from these two events.
+                function hover(el, x, y) {
+                    if (el === hovered) return;
+                    var old = hovered;
+                    hovered = el;
+                    if (old && old.isConnected) fireMouse(old, 'mouseout', x, y, 0, el);
+                    if (el) fireMouse(el, 'mouseover', x, y, 0, old);
+                }
+                function wheel(el, x, y, notches) {
+                    if (!el) return;
+                    // The event name that the game's `jquery.mousewheel.js` listens for.
+                    var ev = new MouseEvent('mousewheel', { bubbles: true, cancelable: true, clientX: x, clientY: y });
+                    Object.defineProperty(ev, 'wheelDelta', { value: notches * 120 });
+                    Object.defineProperty(ev, 'wheelDeltaY', { value: notches * 120 });
+                    el.dispatchEvent(ev);
                 }
 
-                var longPressTimer = null;
-                var longPressFired = false;
-                var startX = 0, startY = 0, lastY = 0;
-                var activeTarget = null;
-                var isDragging = false;
+                var pressed = false;
+                var pressTarget = null;
+                function press(el, x, y, button) {
+                    pressed = true;
+                    pressTarget = el;
+                    fireMouse(el, 'mousedown', x, y, button);
+                    if (button !== 2) {
+                        // Synthetic events do not move the focus.
+                        if (isTextField(el)) el.focus();
+                        else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+                    }
+                }
+                function release(el, x, y, button, click) {
+                    pressed = false;
+                    fireMouse(el || pressTarget, 'mouseup', x, y, button);
+                    if (click && pressTarget && pressTarget.isConnected) {
+                        if (button === 2) fireMouse(pressTarget, 'contextmenu', x, y, 2);
+                        else pressTarget.click();
+                    }
+                    pressTarget = null;
+                }
 
+                // 4. Gamepad cursor
+                window.__obsPointer = function(type, fx, fy, value) {
+                    var x = fx * window.innerWidth, y = fy * window.innerHeight;
+                    var el = document.elementFromPoint(x, y);
+                    if (type === 'wheel') { wheel(el, x, y, value); return; }
+                    hover(el, x, y);
+                    if (type === 'move') fireMouse(el, 'mousemove', x, y, 0);
+                    else if (type === 'down') press(el, x, y, value);
+                    else release(el, x, y, value, el === pressTarget);
+                };
+
+                // 5. Touch: tap = click, hold = tooltip, two fingers = right click, swipe on a list = scroll.
+                // `preventDefault` stops the browser from sending its own second set of mouse events.
+                var timer = null, held = false, moved = false, active = false, button = 0;
+                var startX = 0, startY = 0, lastY = 0, scroller = null, scrollRest = 0;
+
+                function end(x, y, click) {
+                    clearTimeout(timer);
+                    if (!active) return;
+                    active = false;
+                    if (scroller) scroller = null;
+                    if (pressed) release(document.elementFromPoint(x, y), x, y, button, click);
+                    hover(null, x, y);
+                }
                 document.addEventListener('touchstart', function(e) {
-                    if (e.touches.length === 2) {
-                        // 2-finger tap = instant right-click (equip/loot/sell/move).
-                        clearTimeout(longPressTimer);
-                        var t = e.touches[0];
-                        var el = document.elementFromPoint(t.clientX, t.clientY);
-                        fireMouse(el, 'mousedown', t.clientX, t.clientY, 2);
-                        fireMouse(el, 'mouseup', t.clientX, t.clientY, 2);
-                        fireMouse(el, 'contextmenu', t.clientX, t.clientY, 2);
+                    e.preventDefault();
+                    var t = e.touches[0], x = t.clientX, y = t.clientY;
+                    if (e.touches.length === 2 && active && !moved) {
+                        var el = pressTarget;
+                        end(x, y, false);
+                        press(el, x, y, 2);
+                        release(el, x, y, 2, true);
                         return;
                     }
                     if (e.touches.length !== 1) return;
-                    var t = e.touches[0];
-                    startX = t.clientX; startY = t.clientY; lastY = t.clientY;
-                    longPressFired = false;
-                    isDragging = false;
-                    activeTarget = document.elementFromPoint(t.clientX, t.clientY);
-                    var btn = window.__obsRightClickMode ? 2 : 0;
-                    fireMouse(activeTarget, 'mouseover', t.clientX, t.clientY, 0);
-                    fireMouse(activeTarget, 'mousemove', t.clientX, t.clientY, 0);
-
-                    // 250ms long-press triggers hover tooltip without clicking.
-                    clearTimeout(longPressTimer);
-                    longPressTimer = setTimeout(function() {
-                        if (!isDragging && activeTarget) {
-                            longPressFired = true;
-                            fireMouse(activeTarget, 'mouseenter', startX, startY, 0);
-                            fireMouse(activeTarget, 'mousemove', startX, startY, 0);
-                        }
-                    }, 250);
-
-                    fireMouse(activeTarget, 'mousedown', t.clientX, t.clientY, btn);
-                }, { passive: true });
+                    active = true; held = false; moved = false;
+                    startX = x; startY = lastY = y; scrollRest = 0;
+                    button = window.__obsRightClickMode ? 2 : 0;
+                    var target = document.elementFromPoint(x, y);
+                    hover(target, x, y);
+                    fireMouse(target, 'mousemove', x, y, 0);
+                    press(target, x, y, button);
+                    timer = setTimeout(function() { held = true; }, window.__obsHoverMs);
+                }, { passive: false });
 
                 document.addEventListener('touchmove', function(e) {
-                    if (e.touches.length !== 1 || !activeTarget) return;
-                    var t = e.touches[0];
-                    var dx = t.clientX - startX;
-                    var dy = t.clientY - startY;
-                    if (Math.hypot(dx, dy) > 8) {
-                        clearTimeout(longPressTimer);
-                        isDragging = true;
-                    }
-                    var stepY = lastY - t.clientY;
-                    lastY = t.clientY;
-                    // Feed aciScrollBar containers with synthetic wheel events on vertical swipe.
-                    if (isDragging && Math.abs(stepY) > 1 && activeTarget.closest('.aciScrollBar, .scroll-container, .list-container')) {
-                        activeTarget.dispatchEvent(new WheelEvent('wheel', {
-                            bubbles: true, cancelable: true, deltaY: stepY * 2.5,
-                            clientX: t.clientX, clientY: t.clientY
-                        }));
-                    }
-                    fireMouse(activeTarget, 'mousemove', t.clientX, t.clientY, window.__obsRightClickMode ? 2 : 0);
-                }, { passive: true });
-
-                document.addEventListener('touchend', function(e) {
-                    clearTimeout(longPressTimer);
-                    if (!activeTarget) return;
-                    var t = e.changedTouches[0];
-                    var btn = window.__obsRightClickMode ? 2 : 0;
-                    fireMouse(activeTarget, 'mouseup', t.clientX, t.clientY, btn);
-                    if (!longPressFired && !isDragging) {
-                        if (btn === 2) {
-                            fireMouse(activeTarget, 'contextmenu', t.clientX, t.clientY, 2);
-                        } else {
-                            fireMouse(activeTarget, 'click', t.clientX, t.clientY, 0);
+                    e.preventDefault();
+                    if (!active || e.touches.length !== 1) return;
+                    var t = e.touches[0], x = t.clientX, y = t.clientY;
+                    if (!moved && Math.hypot(x - startX, y - startY) > 8) {
+                        moved = true;
+                        clearTimeout(timer);
+                        // A vertical swipe scrolls a list, unless it starts on something to drag.
+                        if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
+                            !pressTarget.closest('[draggable], .ui-control.item, .aciScrollBar') ) {
+                            scroller = pressTarget.closest('.scroll-container, .list-container, .ui-control.list');
+                            if (scroller) release(pressTarget, x, y, button, false);
                         }
                     }
-                    activeTarget = null;
-                }, { passive: true });
+                    if (scroller) {
+                        scrollRest += (y - lastY) / 30;
+                        lastY = y;
+                        var notches = scrollRest > 0 ? Math.floor(scrollRest) : Math.ceil(scrollRest);
+                        scrollRest -= notches;
+                        if (notches) wheel(scroller, x, y, notches);
+                        return;
+                    }
+                    lastY = y;
+                    var el = document.elementFromPoint(x, y);
+                    hover(el, x, y);
+                    fireMouse(el || pressTarget, 'mousemove', x, y, button);
+                }, { passive: false });
+
+                document.addEventListener('touchend', function(e) {
+                    e.preventDefault();
+                    var t = e.changedTouches[0];
+                    if (e.touches.length === 0) end(t.clientX, t.clientY, !held && !moved);
+                }, { passive: false });
+                document.addEventListener('touchcancel', function() { end(startX, startY, false); });
             })();
         """
     }

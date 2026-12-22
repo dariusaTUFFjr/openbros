@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,9 +24,16 @@ struct DecodedPcm {
     std::uint32_t sample_rate = 48000U;
     std::uint16_t channels = 2U;
     std::vector<float> samples;  // Interleaved float32 in [-1.0, 1.0]
+    std::vector<std::int16_t> samples16;  // Used instead of `samples` for music: half the memory
+    // Set while a background thread still fills this buffer: voices wait silently until it is true.
+    std::shared_ptr<std::atomic<bool>> ready;
 
+    [[nodiscard]] bool is_ready() const noexcept { return !ready || ready->load(std::memory_order_acquire); }
     [[nodiscard]] std::size_t frame_count() const noexcept {
-        return channels != 0U ? (samples.size() / channels) : 0U;
+        return channels != 0U ? ((samples16.empty() ? samples.size() : samples16.size()) / channels) : 0U;
+    }
+    [[nodiscard]] float at(std::size_t i) const noexcept {
+        return samples16.empty() ? samples[i] : static_cast<float>(samples16[i]) / 32768.0f;
     }
 };
 
@@ -134,18 +142,28 @@ public:
         return master_volume_;
     }
 
+    // The launcher's volume setting, applied on top of the volume the game sets.
+    void set_output_gain(float gain) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        output_gain_ = std::clamp(gain, 0.0f, 1.0f);
+    }
+
     // Starts playback of a decoded PCM buffer. Returns a non-zero voice ID, or 0 if empty.
     std::uint32_t play(std::shared_ptr<const DecodedPcm> pcm, float volume = 1.0f,
                        float pan = 0.0f, bool loop = false, bool start_paused = false,
                        float pitch = 1.0f) {
-        if (!pcm || pcm->frame_count() == 0U) return 0U;
+        if (!pcm || (pcm->is_ready() && pcm->frame_count() == 0U)) return 0U;
         std::lock_guard<std::mutex> lock(mu_);
         // Evict finished voice or oldest voice if full.
         Voice* slot = nullptr;
         for (auto& v : voices_) {
             if (!v.active) { slot = &v; break; }
         }
-        if (slot == nullptr) slot = &voices_[0];
+        if (slot == nullptr) {  // full: drop the oldest one-shot, never looping music if avoidable
+            for (auto& v : voices_) {
+                if (slot == nullptr || (slot->loop && !v.loop) || (slot->loop == v.loop && v.id < slot->id)) slot = &v;
+            }
+        }
 
         const std::uint32_t id = next_voice_id_++;
         slot->id = id;
@@ -223,12 +241,13 @@ public:
         std::memset(out_stereo, 0, num_frames * 2U * sizeof(float));
 
         std::lock_guard<std::mutex> lock(mu_);
-        const float master = master_volume_;
+        const float master = master_volume_ * output_gain_;
         if (master <= 0.0001f) return;
 
         for (auto& v : voices_) {
             if (!v.active || v.paused || !v.pcm) continue;
             const auto& pcm = *v.pcm;
+            if (!pcm.is_ready()) continue;
             const std::size_t total_frames = pcm.frame_count();
             if (total_frames == 0U) { v.active = false; continue; }
 
@@ -254,14 +273,14 @@ public:
 
                 float l = 0.0f, r = 0.0f;
                 if (pcm.channels == 1U) {
-                    const float s = pcm.samples[idx0] + (pcm.samples[idx1] - pcm.samples[idx0]) * frac;
+                    const float s = pcm.at(idx0) + (pcm.at(idx1) - pcm.at(idx0)) * frac;
                     l = s;
                     r = s;
                 } else {
-                    const float l0 = pcm.samples[idx0 * 2U + 0U];
-                    const float r0 = pcm.samples[idx0 * 2U + 1U];
-                    const float l1 = pcm.samples[idx1 * 2U + 0U];
-                    const float r1 = pcm.samples[idx1 * 2U + 1U];
+                    const float l0 = pcm.at(idx0 * 2U + 0U);
+                    const float r0 = pcm.at(idx0 * 2U + 1U);
+                    const float l1 = pcm.at(idx1 * 2U + 0U);
+                    const float r1 = pcm.at(idx1 * 2U + 1U);
                     l = l0 + (l1 - l0) * frac;
                     r = r0 + (r1 - r0) * frac;
                 }
@@ -297,6 +316,7 @@ private:
     std::uint32_t output_rate_ = 48000U;
     mutable std::mutex mu_;
     float master_volume_ = 1.0f;
+    float output_gain_ = 1.0f;
     std::uint32_t next_voice_id_ = 1U;
     std::array<Voice, kMaxVoices> voices_{};
 };

@@ -38,6 +38,11 @@ Value* load_fp_mem(Ctx& c, const DInsn32& d, const ZydisDecodedOperand& o) {
         Value* exp_clamped = B.CreateSelect(B.CreateICmpSLT(exp_adj, B.getInt32(0)), B.getInt32(0),
                              B.CreateSelect(B.CreateICmpSGT(exp_adj, B.getInt32(2047)), B.getInt32(2047), exp_adj));
         Value* frac52 = B.CreateAnd(B.CreateLShr(mant, 11U), B.getInt64((1ULL << 52U) - 1ULL));
+        // Out of double range: infinity (or NaN, kept from the source) and zero.
+        Value* src_special = B.CreateICmpEQ(exp15, B.getInt16(0x7FFFU));
+        Value* overflow = B.CreateAnd(B.CreateNot(src_special), B.CreateICmpSGT(exp_adj, B.getInt32(2046)));
+        Value* underflow = B.CreateICmpSLT(exp_adj, B.getInt32(1));
+        frac52 = B.CreateSelect(B.CreateOr(overflow, underflow), B.getInt64(0), frac52);
         Value* bits = B.CreateOr(B.CreateShl(B.CreateZExt(sign, B.getInt64Ty()), 63U),
                       B.CreateOr(B.CreateShl(B.CreateZExt(exp_clamped, B.getInt64Ty()), 52U), frac52));
         Value* zero_bits = B.CreateShl(B.CreateZExt(sign, B.getInt64Ty()), 63U);
@@ -58,6 +63,25 @@ bool store_fp_mem(Ctx& c, const DInsn32& d, const ZydisDecodedOperand& o, Value*
         c.store(addr, B.CreateBitCast(dbl, B.getInt64Ty()));
         return true;
     }
+    if (o.size == 80U) {
+        Value* raw = B.CreateBitCast(dbl, B.getInt64Ty());
+        Value* sign = B.CreateTrunc(B.CreateShl(B.CreateLShr(raw, 63U), 15U), B.getInt16Ty());
+        Value* exp11 = B.CreateAnd(B.CreateLShr(raw, 52U), B.getInt64(0x7FFU));
+        Value* frac = B.CreateAnd(raw, B.getInt64((1ULL << 52U) - 1ULL));
+        Value* normal_m = B.CreateOr(B.CreateShl(frac, 11U), B.getInt64(1ULL << 63U));
+        Value* normal_e = B.CreateSelect(B.CreateICmpEQ(exp11, B.getInt64(0x7FFU)), B.getInt64(0x7FFFU),
+                                         B.CreateAdd(exp11, B.getInt64(16383U - 1023U)));
+        // Subnormal doubles are normal in the extended format; zero stays zero.
+        Value* lz = B.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, frac, B.getFalse());
+        Value* is_zero = B.CreateICmpEQ(frac, B.getInt64(0));
+        Value* sub_m = B.CreateShl(frac, B.CreateAnd(lz, B.getInt64(63U)));
+        Value* sub_e = B.CreateSelect(is_zero, B.getInt64(0), B.CreateSub(B.getInt64(15372U), lz));
+        Value* tiny = B.CreateICmpEQ(exp11, B.getInt64(0));
+        c.store(addr, B.CreateSelect(tiny, sub_m, normal_m));
+        c.store(B.CreateAdd(addr, B.getInt32(8U)),
+                B.CreateOr(sign, B.CreateTrunc(B.CreateSelect(tiny, sub_e, normal_e), B.getInt16Ty())));
+        return true;
+    }
     return false;
 }
 
@@ -66,10 +90,28 @@ Value* load_int_mem_as_dbl(Ctx& c, const DInsn32& d, const ZydisDecodedOperand& 
     return c.B.CreateSIToFP(raw, c.B.getDoubleTy());
 }
 
+// Rounds to an integral value using the control word's RC field (bits 11..10).
+Value* round_by_cw(Ctx& c, Value* dbl) {
+    auto& B = c.B;
+    Value* rc = B.CreateAnd(B.CreateLShr(c.fpu_cw(), 10U), B.getInt16(3U));
+    auto un = [&](llvm::Intrinsic::ID id) { return B.CreateUnaryIntrinsic(id, dbl); };
+    Value* r = un(llvm::Intrinsic::rint);  // nearest-even: the host default mode
+    r = B.CreateSelect(B.CreateICmpEQ(rc, B.getInt16(1U)), un(llvm::Intrinsic::floor), r);
+    r = B.CreateSelect(B.CreateICmpEQ(rc, B.getInt16(2U)), un(llvm::Intrinsic::ceil), r);
+    return B.CreateSelect(B.CreateICmpEQ(rc, B.getInt16(3U)), un(llvm::Intrinsic::trunc), r);
+}
+
 void store_dbl_as_int_mem(Ctx& c, const DInsn32& d, const ZydisDecodedOperand& o, Value* dbl, bool trunc) {
     auto& B = c.B;
-    Value* v = trunc ? dbl : B.CreateUnaryIntrinsic(llvm::Intrinsic::rint, dbl);
-    Value* iv = B.CreateFPToSI(v, c.ity(o.size));
+    Value* v = trunc ? B.CreateUnaryIntrinsic(llvm::Intrinsic::trunc, dbl) : round_by_cw(c, dbl);
+    // NaN and out-of-range values store the "integer indefinite" (only the sign bit set).
+    llvm::Type* dt = B.getDoubleTy();
+    const double limit = o.size == 16U ? 32768.0 : o.size == 32U ? 2147483648.0 : 9223372036854775808.0;
+    Value* fits = B.CreateAnd(B.CreateFCmpOGE(v, llvm::ConstantFP::get(dt, -limit)),
+                              B.CreateFCmpOLT(v, llvm::ConstantFP::get(dt, limit)));
+    Value* safe = B.CreateSelect(fits, v, llvm::ConstantFP::get(dt, 0.0));
+    Value* iv = B.CreateSelect(fits, B.CreateFPToSI(safe, c.ity(o.size)),
+                               llvm::ConstantInt::get(c.ity(o.size), 1ULL << (o.size - 1U)));
     c.store(c.address(d, o), iv);
 }
 
@@ -109,6 +151,7 @@ Value* fpu_const(Ctx& c, double val) { return llvm::ConstantFP::get(c.B.getDoubl
 Lifted lift_x87(Ctx& c, const DInsn32& d) {
     const auto mn = d.ins.mnemonic;
     if (d.ins.meta.category != ZYDIS_CATEGORY_X87_ALU &&
+        d.ins.meta.category != ZYDIS_CATEGORY_FCMOV &&
         d.ins.meta.isa_set != ZYDIS_ISA_SET_X87 &&
         mn != ZYDIS_MNEMONIC_FWAIT && mn != ZYDIS_MNEMONIC_FISTTP) {
         return Lifted::not_mine;
@@ -207,7 +250,7 @@ Lifted lift_x87(Ctx& c, const DInsn32& d) {
             c.fpu_set(0U, B.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, c.fpu_get(0U)));
             return Lifted::yes;
         case ZYDIS_MNEMONIC_FRNDINT:
-            c.fpu_set(0U, B.CreateUnaryIntrinsic(llvm::Intrinsic::rint, c.fpu_get(0U)));
+            c.fpu_set(0U, round_by_cw(c, c.fpu_get(0U)));
             return Lifted::yes;
         case ZYDIS_MNEMONIC_FXCH: {
             int idx = 1;

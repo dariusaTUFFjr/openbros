@@ -190,6 +190,7 @@ public:
     [[nodiscard]] bool is_committed(GuestAddr addr, std::size_t size = 1U) const noexcept {
         if (!is_initialized() || !in_usable_range(addr, size)) return false;
         const std::uint64_t end = static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(size);
+        std::lock_guard<std::mutex> lock(mu_);
         for (const auto& kv : committed_) {
             const std::uint64_t r_start = static_cast<std::uint64_t>(kv.first);
             const std::uint64_t r_end = r_start + static_cast<std::uint64_t>(kv.second);

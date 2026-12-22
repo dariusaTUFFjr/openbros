@@ -169,7 +169,24 @@ void test_pe32_parser_and_drm_guard() {
         obs::recomp::Pe32Image img;
         CHECK(obs::recomp::parse_pe32(encrypted.data(), encrypted.size(), img, &err));
         CHECK(!obs::recomp::validate_unencrypted_pe32(encrypted.data(), encrypted.size(), img, &err));
+
         CHECK(err.find("Encrypted") != std::string::npos);
+
+        // An entry point outside `.text` is how wrapped executables start.
+        auto wrapped = make_synthetic_pe32(false, false);
+        put32(wrapped, 0x98U + 16U, 0x2000U);
+        obs::recomp::Pe32Image wimg;
+        CHECK(!obs::recomp::parse_pe32(wrapped.data(), wrapped.size(), wimg, &err) ||
+              !obs::recomp::validate_unencrypted_pe32(wrapped.data(), wrapped.size(), wimg, &err));
+
+        // A relocation directory whose end wraps around 32 bits must be refused, not read.
+        auto wrap = make_synthetic_pe32(false, false);
+        put32(wrap, 0x98U + 96U + 5U * 8U, 0xFFFFFFF0U);
+        put32(wrap, 0x98U + 96U + 5U * 8U + 4U, 0x20U);
+        obs::recomp::Pe32Image rimg;
+        std::vector<std::uint8_t> rmapped;
+        CHECK(!obs::recomp::parse_pe32(wrap.data(), wrap.size(), rimg, &err) ||
+              !obs::recomp::map_pe32_image(wrap.data(), wrap.size(), rimg, 0x00500000U, rmapped, &err));
     }
 }
 

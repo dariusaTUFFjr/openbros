@@ -33,6 +33,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "obs/recomp/cpu_state.h"
@@ -203,6 +204,21 @@ public:
         if (vtbl == 0U) return "null";
         const GuestAddr invoke_fn = arena_.read<std::uint32_t>(vtbl + 0x04U);
 
+        // A handler may trigger events or be called while an event is being built: keep that state.
+        struct Saved {
+            std::vector<ParsedJsonArg> args;
+            std::size_t index;
+            bool capturing;
+            std::string result;
+            decltype(binder_stack_) stack;
+            std::string json;
+            std::string event;
+            std::vector<GuestAddr> temps;
+        };
+        Saved saved{std::move(active_call_args_), active_arg_index_,        capturing_call_result_,
+                    std::move(call_result_json_), std::move(binder_stack_), binder_json_,
+                    pending_event_name_,          std::move(temp_arg_allocs_)};
+        temp_arg_allocs_.clear();
         active_call_args_ = parse_json_args(args_json);
         active_arg_index_ = 0U;
         capturing_call_result_ = true;
@@ -213,12 +229,17 @@ public:
         const GuestAddr ab_va = ensure_arguments_binder();
         (void)invoke_guest_thiscall(caller, h_va, invoke_fn, {ab_va});
 
-        capturing_call_result_ = false;
-        binder_stack_.clear();
-        active_call_args_.clear();
         for (const GuestAddr tmp : temp_arg_allocs_) heap_.free(tmp);
-        temp_arg_allocs_.clear();
-        return call_result_json_.empty() ? "null" : call_result_json_;
+        std::string result = call_result_json_.empty() ? "null" : std::move(call_result_json_);
+        active_call_args_ = std::move(saved.args);
+        active_arg_index_ = saved.index;
+        capturing_call_result_ = saved.capturing;
+        call_result_json_ = std::move(saved.result);
+        binder_stack_ = std::move(saved.stack);
+        binder_json_ = std::move(saved.json);
+        pending_event_name_ = std::move(saved.event);
+        temp_arg_allocs_ = std::move(saved.temps);
+        return result;
     }
 
     // When true (headless/smoke mode without a JS engine), automatically invokes the bound
@@ -414,7 +435,10 @@ private:
         arena_.write<std::uint32_t>(sub.gpr[4], 0x0040DEADU);
         sub.gpr[1] = this_va;  // ECX = this
         sub.eip = fn_va;
-        rt_.hooks()->dispatch(&sub, fn_va);
+        if (!rt_.run_guest(sub, fn_va, 0x0040DEADU)) {
+            Runtime::adopt_transfer(caller, sub);
+            return false;
+        }
         return true;
     }
 
@@ -510,6 +534,7 @@ private:
                 batch.swap(pending_js_calls_);
             }
             for (const auto& call : batch) {
+                if (s.unwind_esp != 0U) break;
                 const std::string res = dispatch_js_call(s, call.name, call.args_json);
                 if (on_resolve_call) on_resolve_call(call.call_id, res);
             }
@@ -615,6 +640,8 @@ private:
     }
 
     void emit_event(const std::string& name, const std::string& json_args) {
+        // Diagnostic history only: bounded, a campaign triggers events for hours.
+        if (triggered_events_.size() >= 256U) triggered_events_.erase(triggered_events_.begin(), triggered_events_.begin() + 128);
         triggered_events_.push_back({name, json_args});
         if (on_trigger_event) on_trigger_event(name, json_args);
     }
@@ -667,7 +694,12 @@ private:
         };
         // Binder +0x74 (slot 29 — verified at 0x56bf4d): BeginEvent(const char* name, unsigned argCount)
         slots[0x74U] = [this](CpuState& s, GuestArena&) {
+            // An event triggered from inside a call handler must not end up in the call's result, nor
+            // in another event that is still being built.
+            event_outer_.push_back({capturing_call_result_, std::move(binder_stack_), std::move(binder_json_),
+                                    std::move(pending_event_name_)});
             pending_event_name_ = arena_.read_cstr(rt_.stack_arg32(s, 0U));
+            capturing_call_result_ = false;
             binder_json_ = "[";
             binder_stack_.clear();
             binder_stack_.push_back({ContainerKind::event_root, 0U, false});
@@ -681,10 +713,17 @@ private:
             }
             binder_json_.push_back(']');
             binder_stack_.clear();
-            if (!pending_event_name_.empty()) {
-                emit_event(pending_event_name_, binder_json_);
-                pending_event_name_.clear();
+            const std::string name = std::move(pending_event_name_);
+            const std::string json = std::move(binder_json_);
+            pending_event_name_.clear();
+            if (!event_outer_.empty()) {
+                capturing_call_result_ = event_outer_.back().capturing;
+                binder_stack_ = std::move(event_outer_.back().stack);
+                binder_json_ = std::move(event_outer_.back().json);
+                pending_event_name_ = std::move(event_outer_.back().name);
+                event_outer_.pop_back();
             }
+            if (!name.empty()) emit_event(name, json);
             rt_.return_from_import(s, 0U);
         };
         // Binder +0x94 (slot 37 — verified at 0x56b83b): BindNull()
@@ -771,6 +810,13 @@ private:
     bool capturing_call_result_ = false;
     std::string call_result_json_;
     std::vector<ContainerFrame> binder_stack_;
+    struct OuterEvent {
+        bool capturing;
+        std::vector<ContainerFrame> stack;
+        std::string json;
+        std::string name;
+    };
+    std::vector<OuterEvent> event_outer_;
     std::vector<ParsedJsonArg> active_call_args_;
     std::uint32_t active_arg_index_ = 0U;
     std::vector<GuestAddr> temp_arg_allocs_;

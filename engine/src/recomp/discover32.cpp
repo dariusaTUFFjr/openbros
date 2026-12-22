@@ -291,7 +291,8 @@ std::pair<std::uint32_t, std::uint32_t> text_range32(const Pe32Image& img, std::
 }
 
 std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, const Pe32Image& img,
-                                                   std::uint32_t loaded_base) {
+                                                   std::uint32_t loaded_base,
+                                                   std::set<std::uint32_t>* interior) {
     std::set<std::uint32_t> entries;
     auto add_seed = [&](std::uint32_t va) {
         if (view.in_text(va)) {
@@ -323,6 +324,7 @@ std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, cons
     Discoverer32 disc(view);
     std::set<std::uint32_t> scanned;
     std::set<std::uint32_t> known_insns;
+    std::set<std::uint32_t> table_targets;  // switch cases: their addresses are only used by the table
     std::vector<std::pair<std::uint32_t, std::uint32_t>> data_ranges;  // inline jump tables in .text
 
     auto expand_queue = [&](std::deque<std::uint32_t>& q) {
@@ -335,6 +337,7 @@ std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, cons
                 known_insns.insert(iva);
             }
             for (const auto& jt : fn.jump_tables) {
+                table_targets.insert(jt.targets.begin(), jt.targets.end());
                 if (jt.table_va != 0U && !jt.targets.empty()) {
                     data_ranges.emplace_back(
                         jt.table_va,
@@ -411,6 +414,16 @@ std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, cons
         entries.insert(va);
         queue.push_back(va);
         expand_queue(queue);
+    }
+    if (interior != nullptr) {
+        interior->clear();
+        for (const std::uint32_t rel_rva : img.reloc_text_targets) {
+            const std::uint32_t va = loaded_base + rel_rva;
+            if (known_insns.count(va) != 0U && entries.count(va) == 0U && table_targets.count(va) == 0U &&
+                !in_data_range(va)) {
+                interior->insert(va);
+            }
+        }
     }
     return entries;
 }

@@ -60,23 +60,31 @@ object OpenBrosNative {
 
     // --- Downcalls from Kotlin -> C++ (`libopenbros_jni.so`) ---
 
+    /** Starts a session and returns its number, or 0. */
     @JvmStatic
-    external fun nativeInitSurface(
+    external fun nativeStartSession(
         surface: Surface,
         width: Int,
         height: Int,
-        uiScale: Float,
         fpsCap: Int,
         installDir: String,
         userDocsDir: String,
-        recompCacheDir: String
-    ): Boolean
+        recompCacheDir: String,
+        backupSaves: Boolean
+    ): Int
+
+    /** Ends that session and waits for it. Can take seconds: do not call on the main thread. */
+    @JvmStatic
+    external fun nativeStopSession(session: Int)
 
     @JvmStatic
-    external fun nativeResizeSurface(width: Int, height: Int)
+    external fun nativeSurfaceChanged(surface: Surface, width: Int, height: Int)
 
     @JvmStatic
-    external fun nativeDestroySurface()
+    external fun nativeSurfaceDestroyed()
+
+    @JvmStatic
+    external fun nativeLogicalWidth(width: Int, height: Int): Int
 
     @JvmStatic
     external fun nativeReadCouiAsset(virtualPath: String): ByteArray?

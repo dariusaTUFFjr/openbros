@@ -66,6 +66,7 @@ struct LoadedPe {
     std::uint32_t base = 0U;
     obs::recomp::Pe32Image img;
     std::vector<std::uint8_t> mapped;
+    std::uint64_t content_hash = 0U;
     std::set<std::uint32_t> entries;
     std::unordered_map<std::string, std::uint32_t> exports_by_name;
     std::unordered_map<std::uint32_t, std::uint32_t> exports_by_ord;
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: commit %s: %s\n", full.c_str(), err.c_str());
             return 1;
         }
+        lp.content_hash = obs::recomp::content_hash64(raw.data(), raw.size());
         std::memcpy(arena.guest_ptr(lp.base), lp.mapped.data(), lp.mapped.size());
         if (lp.img.dirs[9].rva != 0U) {
             std::vector<obs::recomp::GuestAddr> tls_cbs;
@@ -305,13 +307,7 @@ int main(int argc, char** argv) {
                 if (target_va != 0U) {
                     arena.write<std::uint32_t>(slot_va, target_va);
                     rt.register_import(slot_va, [&rt, target_va](obs::recomp::CpuState& s, obs::recomp::GuestArena&) {
-                        if (obs::recomp::GuestFn fn = rt.find(target_va)) {
-                            s.eip = target_va;
-                            fn(&s);
-                        } else {
-                            std::fprintf(stderr, "missing cross-DLL target 0x%08x\n", target_va);
-                            std::abort();
-                        }
+                        rt.hooks()->dispatch(&s, target_va);
                     }, /*patch_iat=*/false);
                     ++bound_cross;
                     continue;
@@ -353,6 +349,23 @@ int main(int argc, char** argv) {
     for (auto& lp : pes) {
         const std::string done_marker =
             cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + ".done";
+        // What the cached modules were built from. Modules with any other key are rebuilt.
+        const std::string batch_prefix = "batch_" + lp.tag + "_O" + std::to_string(opt_level);
+        const std::string key_path = cache_dir + "/" + batch_prefix + ".buildkey";
+        const std::string key = std::to_string(lp.content_hash) + " abi" +
+                                std::to_string(obs::recomp::kTranslationAbi) + " translator" +
+                                std::to_string(obs::recomp::kTranslatorVersion) + (target_arm64 ? " arm64" : " host");
+        std::string cached_key;
+        if (std::ifstream kf(key_path); kf) std::getline(kf, cached_key);
+        if (cached_key != key) {
+            for (const auto& e : std::filesystem::directory_iterator(cache_dir)) {
+                const std::string n = e.path().filename().string();
+                if (n == batch_prefix + ".done" || (n.rfind(batch_prefix + "_", 0) == 0 && e.path().extension() == ".so")) {
+                    std::filesystem::remove(e.path());
+                }
+            }
+            std::ofstream(key_path) << key << "\n";
+        }
         if (std::filesystem::exists(done_marker)) {
             if (emit_only) {
                 std::printf("[cache] %s: already emitted (%s)\n", lp.tag.c_str(), done_marker.c_str());
@@ -363,10 +376,7 @@ int main(int argc, char** argv) {
                 const std::string so_path =
                     cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + "_" + std::to_string(bi) + ".so";
                 if (!std::filesystem::exists(so_path)) break;
-                if (emit_only) {
-                continue;
-            }
-            auto lc = std::make_unique<obs::recomp::LoadedCode>();
+                auto lc = std::make_unique<obs::recomp::LoadedCode>();
                 if (!lc->load_file(so_path, &err)) {
                     std::fprintf(stderr, "ERROR: dlopen %s: %s\n", so_path.c_str(), err.c_str());
                     return 4;
@@ -384,15 +394,19 @@ int main(int argc, char** argv) {
         }
         auto [tlo, thi] = obs::recomp::text_range32(lp.img, lp.base);
         obs::recomp::ImageView32 view(lp.mapped.data(), lp.base, lp.mapped.size(), tlo, thi);
-        lp.entries = obs::recomp::collect_function_entries32(view, lp.img, lp.base);
+        std::set<std::uint32_t> interior;
+        lp.entries = obs::recomp::collect_function_entries32(view, lp.img, lp.base, &interior);
         std::vector<std::uint32_t> entry_vec(lp.entries.begin(), lp.entries.end());
+        entry_vec.insert(entry_vec.end(), interior.begin(), interior.end());
+        std::sort(entry_vec.begin(), entry_vec.end());
         const std::size_t num_batches = (entry_vec.size() + kBatchSize - 1U) / kBatchSize;
-        std::printf("[compile] %s: %zu functions in %zu batch(es) (opt=O%d)\n",
-                    lp.tag.c_str(), entry_vec.size(), num_batches, opt_level);
+        std::printf("[compile] %s: %zu functions (%zu address-taken inside others) in %zu batch(es) (opt=O%d)\n",
+                    lp.tag.c_str(), entry_vec.size(), interior.size(), num_batches, opt_level);
         std::fflush(stdout);
 
         obs::recomp::ImageInfo32 info{};
         info.base = lp.base;
+        info.content_hash = lp.content_hash;
         info.iat_begin = lp.base + lp.img.dirs[12].rva;
         info.iat_end = info.iat_begin + lp.img.dirs[12].size;
         info.fast_nan = true;
@@ -407,6 +421,7 @@ int main(int argc, char** argv) {
                 std::vector<std::uint32_t> slice(entry_vec.begin() + static_cast<std::ptrdiff_t>(b0),
                                                  entry_vec.begin() + static_cast<std::ptrdiff_t>(b1));
                 obs::recomp::Pe32Translator tr(info);
+                tr.set_batch(static_cast<std::uint32_t>(bi), static_cast<std::uint32_t>(num_batches));
                 tr.declare(slice);
                 for (const std::uint32_t va : slice) {
                     const auto fn = disc.discover(va, lp.entries);
@@ -420,10 +435,12 @@ int main(int argc, char** argv) {
                 const std::string obj_path = so_path + ".o";
                 if (!write_file(obj_path, obj)) return 4;
                 std::string link_log;
-                if (!obs::recomp::link_shared_object({obj_path}, so_path, &link_log)) {
+                const std::string tmp_so = so_path + ".tmp";  // an interrupted run must not leave half a module
+                if (!obs::recomp::link_shared_object({obj_path}, tmp_so, &link_log)) {
                     std::fprintf(stderr, "ERROR: lld %s batch %zu: %s\n", lp.tag.c_str(), bi, link_log.c_str());
                     return 4;
                 }
+                std::filesystem::rename(tmp_so, so_path);
                 std::filesystem::remove(obj_path);
             }
             if (emit_only) {
@@ -507,14 +524,12 @@ int main(int argc, char** argv) {
     };
 
     auto call_stdcall3 = [&](std::uint32_t fn_va, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
-        obs::recomp::GuestFn fn = rt.find(fn_va);
-        if (fn == nullptr) return;
+        if (rt.find(fn_va) == nullptr) return;
         cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a2);
         cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a1);
         cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a0);
         cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
-        cpu.eip = fn_va;
-        fn(&cpu);
+        (void)rt.run_guest(cpu, fn_va, 0x0040DEADU);
     };
 
     if (setjmp(stop_jmp) == 0) {
@@ -531,8 +546,7 @@ int main(int argc, char** argv) {
         cpu.gpr[4] -= 4U;
         arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
         const std::uint32_t ep = pes[0].base + pes[0].img.entry_rva;
-        cpu.eip = ep;
-        rt.find(ep)(&cpu);
+        (void)rt.run_guest(cpu, ep, 0x0040DEADU);
     } else {
         std::printf("[boot] STOP: %s\n", stop_reason.c_str());
     }

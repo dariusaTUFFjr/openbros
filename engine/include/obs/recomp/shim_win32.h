@@ -60,28 +60,41 @@ public:
     }
 
     ~Win32Shim() {
-        shutting_down_.store(true);
-        {
-            std::lock_guard<std::mutex> lock(sync_mu_);
-            for (auto& [_, ev] : events_) {
-                std::lock_guard<std::mutex> el(ev->mu);
-                ev->signaled = true;
-                ev->cv.notify_all();
-            }
-        }
-        for (auto& t : worker_threads_) {
-            if (t.joinable()) t.detach();
-        }
+        stop_and_join();
         for (auto& [_, f] : open_files_) {
             if (f.fp != nullptr) std::fclose(f.fp);
+        }
+    }
+
+    // Wakes every guest thread blocked in a wait, so that it notices `Runtime::stopping()`.
+    void wake_all() {
+        shutting_down_.store(true);
+        std::lock_guard<std::mutex> lock(sync_mu_);
+        for (auto& [_, ev] : events_) {
+            std::lock_guard<std::mutex> el(ev->mu);
+            ev->cv.notify_all();
+        }
+    }
+
+    // Ends all guest worker threads. They run translated code on arena memory, so this must finish
+    // before the arena, the shims or the code modules go away.
+    void stop_and_join() {
+        rt_.request_stop();
+        wake_all();
+        std::vector<std::thread> threads;
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            threads.swap(worker_threads_);
+        }
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
         }
     }
 
     // Spawns a real host `std::thread` running a 32-bit `__stdcall` guest thread proc
     // (`unsigned __stdcall proc(void* arg)`), with its own 512 KiB guest stack, TEB, and PE `.tls`.
     std::uint32_t spawn_guest_thread(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out = nullptr) {
-        obs::recomp::GuestFn fn = rt_.find(start_va);
-        if (fn == nullptr) return 0U;
+        if (rt_.find(start_va) == nullptr || rt_.stopping()) return 0U;
         const GuestAddr stack_base = arena_.alloc_region(512U * 1024U);
         if (stack_base == 0U) return 0U;
         const GuestAddr stack_top = stack_base + 512U * 1024U - 0x1000U;
@@ -95,8 +108,9 @@ public:
         done_ev->manual_reset = true;
         {
             std::lock_guard<std::mutex> lock(sync_mu_);
+            if (shutting_down_.load()) return 0U;  // `stop_and_join` has already collected the threads
             events_[h] = done_ev;
-            worker_threads_.emplace_back([this, fn, start_va, arg_va, stack_top, teb_va = tenv.teb_va, done_ev]() {
+            worker_threads_.emplace_back([this, start_va, arg_va, stack_top, teb_va = tenv.teb_va, done_ev]() {
                 CpuState tcpu{};
                 tcpu.arena_base = arena_.base_address();
                 tcpu.hooks = rt_.hooks();
@@ -104,8 +118,7 @@ public:
                 tcpu.gpr[4] = stack_top;
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], arg_va);
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], 0x0040DEADU);
-                tcpu.eip = start_va;
-                fn(&tcpu);
+                (void)rt_.run_guest(tcpu, start_va, 0x0040DEADU);
                 std::lock_guard<std::mutex> el(done_ev->mu);
                 done_ev->signaled = true;
                 done_ev->cv.notify_all();
@@ -123,6 +136,7 @@ public:
     // Optional unified input hub (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`).
     InputHub* input_hub = nullptr;
     // Optional non-destructive mod hide-list filtering disabled `data/*.zip` archives from PhysFS.
+    std::function<void(const std::string& host_path)> before_overwrite;  // a file is opened for writing
     const obs::platform::ModHideList* mod_hide_list = nullptr;
     // Track loaded module bases (`name_lower -> base_va`) for GetModuleHandleA/W & GetProcAddress.
     std::unordered_map<std::string, std::uint32_t> module_bases;
@@ -252,6 +266,13 @@ public:
             });
             return true;
         };
+        // Shims that use the file and search tables, which all guest threads share.
+        auto reg_file = [&](std::uint32_t argc, std::function<std::uint32_t(CpuState&)> fn) {
+            return reg_std(argc, [this, fn = std::move(fn)](CpuState& s) {
+                std::lock_guard<std::recursive_mutex> lock(files_mu_);
+                return fn(s);
+            });
+        };
         auto reg_void_std = [&](std::uint32_t argc, std::function<void(CpuState&)> fn) {
             rt_.register_import(slot_va, [this, argc, fn = std::move(fn), name](CpuState& s, GuestArena&) {
                 if (cfg_.trace_imports) {
@@ -331,7 +352,13 @@ public:
             });
             if (name == "Sleep") return reg_void_std(1, [this](CpuState& s) {
                 const std::uint32_t ms = rt_.stack_arg32(s, 0U);
-                if (ms > 0U && ms <= 50U) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                if (ms == 0U) std::this_thread::yield();
+                // In slices, so that a long sleep does not hold up the end of the session.
+                for (auto now = std::chrono::steady_clock::now(); now < until && !rt_.stopping();
+                     now = std::chrono::steady_clock::now()) {
+                    std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(until - now, std::chrono::milliseconds(50)));
+                }
             });
             // Real thread-safe sync primitives (`CRITICAL_SECTION`, `Event`, `WaitForSingleObject`).
             if (name == "InitializeCriticalSection" || name == "InitializeSListHead") {
@@ -339,7 +366,11 @@ public:
             }
             if (name == "EnterCriticalSection") {
                 return reg_void_std(1, [this](CpuState& s) {
-                    get_cs(rt_.stack_arg32(s, 0U))->lock();
+                    // A thread that was stopped may still own it: do not wait for that owner.
+                    const auto cs = get_cs(rt_.stack_arg32(s, 0U));
+                    while (!cs->try_lock_for(std::chrono::milliseconds(50))) {
+                        if (rt_.stopping()) return;
+                    }
                 });
             }
             if (name == "LeaveCriticalSection") {
@@ -440,8 +471,12 @@ public:
                     return 0U;
                 });
             }
-            if (name == "CloseHandle") return reg_std(1, [this](CpuState& s) {
+            if (name == "CloseHandle") return reg_file(1, [this](CpuState& s) {
                 const std::uint32_t h = rt_.stack_arg32(s, 0U);
+                {
+                    std::lock_guard<std::mutex> lock(sync_mu_);
+                    events_.erase(h);
+                }
                 auto it = open_files_.find(h);
                 if (it != open_files_.end()) {
                     if (it->second.fp != nullptr) std::fclose(it->second.fp);
@@ -452,7 +487,7 @@ public:
 
             // Filesystem (backed by real host files so PhysFS mounts `data_001.dat` and DLCs!)
             if (name == "CreateFileA" || name == "CreateFileW") {
-                return reg_std(7, [this, name](CpuState& s) {
+                return reg_file(7, [this, name](CpuState& s) {
                     const std::string raw = name == "CreateFileW"
                                                 ? read_wstr(rt_.stack_arg32(s, 0U))
                                                 : arena_.read_cstr(rt_.stack_arg32(s, 0U));
@@ -474,6 +509,7 @@ public:
                         if (disp == 2U || disp == 1U || disp == 5U) mode = "w+b";
                         else mode = std::filesystem::exists(host) ? "r+b" : "w+b";
                     }
+                    if (want_write && before_overwrite && (mode[0] == 'w' || disp == 4U || disp == 3U)) before_overwrite(host);
                     std::FILE* fp = std::fopen(host.c_str(), mode);
                     if (fp != nullptr && want_write) {
                         std::setvbuf(fp, nullptr, _IONBF, 0);
@@ -494,7 +530,7 @@ public:
                 });
             }
             if (name == "ReadFile") {
-                return reg_std(5, [this](CpuState& s) {
+                return reg_file(5, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const GuestAddr buf = rt_.stack_arg32(s, 1U);
                     const std::uint32_t n = rt_.stack_arg32(s, 2U);
@@ -507,7 +543,7 @@ public:
                 });
             }
             if (name == "WriteFile") {
-                return reg_std(5, [this](CpuState& s) {
+                return reg_file(5, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const GuestAddr buf = rt_.stack_arg32(s, 1U);
                     const std::uint32_t n = rt_.stack_arg32(s, 2U);
@@ -520,7 +556,7 @@ public:
                 });
             }
             if (name == "SetFilePointer") {
-                return reg_std(4, [this](CpuState& s) {
+                return reg_file(4, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const std::int32_t dist_lo = static_cast<std::int32_t>(rt_.stack_arg32(s, 1U));
                     const GuestAddr dist_hi_ptr = rt_.stack_arg32(s, 2U);
@@ -541,8 +577,8 @@ public:
                     return static_cast<std::uint32_t>(pos & 0xFFFFFFFFULL);
                 });
             }
-            if (name == "SetFilePointerEx") {
-                return reg_std(4, [this](CpuState& s) {
+            if (name == "SetFilePointerEx") {  // the 64-bit distance takes two stack slots
+                return reg_file(5, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const std::int64_t dist = arena_.read<std::int64_t>(s.gpr[4] + 8U);
                     const GuestAddr new_pos = rt_.stack_arg32(s, 3U);
@@ -556,7 +592,7 @@ public:
                 });
             }
             if (name == "GetFileSize") {
-                return reg_std(2, [this](CpuState& s) {
+                return reg_file(2, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const GuestAddr hi_ptr = rt_.stack_arg32(s, 1U);
                     auto it = open_files_.find(h);
@@ -570,14 +606,14 @@ public:
                 });
             }
             if (name == "FlushFileBuffers" || name == "SetEndOfFile") {
-                return reg_std(1, [this](CpuState& s) {
+                return reg_file(1, [this](CpuState& s) {
                     auto it = open_files_.find(rt_.stack_arg32(s, 0U));
                     if (it != open_files_.end() && it->second.fp != nullptr) std::fflush(it->second.fp);
                     return 1U;
                 });
             }
             if (name == "GetFileAttributesA") {
-                return reg_std(1, [this](CpuState& s) {
+                return reg_file(1, [this](CpuState& s) {
                     const std::string raw = arena_.read_cstr(rt_.stack_arg32(s, 0U));
                     const std::string host = map_win32_path(raw);
                     if (!host.empty() && host[0] == '\x01') {
@@ -598,7 +634,7 @@ public:
                 });
             }
             if (name == "GetFileAttributesExW") {
-                return reg_std(3, [this](CpuState& s) {
+                return reg_file(3, [this](CpuState& s) {
                     const std::string raw = read_wstr(rt_.stack_arg32(s, 0U));
                     const std::string host = map_win32_path(raw);
                     const GuestAddr out = rt_.stack_arg32(s, 2U);
@@ -625,21 +661,21 @@ public:
                 });
             }
             if (name == "FindFirstFileA") {
-                return reg_std(2, [this](CpuState& s) {
+                return reg_file(2, [this](CpuState& s) {
                     const std::string pattern = arena_.read_cstr(rt_.stack_arg32(s, 0U));
                     const GuestAddr fd_va = rt_.stack_arg32(s, 1U);
                     return find_first_impl(s, pattern, fd_va, /*wide=*/false);
                 });
             }
             if (name == "FindFirstFileExW") {
-                return reg_std(6, [this](CpuState& s) {
+                return reg_file(6, [this](CpuState& s) {
                     const std::string pattern = read_wstr(rt_.stack_arg32(s, 0U));
                     const GuestAddr fd_va = rt_.stack_arg32(s, 2U);
                     return find_first_impl(s, pattern, fd_va, /*wide=*/true);
                 });
             }
             if (name == "FindNextFileA" || name == "FindNextFileW") {
-                return reg_std(2, [this, name](CpuState& s) {
+                return reg_file(2, [this, name](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const GuestAddr fd_va = rt_.stack_arg32(s, 1U);
                     auto it = find_handles_.find(h);
@@ -652,7 +688,7 @@ public:
                 });
             }
             if (name == "FindClose") {
-                return reg_std(1, [this](CpuState& s) {
+                return reg_file(1, [this](CpuState& s) {
                     find_handles_.erase(rt_.stack_arg32(s, 0U));
                     return 1U;
                 });
@@ -906,7 +942,7 @@ public:
         // --- ADVAPI32 / SHELL32 / SHLWAPI / VERSION / WINMM / DBGHELP / STEAM ---
         if (dll == "advapi32.dll") {
             if (name == "SystemFunction036") {  // RtlGenRandom(buf, len)
-                return reg_std(2, [this](CpuState& s) {
+                return reg_file(2, [this](CpuState& s) {
                     const GuestAddr buf = rt_.stack_arg32(s, 0U);
                     const std::uint32_t len = rt_.stack_arg32(s, 1U);
                     if (buf != 0U) {
@@ -996,10 +1032,30 @@ public:
 
         // --- USER32.dll & GDI32.dll (Headless window + automatic aspect-ratio display metrics) ---
         if (dll == "user32.dll") {
-            if (name == "RegisterClassW") return reg_std(1, [](CpuState&) { return 0xC001U; });
+            if (name == "RegisterClassW") {
+                return reg_std(1, [this](CpuState& s) {
+                    const GuestAddr wc = rt_.stack_arg32(s, 0U);
+                    if (wc != 0U) wnd_proc_ = arena_.read<std::uint32_t>(wc + 4U);  // WNDCLASSW::lpfnWndProc
+                    return 0xC001U;
+                });
+            }
             if (name == "UnregisterClassW") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "CreateWindowExA" || name == "CreateWindowExW") {
-                return reg_std(12, [this](CpuState&) { ++create_window_count; return 0x00010001U; });
+                return reg_std(12, [this](CpuState& s) {
+                    ++create_window_count;
+                    // WM_CREATE carries a CREATESTRUCT: the window class keeps `lpCreateParams` as its
+                    // object pointer and ignores every later message without it.
+                    CpuState at = s;
+                    at.gpr[4] -= 64U;
+                    const GuestAddr cs = at.gpr[4];
+                    static constexpr std::uint32_t kArg[12] = {11U, 10U, 9U, 8U, 7U, 6U, 5U, 4U, 3U, 2U, 1U, 0U};
+                    for (std::uint32_t i = 0; i < 12U; ++i) {
+                        arena_.write<std::uint32_t>(cs + i * 4U, rt_.stack_arg32(s, kArg[i]));
+                    }
+                    (void)call_wnd_proc(at, wnd_proc_, kHwnd, 0x0001U, 0U, cs);
+                    if (at.unwind_esp != 0U) s = at;
+                    return kHwnd;
+                });
             }
             if (name == "GetClientRect" || name == "GetWindowRect") {
                 return reg_std(2, [this](CpuState& s) {
@@ -1035,16 +1091,54 @@ public:
             if (name == "ReleaseDC") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "GetForegroundWindow") return reg_std(0, [](CpuState&) { return 0x00010001U; });
             if (name == "GetCapture" || name == "ReleaseCapture") return reg_std(0, [](CpuState&) { return 0U; });
-            if (name == "ShowWindow" || name == "GetWindowLongW" || name == "SetWindowTextW" ||
+            if (name == "ShowWindow" || name == "SetWindowTextW" ||
                 name == "MapVirtualKeyW" || name == "GetWindowThreadProcessId" || name == "ScreenToClient" ||
                 name == "LoadCursorW" || name == "ChangeDisplaySettingsW") {
                 return reg_std(2, [](CpuState&) { return 0U; });
             }
-            if (name == "SetForegroundWindow" || name == "DestroyWindow" || name == "SetFocus" ||
+            if (name == "SetForegroundWindow" || name == "SetFocus" ||
                 name == "SetCapture" || name == "SetCursor" || name == "LoadCursorFromFileA" ||
                 name == "DestroyIcon" || name == "FlashWindowEx" ||
-                name == "TrackMouseEvent" || name == "TranslateMessage" || name == "DispatchMessageW") {
+                name == "TrackMouseEvent" || name == "TranslateMessage") {
                 return reg_std(1, [](CpuState&) { return 0U; });
+            }
+            if (name == "DispatchMessageW") {
+                return reg_std(1, [this](CpuState& s) {
+                    const GuestAddr m = rt_.stack_arg32(s, 0U);
+                    if (m == 0U) return 0U;
+                    return call_wnd_proc(s, wnd_proc_, arena_.read<std::uint32_t>(m), arena_.read<std::uint32_t>(m + 4U),
+                                         arena_.read<std::uint32_t>(m + 8U), arena_.read<std::uint32_t>(m + 12U));
+                });
+            }
+            if (name == "DestroyWindow") {
+                return reg_std(1, [this](CpuState& s) {
+                    (void)call_wnd_proc(s, wnd_proc_, rt_.stack_arg32(s, 0U), 0x0002U, 0U, 0U);  // WM_DESTROY
+                    return 1U;
+                });
+            }
+            if (name == "SendMessageW") {
+                return reg_std(4, [this](CpuState& s) {
+                    return call_wnd_proc(s, wnd_proc_, rt_.stack_arg32(s, 0U), rt_.stack_arg32(s, 1U),
+                                         rt_.stack_arg32(s, 2U), rt_.stack_arg32(s, 3U));
+                });
+            }
+            if (name == "CallWindowProcW") {
+                return reg_std(5, [this](CpuState& s) {
+                    return call_wnd_proc(s, rt_.stack_arg32(s, 0U), rt_.stack_arg32(s, 1U), rt_.stack_arg32(s, 2U),
+                                         rt_.stack_arg32(s, 3U), rt_.stack_arg32(s, 4U));
+                });
+            }
+            if (name == "GetWindowLongW") {
+                return reg_std(2, [this](CpuState& s) { return window_long(rt_.stack_arg32(s, 1U)); });
+            }
+            if (name == "SetWindowLongW") {
+                return reg_std(3, [this](CpuState& s) {
+                    const std::uint32_t index = rt_.stack_arg32(s, 1U);
+                    const std::uint32_t old = window_long(index);
+                    window_longs_[index] = rt_.stack_arg32(s, 2U);
+                    if (index == kGwlWndProc) wnd_proc_ = rt_.stack_arg32(s, 2U);
+                    return old;
+                });
             }
             if (name == "GetAsyncKeyState") {
                 return reg_std(1, [this](CpuState& s) {
@@ -1052,8 +1146,8 @@ public:
                     return (input_hub != nullptr && input_hub->is_vk_down(vk)) ? 0x8000U : 0U;
                 });
             }
-            if (name == "AdjustWindowRect" || name == "SetWindowLongW" || name == "SetClassLongA") return reg_std(3, [](CpuState&) { return 1U; });
-            if (name == "DefWindowProcW" || name == "SendMessageW") return reg_std(4, [](CpuState&) { return 0U; });
+            if (name == "AdjustWindowRect" || name == "SetClassLongA") return reg_std(3, [](CpuState&) { return 1U; });
+            if (name == "DefWindowProcW") return reg_std(4, [](CpuState&) { return 0U; });
             if (name == "MessageBoxA") {
                 return reg_std(4, [this](CpuState& s) {
                     std::fprintf(stderr, "[MessageBoxA] title='%s' text='%s'\n",
@@ -1067,6 +1161,10 @@ public:
                     if (input_hub == nullptr) return 0U;
                     const GuestAddr msg_va = rt_.stack_arg32(s, 0U);
                     const bool remove = (rt_.stack_arg32(s, 4U) & 1U) != 0U;
+                    // Same clock as Android touch events (CLOCK_MONOTONIC): turns a held finger into hover.
+                    input_hub->tick_hover(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count()));
                     Win32Msg m{};
                     if (!input_hub->peek_message(m, remove)) return 0U;
                     if (msg_va != 0U) {
@@ -1081,7 +1179,6 @@ public:
                     return 1U;
                 });
             }
-            if (name == "CallWindowProcW") return reg_std(5, [](CpuState&) { return 0U; });
             if (name == "SetWindowPos" || name == "CreateIcon") return reg_std(7, [](CpuState&) { return 1U; });
         }
         if (dll == "gdi32.dll") {
@@ -1181,6 +1278,20 @@ public:
     }
 
 private:
+    static constexpr std::uint32_t kHwnd = 0x00010001U;
+    static constexpr std::uint32_t kGwlWndProc = 0xFFFFFFFCU;  // GWL_WNDPROC (-4)
+
+    std::uint32_t call_wnd_proc(CpuState& s, std::uint32_t proc, std::uint32_t hwnd, std::uint32_t msg,
+                                std::uint32_t wparam, std::uint32_t lparam) {
+        return proc != 0U ? rt_.call_guest(s, proc, {hwnd, msg, wparam, lparam}) : 0U;
+    }
+
+    std::uint32_t window_long(std::uint32_t index) const {
+        if (index == kGwlWndProc) return wnd_proc_;
+        const auto it = window_longs_.find(index);
+        return it != window_longs_.end() ? it->second : 0U;
+    }
+
     struct OpenFile {
         std::FILE* fp = nullptr;
         std::string host_path;
@@ -1355,10 +1466,10 @@ private:
         bool signaled = false;
     };
 
-    std::shared_ptr<std::recursive_mutex> get_cs(GuestAddr va) {
+    std::shared_ptr<std::recursive_timed_mutex> get_cs(GuestAddr va) {
         std::lock_guard<std::mutex> lock(sync_mu_);
         auto& ptr = crit_sections_[va];
-        if (!ptr) ptr = std::make_shared<std::recursive_mutex>();
+        if (!ptr) ptr = std::make_shared<std::recursive_timed_mutex>();
         return ptr;
     }
 
@@ -1406,8 +1517,11 @@ private:
     std::chrono::steady_clock::time_point start_time_;
     std::atomic<std::uint32_t> next_handle_{0x100U};
     std::atomic<bool> shutting_down_{false};
+    std::recursive_mutex files_mu_;
+    std::uint32_t wnd_proc_ = 0U;  // guest WNDPROC of the single game window
+    std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;
     std::mutex sync_mu_;
-    std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_mutex>> crit_sections_;
+    std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_timed_mutex>> crit_sections_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
     std::vector<std::thread> worker_threads_;
     GuestAddr galaxy_obj_va_ = 0U;

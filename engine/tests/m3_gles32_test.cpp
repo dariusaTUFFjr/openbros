@@ -441,6 +441,20 @@ void test_end_to_end_guest_gles32_render() {
     call_stdcall_va(rt, cpu, pUnmapBuffer, false, {0x8892U});
     CHECK(cpu.gpr[0] == 1U);
 
+    // A smaller buffer bound to the same target later must not change the size of this one, and a new
+    // mapping must show the old contents.
+    const std::uint32_t small_va = heap.alloc(4U, true);
+    call_stdcall_va(rt, cpu, pGenBuffers, false, {1U, small_va});
+    call_stdcall_va(rt, cpu, pBindBuffer, false, {0x8892U, arena.read<std::uint32_t>(small_va)});
+    call_stdcall_va(rt, cpu, pBufferData, false, {0x8892U, 4U, 0U, 0x88E4U});
+    call_stdcall_va(rt, cpu, pBindBuffer, false, {0x8892U, vbo});
+    call_stdcall_va(rt, cpu, pMapBuffer, false, {0x8892U, 0x88BAU /*GL_READ_WRITE*/});
+    const std::uint32_t again = cpu.gpr[0];
+    CHECK(again != 0U);
+    if (gl.has_real_gles()) CHECK(std::memcmp(arena.guest_ptr(again), quad, sizeof(quad)) == 0);
+    else std::memcpy(arena.guest_ptr(again), quad, sizeof(quad));
+    call_stdcall_va(rt, cpu, pUnmapBuffer, false, {0x8892U});
+
     // 6. Test compat state stack (`glPushAttrib`/`glPopAttrib`), compat caps (`GL_TEXTURE_2D`),
     //    `glVertexPointer` -> attrib 0, render, and read back exact pixels via `glReadPixels`!
     call_stdcall_va(rt, cpu, s_glPushAttr, true, {0xFFFFU});
@@ -471,6 +485,11 @@ void test_end_to_end_guest_gles32_render() {
         CHECK(a == 255U);
         std::printf("[m3] real GLES 3.2 guest render pixel=(%u, %u, %u, %u) expected=(120, 160, 40, 255)\n",
                     r, g, b, a);
+    }
+    if (gl.has_real_gles()) {
+        // The app leaves the screen and comes back: the context and its objects survive.
+        CHECK(gl.set_native_window(nullptr));
+        CHECK(glIsBuffer(vbo) == GL_TRUE);
     }
 #endif
 }

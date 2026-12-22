@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -26,6 +27,7 @@ import android.webkit.WebView
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.GamepadBindings
+import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
 import org.openbros.recomp.CoherentWebViewBridge
 import java.io.File
@@ -75,17 +78,22 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private lateinit var coherentWebView: WebView
     private lateinit var coherentBridge: CoherentWebViewBridge
     private lateinit var overlayContainer: FrameLayout
+    private lateinit var inputRouter: GameInputRouter
+    private lateinit var padCursor: View
     private lateinit var statusBanner: TextView
 
     private var requestedFpsCap: Int = 60
-    private var requestedUiScalePercent: Int = 125
     private var activeProfile: String = "Vanilla"
     private var currentSurfaceWidth: Int = 1920
     private var currentSurfaceHeight: Int = 1080
-    private var nativeSurfaceReady: Boolean = false
+    private var nativeSession: Int = 0
+    private var ironmanBackup: Boolean = true
+
+    // A gamepad button that went down over the page must also come up there.
+    private val padButtonOnPage = HashMap<Int, Boolean>()
+    private var wheelTriggerHeld = false
 
     private val deadKeyAccumulator = NativeKeyboardMapper.DeadKeyAccumulator()
-    private val pointerTracker = CapturedPointerTracker()
     private val gamepadBindings = GamepadBindings()
     private var virtualCursorX: Float = 960f
     private var virtualCursorY: Float = 540f
@@ -103,11 +111,13 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         super.onCreate(savedInstanceState)
 
         requestedFpsCap = intent.getIntExtra("fps_cap", 60)
-        requestedUiScalePercent = intent.getIntExtra("ui_scale_percent", 125).coerceIn(100, 175)
+        ironmanBackup = intent.getBooleanExtra("ironman_crash_backup", true)
         activeProfile = intent.getStringExtra("profile").orEmpty().ifBlank { "Vanilla" }
-        quickOptionsState = QuickOptionsState(
-            uiScale = (requestedUiScalePercent / 100f).coerceIn(0.75f, 1.50f),
-            fpsCap = requestedFpsCap
+        quickOptionsState = (QuickOptionsStore.load(filesDir) ?: QuickOptionsState()).copy(
+            uiScale = intent.getIntExtra("ui_scale_percent", 125).coerceIn(75, 175) / 100f,
+            fpsCap = requestedFpsCap,
+            hapticsEnabled = intent.getBooleanExtra("combat_haptics", true),
+            showHotkeyDock = intent.getBooleanExtra("show_hotkey_dock", true)
         )
 
         configureFullscreenAndCutouts()
@@ -121,12 +131,12 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             OpenBrosNative.nativeSetHiddenMods(hidden.toTypedArray())
         }
 
-        rootContainer = FrameLayout(this)
+        rootContainer = AspectFrameLayout(this, intent.getStringExtra("aspect_mode") == "fit_16_9")
+        rootContainer.setBackgroundColor(Color.BLACK)
+        onBackPressedDispatcher.addCallback(this) { showQuickOptions = !showQuickOptions }
 
         gameSurfaceView = SurfaceView(this).apply {
             holder.addCallback(this@RecompGameActivity)
-            setOnTouchListener { _, ev -> handleSurfaceTouch(ev) }
-            setOnGenericMotionListener { _, ev -> handleGenericMotion(ev) }
         }
         rootContainer.addView(
             gameSurfaceView,
@@ -159,6 +169,36 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+
+        inputRouter = GameInputRouter(
+            context = this,
+            webView = coherentWebView,
+            bridge = coherentBridge,
+            toGame = ::sendPointerToGame,
+            onCursorMoved = { x, y ->
+                virtualCursorX = x
+                virtualCursorY = y
+                padCursor.visibility = View.GONE
+            }
+        )
+        rootContainer.addView(
+            inputRouter,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val cursorSize = (12 * resources.displayMetrics.density).toInt()
+        padCursor = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(200, 212, 168, 83))
+                setStroke(3, Color.argb(230, 20, 17, 14))
+            }
+            visibility = View.GONE
+        }
+        rootContainer.addView(padCursor, FrameLayout.LayoutParams(cursorSize, cursorSize))
 
         overlayContainer = FrameLayout(this)
         val composeHud = ComposeView(this).apply {
@@ -226,6 +266,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         }
 
         setContentView(rootContainer)
+        applyQuickOptions(quickOptionsState)
     }
 
     private fun applyQuickOptions(next: QuickOptionsState) {
@@ -233,8 +274,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         requestedFpsCap = next.fpsCap
         applyPreferredRefreshRate(next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
-        coherentBridge.setUiScale(next.uiScale)
-        coherentBridge.setRightClickMode(next.rightClickMode)
+        coherentBridge.setPageSettings(next.uiScale, next.rightClickMode, next.hoverHoldMs)
         if (OpenBrosNative.loaded) {
             OpenBrosNative.nativeUpdateRuntimeSettings(
                 next.fpsCap,
@@ -260,6 +300,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun onPause() {
         super.onPause()
+        QuickOptionsStore.save(filesDir, quickOptionsState)
         if (OpenBrosNative.loaded) OpenBrosNative.nativeSetAudioPaused(true)
     }
 
@@ -269,11 +310,13 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     }
 
     override fun onDestroy() {
-        OpenBrosNative.callback = null
-        if (nativeSurfaceReady && OpenBrosNative.loaded) {
-            OpenBrosNative.nativeDestroySurface()
-            nativeSurfaceReady = false
-        }
+        // The next game screen may exist already: leave its callback and session alone.
+        if (OpenBrosNative.callback === this) OpenBrosNative.callback = null
+        val session = nativeSession
+        nativeSession = 0
+        if (session != 0) Thread { OpenBrosNative.nativeStopSession(session) }.start()
+        rootContainer.removeView(coherentWebView)
+        coherentWebView.destroy()
         GameKeepAliveService.stop(this)
         super.onDestroy()
     }
@@ -285,7 +328,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         runOnUiThread {
             statusBanner.visibility = View.GONE
             coherentBridge.loadCouiUrl(url)
-            coherentBridge.setUiScale(quickOptionsState.uiScale)
         }
     }
 
@@ -314,6 +356,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun onGameStopped(reason: String) {
         Log.w("OpenBros", "GuestSession stopped: $reason")
+        if (reason == "Guest exited with code 0") { // "Quit" in the game's own menu
+            runOnUiThread { finish() }
+            return
+        }
         runCatching {
             val report = UserStorage.crashReportFile(filesDir)
             report.parentFile?.mkdirs()
@@ -345,6 +391,11 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             showQuickOptions = !showQuickOptions
             return true
         }
+        // Typing into a text field of the game's HTML UI, for example a company name.
+        if (coherentBridge.textFieldFocused && !KeyEvent.isGamepadButton(event.keyCode)) {
+            coherentWebView.requestFocus()
+            return super.dispatchKeyEvent(event)
+        }
         if (OpenBrosNative.loaded && (down || up)) {
             if (handleGamepadButton(event.keyCode, down)) return true
             val vk = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
@@ -364,10 +415,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private fun handleGamepadButton(keyCode: Int, down: Boolean): Boolean {
         return when (keyCode) {
             KeyEvent.KEYCODE_BUTTON_A -> {
-                OpenBrosNative.nativeOnMouseButton(0, down, virtualCursorX, virtualCursorY); true
+                padClick(0, down); true
             }
             KeyEvent.KEYCODE_BUTTON_B -> {
-                OpenBrosNative.nativeOnMouseButton(1, down, virtualCursorX, virtualCursorY); true
+                padClick(1, down); true
             }
             KeyEvent.KEYCODE_BUTTON_X -> {
                 OpenBrosNative.nativeOnKeyEvent(0x0D /*VK_RETURN*/, down); true
@@ -391,6 +442,28 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         }
     }
 
+    /** Presses a mouse button at the gamepad cursor, on the HTML UI or in the game world. */
+    private fun padClick(button: Int, down: Boolean) {
+        val x = virtualCursorX
+        val y = virtualCursorY
+        val fx = x / currentSurfaceWidth
+        val fy = y / currentSurfaceHeight
+        fun send(onPage: Boolean) {
+            if (onPage) coherentBridge.pointer(if (down) "down" else "up", fx, fy, if (button == 1) 2 else 0)
+            else OpenBrosNative.nativeOnMouseButton(button, down, x, y)
+        }
+        // The page answers in order, so the press is always decided before its release.
+        coherentBridge.hitTestUi(fx, fy) { hit ->
+            if (down) {
+                if (padButtonOnPage.containsKey(button)) return@hitTestUi // key repeat
+                padButtonOnPage[button] = hit
+                send(hit)
+            } else {
+                padButtonOnPage.remove(button)?.let { send(it) }
+            }
+        }
+    }
+
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (OpenBrosNative.loaded &&
             (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
@@ -403,14 +476,41 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 virtualCursorX = (virtualCursorX + rawX * speed).coerceIn(0f, currentSurfaceWidth.toFloat())
                 virtualCursorY = (virtualCursorY + rawY * speed).coerceIn(0f, currentSurfaceHeight.toFloat())
                 OpenBrosNative.nativeOnMouseMove(virtualCursorX, virtualCursorY)
+                coherentBridge.pointer(
+                    "move", virtualCursorX / currentSurfaceWidth, virtualCursorY / currentSurfaceHeight, 0
+                )
+                padCursor.translationX = virtualCursorX - padCursor.width / 2f
+                padCursor.translationY = virtualCursorY - padCursor.height / 2f
+                padCursor.visibility = View.VISIBLE
             }
             val rt = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
             val lt = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
-            if (rt > 0.55f) OpenBrosNative.nativeOnMouseWheel(120, virtualCursorX, virtualCursorY)
-            else if (lt > 0.55f) OpenBrosNative.nativeOnMouseWheel(-120, virtualCursorX, virtualCursorY)
+            val notch = if (rt > 0.55f) 1 else if (lt > 0.55f) -1 else 0
+            if (notch != 0 && !wheelTriggerHeld) { // one step per pull
+                val x = virtualCursorX
+                val y = virtualCursorY
+                val fx = x / currentSurfaceWidth
+                val fy = y / currentSurfaceHeight
+                coherentBridge.hitTestUi(fx, fy) { hit ->
+                    if (hit) coherentBridge.pointer("wheel", fx, fy, notch)
+                    else OpenBrosNative.nativeOnMouseWheel(notch * 120, x, y)
+                }
+            }
+            wheelTriggerHeld = notch != 0
             return true
         }
         return super.onGenericMotionEvent(event)
+    }
+
+    /** Pointer events that [GameInputRouter] found to be meant for the game world. */
+    private fun sendPointerToGame(ev: MotionEvent) {
+        if (!ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+            handleSurfaceTouch(ev)
+        } else if (ev.actionMasked == MotionEvent.ACTION_MOVE) { // dragging with a button held
+            if (OpenBrosNative.loaded) OpenBrosNative.nativeOnMouseMove(ev.x, ev.y)
+        } else {
+            handleGenericMotion(ev) // ACTION_DOWN and ACTION_UP repeat the button events: ignored
+        }
     }
 
     private fun handleSurfaceTouch(ev: MotionEvent): Boolean {
@@ -426,7 +526,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     OpenBrosNative.nativeOnTouchEvent(2, ev.getPointerId(i), ev.getX(i), ev.getY(i), ev.eventTime)
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                OpenBrosNative.nativeOnTouchEvent(3, 0, 0f, 0f, ev.eventTime)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 OpenBrosNative.nativeOnTouchEvent(1, ev.getPointerId(idx), ev.getX(idx), ev.getY(idx), ev.eventTime)
             }
         }
@@ -435,7 +538,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     private fun handleGenericMotion(ev: MotionEvent): Boolean {
         if (!OpenBrosNative.loaded) return false
-        pointerTracker.resolveEffectiveButtonState(ev.actionMasked, ev.buttonState, ev.actionButton)
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> {
                 virtualCursorX = ev.x
@@ -486,27 +588,26 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         val installDir = File(filesDir, "bb/install").absolutePath
         val userDocsDir = File(UserStorage.userDir(filesDir), "Documents").apply { mkdirs() }.absolutePath
         val recompCacheDir = UserStorage.recompSoCacheDir(filesDir).apply { mkdirs() }.absolutePath
-        if (!nativeSurfaceReady) {
-            nativeSurfaceReady = OpenBrosNative.nativeInitSurface(
+        coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(width, height)
+        if (nativeSession == 0) {
+            nativeSession = OpenBrosNative.nativeStartSession(
                 holder.surface,
                 width,
                 height,
-                quickOptionsState.uiScale,
                 requestedFpsCap,
                 installDir,
                 userDocsDir,
-                recompCacheDir
+                recompCacheDir,
+                ironmanBackup
             )
         } else {
-            OpenBrosNative.nativeResizeSurface(width, height)
+            OpenBrosNative.nativeSurfaceChanged(holder.surface, width, height)
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (nativeSurfaceReady && OpenBrosNative.loaded) {
-            OpenBrosNative.nativeDestroySurface()
-            nativeSurfaceReady = false
-        }
+        // The game keeps its state and waits until the surface is back.
+        if (nativeSession != 0) OpenBrosNative.nativeSurfaceDestroyed()
     }
 
     private fun configureFullscreenAndCutouts() {
@@ -550,6 +651,20 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
             }
         }
+    }
+}
+
+/** Fills its parent, or the largest centred 16:9 area of it. */
+private class AspectFrameLayout(context: Context, private val fit16by9: Boolean) : FrameLayout(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        if (fit16by9) {
+            val barX = ((w - h * 16 / 9) / 2).coerceAtLeast(0)
+            val barY = ((h - w * 9 / 16) / 2).coerceAtLeast(0)
+            setPadding(barX, barY, barX, barY)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 }
 

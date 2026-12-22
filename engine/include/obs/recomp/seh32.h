@@ -101,24 +101,28 @@ inline void read_context32(const GuestArena& arena, GuestAddr va, CpuState& s) {
 
 // Invokes a 32-bit cdecl SEH handler:
 //   EXCEPTION_DISPOSITION handler(ExceptionRecord*, EstablisherFrame*, Context*, DispatcherContext*)
-inline std::uint32_t invoke_seh_handler(Runtime& rt, CpuState& caller, GuestAddr handler_va,
+// `stack_va` is the top of the handler's stack; it must lie below the exception record and context.
+// When the handler never returns (it entered a catch block and jumped to the continuation), `caller`
+// becomes the state to resume with and `caller.unwind_esp` is set.
+inline std::uint32_t invoke_seh_handler(Runtime& rt, CpuState& caller, GuestAddr stack_va, GuestAddr handler_va,
                                         GuestAddr rec_va, GuestAddr frame_va, GuestAddr ctx_va,
                                         GuestAddr disp_va) {
-    GuestFn fn = rt.find(handler_va);
-    if (fn == nullptr) {
+    if (rt.find(handler_va) == nullptr) {
         return kExceptionContinueSearch;
     }
     CpuState sub = caller;
     auto& arena = rt.arena();
     constexpr std::uint32_t kSentinel = 0x0000F00DU;
-    sub.gpr[4] = (sub.gpr[4] - 64U) & ~15U;
+    sub.gpr[4] = (stack_va - 64U) & ~15U;
     sub.gpr[4] -= 4U; arena.write<std::uint32_t>(sub.gpr[4], disp_va);
     sub.gpr[4] -= 4U; arena.write<std::uint32_t>(sub.gpr[4], ctx_va);
     sub.gpr[4] -= 4U; arena.write<std::uint32_t>(sub.gpr[4], frame_va);
     sub.gpr[4] -= 4U; arena.write<std::uint32_t>(sub.gpr[4], rec_va);
     sub.gpr[4] -= 4U; arena.write<std::uint32_t>(sub.gpr[4], kSentinel);
-    sub.eip = handler_va;
-    fn(&sub);
+    if (!rt.run_guest(sub, handler_va, kSentinel)) {
+        Runtime::adopt_transfer(caller, sub);
+        return kExceptionContinueSearch;
+    }
     return sub.gpr[0];
 }
 
@@ -153,13 +157,13 @@ inline void rtl_unwind32(Runtime& rt, CpuState& s, GuestAddr target_frame, Guest
     while (node != teb32::kSehChainEnd && node != 0U && node != target_frame && guard++ < 256) {
         const auto reg = arena.read<RegistrationRecord32>(node);
         arena.write<std::uint32_t>(s.teb + teb32::tebo::seh_head, reg.next);
-        (void)invoke_seh_handler(rt, s, reg.handler, active_rec, node, ctx_va, disp_va);
+        (void)invoke_seh_handler(rt, s, scratch_sp, reg.handler, active_rec, node, ctx_va, disp_va);
+        if (s.unwind_esp != 0U) return;  // a termination handler transferred control
         node = reg.next;
     }
+    // On x86 RtlUnwind returns to its caller; `target_ip` is only a hint and equals that address.
+    (void)target_ip;
     s.gpr[0] = return_value;
-    if (target_ip != 0U) {
-        s.eip = target_ip;
-    }
 }
 
 // Implements KERNEL32 `RaiseException(code, flags, nArgs, argsPtr)` (stdcall, 16 bytes).
@@ -205,7 +209,12 @@ inline void raise_exception32(Runtime& rt, CpuState& s) {
     while (node != teb32::kSehChainEnd && node != 0U && guard++ < 256) {
         const auto reg = arena.read<RegistrationRecord32>(node);
         const std::uint32_t disp =
-            invoke_seh_handler(rt, caller, reg.handler, rec_va, node, ctx_va, disp_va);
+            invoke_seh_handler(rt, caller, scratch, reg.handler, rec_va, node, ctx_va, disp_va);
+        if (caller.unwind_esp != 0U) {
+            s = caller;
+            s.unwind_esp = 0U;
+            return;
+        }
         if (disp == kExceptionContinueExecution) {
             read_context32(arena, ctx_va, s);
             return;
@@ -213,8 +222,14 @@ inline void raise_exception32(Runtime& rt, CpuState& s) {
         node = reg.next;
     }
 
-    std::fprintf(stderr, "openbros seh32: unhandled exception 0x%08x at 0x%08x\n", code, ret_va);
-    rt.return_from_import(s, 16U);
+    if (code == 0x406D1388U) {  // MSVC "set thread name" notification: nothing to handle
+        rt.return_from_import(s, 16U);
+        return;
+    }
+    char what[32];
+    std::snprintf(what, sizeof(what), "code 0x%08x", code);
+    rt.raise_fault({FaultKind::unhandled_exception, ret_va, s.eip, what});
+    s.eip = Runtime::kFaultEip;
 }
 
 }  // namespace obs::recomp::seh32

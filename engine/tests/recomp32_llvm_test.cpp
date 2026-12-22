@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +62,7 @@ struct CorpusReport {
     std::uint32_t str_result = 0;
     std::uint32_t dll_cdecl_result = 0;
     std::int32_t dll_stdcall_result = 0;
+    std::uint32_t edge_result = 0;
 };
 
 // Native C++ reference computation matching `engine/tests/recomp_corpus32/*.c` bit-for-bit.
@@ -159,7 +161,8 @@ int main() {
     obs::recomp::ImageView32 exe_view(exe_mapped.data(), exe_base, exe_mapped.size(), exe_tlo, exe_thi);
     obs::recomp::ImageView32 dll_view(dll_mapped.data(), dll_base, dll_mapped.size(), dll_tlo, dll_thi);
 
-    const auto exe_entries = obs::recomp::collect_function_entries32(exe_view, exe_img, exe_base);
+    std::set<std::uint32_t> exe_interior;  // continuation addresses inside functions
+    const auto exe_entries = obs::recomp::collect_function_entries32(exe_view, exe_img, exe_base, &exe_interior);
     const auto dll_entries = obs::recomp::collect_function_entries32(dll_view, dll_img, dll_base);
     std::printf("discovered: exe=%zu fns, dll=%zu fns\n", exe_entries.size(), dll_entries.size());
     CHECK(!exe_entries.empty());
@@ -173,11 +176,15 @@ int main() {
     CHECK(tr.init_error().empty());
 
     std::vector<std::uint32_t> all_entries(exe_entries.begin(), exe_entries.end());
+
+    all_entries.insert(all_entries.end(), exe_interior.begin(), exe_interior.end());
     all_entries.insert(all_entries.end(), dll_entries.begin(), dll_entries.end());
     tr.declare(all_entries);
 
     obs::recomp::Discoverer32 exe_disc(exe_view);
-    for (const std::uint32_t va : exe_entries) {
+    std::set<std::uint32_t> exe_all = exe_entries;
+    exe_all.insert(exe_interior.begin(), exe_interior.end());
+    for (const std::uint32_t va : exe_all) {
         const auto fn = exe_disc.discover(va, exe_entries);
         std::string why;
         if (!tr.lift(fn, &why)) {
@@ -241,8 +248,7 @@ int main() {
     obs::recomp::GuestFn entry_fn = rt.find(entry_va);
     CHECK(entry_fn != nullptr);
     if (entry_fn != nullptr) {
-        cpu.eip = entry_va;
-        entry_fn(&cpu);
+        CHECK(rt.run_guest(cpu, entry_va, 0x0040DEADU));
     }
 
     CHECK(cpu.eip == 0x0040DEADU);
@@ -260,10 +266,11 @@ int main() {
                 "  SSE2:        got=%u want=%u\n"
                 "  string ops:  got=%u want=%u\n"
                 "  DLL cdecl:   got=0x%08x want=0x%08x\n"
-                "  DLL stdcall: got=%d want=%d\n",
+                "  DLL stdcall: got=%d want=%d\n"
+                "  edge cases:  got=0x%x want=0x7fff\n",
                 got.int_result, want_int, got.x87_result, want_x87, got.sse_result, want_sse,
                 got.str_result, want_str, got.dll_cdecl_result, want_dll_cdecl,
-                got.dll_stdcall_result, want_dll_stdcall);
+                got.dll_stdcall_result, want_dll_stdcall, got.edge_result);
 
     CHECK(got.int_result == want_int);
     CHECK(got.x87_result == want_x87);
@@ -271,6 +278,7 @@ int main() {
     CHECK(got.str_result == want_str);
     CHECK(got.dll_cdecl_result == want_dll_cdecl);
     CHECK(got.dll_stdcall_result == want_dll_stdcall);
+    CHECK(got.edge_result == 0x7FFFU);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "recomp32_llvm_test: %d failure(s)\n", g_failures);

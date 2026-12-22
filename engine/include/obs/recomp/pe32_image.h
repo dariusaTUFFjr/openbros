@@ -291,7 +291,7 @@ inline bool parse_pe32(const std::uint8_t* f, std::size_t n, Pe32Image& out,
             std::uint32_t page = 0, block_sz = 0;
             std::memcpy(&page, hdr, 4U);
             std::memcpy(&block_sz, hdr + 4, 4U);
-            if (block_sz < 8U || pos + block_sz > rel_dir.size) break;
+            if (block_sz < 8U || block_sz > rel_dir.size - pos) break;
             const std::uint32_t count = (block_sz - 8U) / 2U;
             for (std::uint32_t i = 0; i < count; ++i) {
                 const auto* ep = out.file_ptr(f, n, rel_dir.rva + pos + 8U + i * 2U, 2U);
@@ -317,6 +317,13 @@ inline bool parse_pe32(const std::uint8_t* f, std::size_t n, Pe32Image& out,
     return true;
 }
 
+// FNV-1a 64: tells one build of a game file from another (not a security check).
+[[nodiscard]] inline std::uint64_t content_hash64(const std::uint8_t* data, std::size_t n) noexcept {
+    std::uint64_t h = 0xCBF29CE484222325ULL;
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ data[i]) * 0x100000001B3ULL;
+    return h;
+}
+
 // Rejects SteamStub-wrapped (`.bind`) or encrypted `.text` binaries with an actionable message.
 inline bool validate_unencrypted_pe32(const std::uint8_t* f, std::size_t n, const Pe32Image& img,
                                       std::string* error = nullptr) {
@@ -333,6 +340,16 @@ inline bool validate_unencrypted_pe32(const std::uint8_t* f, std::size_t n, cons
         static_cast<std::uint64_t>(text->raw_offset) + text->raw_size > n) {
         if (error != nullptr) {
             *error = "PE32 image has no valid file-backed `.text` code section";
+        }
+        return false;
+    }
+    // A packer's stub runs from outside `.text`.
+    if (img.entry_rva != 0U &&
+        (img.entry_rva < text->virtual_address ||
+         img.entry_rva - text->virtual_address >= std::max(text->virtual_size, text->raw_size))) {
+        if (error != nullptr) {
+            *error = "Entry point is outside `.text` (packed or protected executable). "
+                     "Supply an unencrypted DRM-free GOG BattleBrothers.exe.";
         }
         return false;
     }
@@ -381,11 +398,20 @@ inline bool map_pe32_image(const std::uint8_t* file, std::size_t file_size, cons
         const std::uint32_t delta = target_base - img.image_base;
         std::uint32_t pos = 0U;
         while (pos + 8U <= rel_dir.size) {
-            if (static_cast<std::uint64_t>(rel_dir.rva) + pos + 8U > out_mapped.size()) break;
+            // Never run an image that is only partly relocated.
+            if (static_cast<std::uint64_t>(rel_dir.rva) + pos + 8U > out_mapped.size()) {
+                if (error != nullptr) *error = "relocation table exceeds the image";
+                return false;
+            }
             std::uint32_t page = 0U, bsz = 0U;
             std::memcpy(&page, out_mapped.data() + rel_dir.rva + pos, 4U);
             std::memcpy(&bsz, out_mapped.data() + rel_dir.rva + pos + 4U, 4U);
-            if (bsz < 8U || pos + bsz > rel_dir.size) break;
+            if (bsz == 0U) break;  // padding after the last block
+            if (bsz < 8U || bsz > rel_dir.size - pos ||
+                static_cast<std::uint64_t>(rel_dir.rva) + pos + bsz > out_mapped.size()) {
+                if (error != nullptr) *error = "damaged relocation block";
+                return false;
+            }
             const std::uint32_t count = (bsz - 8U) / 2U;
             for (std::uint32_t i = 0; i < count; ++i) {
                 std::uint16_t entry = 0U;
