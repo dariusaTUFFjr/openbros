@@ -545,6 +545,31 @@ void test_big_stack_thread() {
     CHECK(touched == 3072);
 }
 
+void test_linked_calls() {
+    obs::recomp::GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    obs::recomp::Runtime rt(arena);
+    const obs::recomp::FnRow table{0x00401000U, 0U, [](obs::recomp::CpuState* s) { s->gpr[0] = 1U; }};
+    rt.add_table(&table, 1U);
+    rt.register_import(0x00602000U, [](obs::recomp::CpuState& s, obs::recomp::GuestArena&) { s.gpr[0] = 7U; }, false);
+    const void* cells[4] = {};
+    const obs::recomp::LinkRow rows[4] = {{0x00401000U, 0U, &cells[0]}, {0x00402000U, 0U, &cells[1]},
+                                          {0x00602000U, 1U, &cells[2]}, {0x00602004U, 1U, &cells[3]}};
+    rt.add_links(rows, 4U);
+    // A replacement made before `link` is what the cell holds.
+    rt.replace(0x00401000U, [](obs::recomp::CpuState* s) { s->gpr[0] = 2U; });
+    rt.link();
+    obs::recomp::CpuState cpu{};
+    cpu.hooks = rt.hooks();
+    CHECK(cells[0] != nullptr && cells[2] != nullptr);
+    CHECK(cells[1] == nullptr && cells[3] == nullptr);  // unknown addresses keep the slow way and its error
+    reinterpret_cast<obs::recomp::GuestFn>(const_cast<void*>(cells[0]))(&cpu);
+    CHECK(cpu.gpr[0] == 2U);
+    cpu.hooks->import_linked(&cpu, cells[2]);
+    CHECK(cpu.gpr[0] == 7U);
+}
+
 void test_critical_section() {
     obs::recomp::GuestArena arena;
     std::string err;
@@ -629,6 +654,7 @@ void test_archive_reader_and_dir_cache() {
     CHECK(cache.find(dir.string(), "other.txt").empty());
     CHECK(cache.find(dir.string(), "data.zip") == "Data.zip");
     std::ofstream((dir / "Other.txt").string()) << "x";
+    cache.changed();
     CHECK(cache.find(dir.string(), "other.txt") == "Other.txt");
     std::ofstream((dir / "other.txt").string()) << "x";
     CHECK(cache.find(dir.string(), "other.txt") == "other.txt");
@@ -768,6 +794,7 @@ int main() {
     test_native_png();
 #endif
     test_critical_section();
+    test_linked_calls();
     test_archive_reader_and_dir_cache();
     test_big_stack_thread();
     test_heap_and_ucrt_and_seh();

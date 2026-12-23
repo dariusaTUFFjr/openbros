@@ -165,6 +165,9 @@ public:
 
     // Translates a Win32 path (relative or `C:\...`) to a host filesystem path (case-insensitive on Linux).
     // `absent`: set when the path is known not to exist, so that the caller need not look again.
+    // The game made or removed a file.
+    void files_changed() { dir_cache_.changed(); }
+
     std::string map_win32_path(const std::string& raw, bool* absent = nullptr) {
         if (absent != nullptr) *absent = false;
         std::string p = raw;
@@ -282,6 +285,15 @@ public:
             return true;
         };
 
+        // For the two shims that are called most: one argument, and no second `std::function` inside the first.
+        auto reg_lock = [&](auto fn) {
+            rt_.register_import(slot_va, [this, fn](CpuState& s, GuestArena&) {
+                fn(s);
+                rt_.return_from_import(s, 4U);
+            });
+            return true;
+        };
+
         // --- KERNEL32.dll ---
         if (dll == "kernel32.dll") {
             if (name == "GetLastError") return reg_std(0, [this](CpuState& s) { return proc_.get_last_error(s.teb); });
@@ -375,12 +387,12 @@ public:
                 return reg_void_std(1, [this](CpuState& s) { critical_section(s).reset(); });
             }
             if (name == "EnterCriticalSection") {
-                return reg_void_std(1, [this](CpuState& s) {
+                return reg_lock([this](CpuState& s) {
                     critical_section(s).enter([this] { return rt_.stopping(); });
                 });
             }
             if (name == "LeaveCriticalSection") {
-                return reg_void_std(1, [this](CpuState& s) { critical_section(s).leave(); });
+                return reg_lock([this](CpuState& s) { critical_section(s).leave(); });
             }
             if (name == "InitializeCriticalSectionAndSpinCount") {
                 return reg_std(2, [this](CpuState& s) {
@@ -530,6 +542,7 @@ public:
                     }
                     if (want_write && before_overwrite && (mode[0] == 'w' || disp == 4U || disp == 3U)) before_overwrite(host);
                     std::FILE* fp = std::fopen(host.c_str(), mode);
+                    if (want_write) files_changed();
                     if (fp != nullptr && want_write) {
                         std::setvbuf(fp, nullptr, _IONBF, 0);
                     }
@@ -719,6 +732,7 @@ public:
                                                              : arena_.read_cstr(rt_.stack_arg32(s, 0U)));
                     std::error_code ec;
                     std::filesystem::create_directories(p, ec);
+                    files_changed();
                     return ec ? 0U : 1U;
                 });
             }
@@ -726,7 +740,9 @@ public:
                 return reg_std(1, [this](CpuState& s) {
                     const std::string p = map_win32_path(arena_.read_cstr(rt_.stack_arg32(s, 0U)));
                     std::error_code ec;
-                    return std::filesystem::remove(p, ec) ? 1U : 0U;
+                    const bool removed = std::filesystem::remove(p, ec);
+                    files_changed();
+                    return removed ? 1U : 0U;
                 });
             }
             if (name == "GetCurrentDirectoryA") {
@@ -1568,7 +1584,7 @@ private:
 
     // The one that the first argument of the call points to.
     [[nodiscard]] GuestCriticalSection critical_section(const CpuState& s) {
-        return {arena_, rt_.stack_arg32(s, 0U)};
+        return {arena_, rt_.stack_arg32(s, 0U), s.teb};
     }
 
     std::shared_ptr<EventObj> find_event(std::uint32_t h) {

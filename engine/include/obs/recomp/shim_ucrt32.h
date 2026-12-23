@@ -360,6 +360,7 @@ public:
 
     // Optional path translator (Win32 path -> host path) wired by Win32Shim.
     std::function<void(const std::string& host_path)> before_overwrite;  // a file is opened for writing
+    std::function<void()> files_changed;  // after a file was opened for writing: it may be new
     std::function<std::string(const std::string&)> map_path;
     // Optional callback invoked when guest calls `exit`/`_exit`/`abort`.
     std::function<void(int)> on_exit;
@@ -656,6 +657,7 @@ public:
                 const std::string mode = a.read_cstr(rt_.stack_arg32(s, 2U));
                 if (before_overwrite && mode.find_first_of("wa+") != std::string::npos) before_overwrite(path);
                 std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
+                if (files_changed && mode.find_first_of("wa+") != std::string::npos) files_changed();
                 if (fp != nullptr) {
                     if (path.find("log.html") != std::string::npos) std::setvbuf(fp, nullptr, _IONBF, 0);
                     const GuestAddr handle = alloc_file(fp);
@@ -678,6 +680,7 @@ public:
                                              : a.read_cstr(rt_.stack_arg32(s, 1U));
                 if (before_overwrite && mode.find_first_of("wa+") != std::string::npos) before_overwrite(path);
                 std::FILE* fp = std::fopen(path.c_str(), mode.c_str());
+                if (files_changed && mode.find_first_of("wa+") != std::string::npos) files_changed();
                 if (fp != nullptr && path.find("log.html") != std::string::npos) {
                     std::setvbuf(fp, nullptr, _IONBF, 0);
                 }

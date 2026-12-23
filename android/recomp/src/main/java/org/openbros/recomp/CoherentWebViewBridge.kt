@@ -146,22 +146,26 @@ class CoherentWebViewBridge(
             "window.__obsHoverMs = $hoverHoldMs;" +
                 "window.__obsDp = ${pageWidth() * webView.resources.displayMetrics.density / webView.width.coerceAtLeast(1)};" +
                 "document.documentElement.style.setProperty('--obs-large', '${largeFactor()}');" +
+                "document.documentElement.style.setProperty('--obs-wide', '${wideFactor()}');" +
                 "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
             null
         )
     }
 
     /**
-     * The page's width in CSS pixels. The tallest menus (character, town) need 784 lines, so the page gets
-     * that height. The game's own way is `zoom`, but its scripts then mix two units: a dragged item was
+     * The page's width in CSS pixels. The tallest menus (character, town) need 784 lines and a rim around
+     * them, so the page gets that height. The game's own way is `zoom`, but its scripts then mix two units: a dragged item was
      * drawn far from the finger.
      */
     private fun pageWidth(): Int {
         val w = webView.width
         val h = webView.height
         // The widest menus need 1040: a screen that is almost square gets more lines instead.
-        return if (w <= 0 || h <= 0) logicalWidth else (784f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
+        return if (w <= 0 || h <= 0) logicalWidth else (796f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
     }
+
+    /** What fits the one dialog that is wider than most screens, 1800 lines, into the page. */
+    private fun wideFactor(): Float = ((pageWidth() - 14f) / 1800f).coerceAtMost(1f)
 
     /** How much larger the controls are, where the screen is wide enough for them. */
     private fun largeFactor(): Float =
@@ -282,6 +286,34 @@ class CoherentWebViewBridge(
         // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
         private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
             ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
+            // The talent stars stick out above their bars.
+            ".character-screen .l-stats-row-icon-column>img.talent{top:0.2rem!important;" +
+            "transform:scale(0.85);transform-origin:left top}" +
+            // The statues beside the character screen are 90.6rem high, more than the page. They are part of the
+            // panel's picture: that one keeps its size without them, and they are drawn again to fit the page.
+            ".character-screen .character-screen-statuetes{box-sizing:border-box;" +
+            "padding:0 17.3rem 0 20.6rem;background-origin:border-box;background-clip:content-box}" +
+            ".character-screen .character-screen-statuetes:before," +
+            ".character-screen .character-screen-statuetes:after{content:'';position:fixed;top:.4rem;" +
+            "bottom:.4rem;background-image:inherit;background-repeat:no-repeat;" +
+            "background-size:auto 100%}" +
+            ".character-screen .character-screen-statuetes:before{right:calc(50% + 50.4rem);" +
+            "width:17.8rem;background-position:left top}" +
+            ".character-screen .character-screen-statuetes:after{left:calc(50% + 53.7rem);" +
+            "width:14.7rem;background-position:right top}" +
+            // The panel starts 12.5rem into that picture and is 78.2rem high: the same gap above and below.
+            ".character-screen:not(.large) .character-screen-statuetes{top:calc(50% - 51.6rem)!important;" +
+            "bottom:auto!important;margin-top:0!important;margin-bottom:0!important}" +
+            ".world-obituary-screen>.l-obituary-dialog-container{left:50%;right:auto;margin-left:-90rem;" +
+            "transform:scale(var(--obs-wide,1))}" +
+            // Sliders: the box is as high as its picture, or it is drawn over the text above.
+            "input[type=range]{height:4rem!important}.scale-label{margin-top:-0.6rem}" +
+            // Options that mean nothing here: resolution, window, VSync and the hardware mouse cursor.
+            ".options-menu-module .video-panel>.column:first-child," +
+            ".options-menu-module .video-panel>.column+.column>.row:first-child," +
+            ".options-menu-module .controls-panel>.column+.column{display:none}" +
+            ".paused-spacebar-label>div{font-size:0}.paused-spacebar-label>div:after{" +
+            "content:'(Tap a speed button)';font-size:calc(1.4rem + .12rem*var(--obs-large))}" +
             ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
 
         /** 1 for a phone, 0 for a tablet, by the height of the screen in dp. */

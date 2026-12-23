@@ -35,7 +35,16 @@ static_assert(sizeof(FnRow) == 16U);
 
 // Version of the contract between translated code and this runtime (`CpuState`, `RuntimeHooks`).
 // Raise it when either changes: modules built for another version are refused.
-inline constexpr std::uint32_t kTranslationAbi = 2U;
+inline constexpr std::uint32_t kTranslationAbi = 3U;
+
+// A call to a known address outside the module. Every module exports its rows as `obs_link_table`;
+// `Runtime::link` fills the cells once, so that these calls need no lookup.
+struct LinkRow {
+    std::uint32_t va = 0U;         // a function, or the IAT slot of an import
+    std::uint32_t is_import = 0U;
+    const void** cell = nullptr;   // stays null if there is nothing at `va`: the call then takes the hook
+};
+static_assert(sizeof(LinkRow) == 16U);
 
 // Exported by every translated module as `obs_batch_info`.
 struct BatchInfo {
@@ -134,6 +143,7 @@ public:
         hooks_.unsupported = &Runtime::hook_unsupported;
         hooks_.segment_base = &Runtime::hook_segment;
         hooks_.cpuid = &Runtime::hook_cpuid;
+        hooks_.import_linked = &Runtime::hook_import_linked;
         hooks_.context = this;
         on_fault = [](const Fault& f) {
             std::fprintf(stderr, "openbros recomp: %s at 0x%08x (eip 0x%08x)%s%s\n",
@@ -154,6 +164,19 @@ public:
             if (rows[i].va != 0U && rows[i].fn != nullptr) {
                 GuestFn& fn = fns_.slot(rows[i].va);
                 if (fn == nullptr) fn = rows[i].fn;
+            }
+        }
+    }
+
+    void add_links(const LinkRow* rows, std::size_t count) { links_.emplace_back(rows, count); }
+
+    // Call once after all tables, imports and replacements are in place, before the guest runs.
+    void link() {
+        for (const auto& [rows, count] : links_) {
+            for (std::size_t i = 0; i < count; ++i) {
+                *rows[i].cell = rows[i].is_import != 0U
+                                    ? static_cast<const void*>(imports_.find(rows[i].va))
+                                    : reinterpret_cast<const void*>(fns_.find(rows[i].va));
             }
         }
     }
@@ -296,14 +319,16 @@ private:
     static void hook_dispatch(CpuState* s, std::uint32_t va) {
         Runtime& r = self(s);
         if (r.leave_if_stopping(*s)) return;
+        if (va >= kSyntheticStubBase) {
+            if (const ImportShim* shim = r.find_stub(va)) {
+                (*shim)(*s, r.arena_);
+                (void)r.leave_if_stopping(*s);
+                return;
+            }
+        }
         if (GuestFn fn = r.find(va)) {
             s->eip = va;
             fn(s);
-            return;
-        }
-        if (const ImportShim* shim = r.find_stub(va)) {
-            (*shim)(*s, r.arena_);
-            (void)r.leave_if_stopping(*s);
             return;
         }
         r.raise_fault({FaultKind::missing_function, va, s->eip, {}});
@@ -320,6 +345,13 @@ private:
         }
         r.raise_fault({FaultKind::missing_import, slot_va, s->eip, {}});
         s->eip = kFaultEip;
+    }
+
+    static void hook_import_linked(CpuState* s, const void* shim) {
+        Runtime& r = self(s);
+        if (r.leave_if_stopping(*s)) return;
+        (*static_cast<const ImportShim*>(shim))(*s, r.arena_);
+        (void)r.leave_if_stopping(*s);
     }
 
     static std::uint32_t hook_bad_return(CpuState* s, std::uint32_t expected, std::uint32_t slot) {
@@ -358,6 +390,7 @@ private:
 
     GuestArena& arena_;
     RuntimeHooks hooks_{};
+    std::vector<std::pair<const LinkRow*, std::size_t>> links_;
     static constexpr std::uint32_t kMaxStubs = 65536U;
     VaTable<GuestFn> fns_;
     std::mutex shim_mu_;  // for adding shims; calls take no lock

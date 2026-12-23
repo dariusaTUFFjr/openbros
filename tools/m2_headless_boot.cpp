@@ -85,6 +85,12 @@ struct LoadedPe {
 
 }  // namespace
 
+static void add_links(obs::recomp::Runtime& rt, const obs::recomp::LoadedCode& code) {
+    const auto* rows = static_cast<const obs::recomp::LinkRow*>(code.symbol("obs_link_table"));
+    const auto* count = static_cast<const std::uint64_t*>(code.symbol("obs_link_table_count"));
+    if (rows != nullptr && count != nullptr) rt.add_links(rows, static_cast<std::size_t>(*count));
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -483,6 +489,7 @@ int main(int argc, char** argv) {
                 if (tbl != nullptr && cnt != nullptr) {
                     rt.add_table(tbl, static_cast<std::size_t>(*cnt));
                 }
+                add_links(rt, *lc);
                 loaded_batches.push_back(std::move(lc));
                 ++bi;
             }
@@ -595,6 +602,7 @@ int main(int argc, char** argv) {
             if (tbl != nullptr && cnt != nullptr) {
                 rt.add_table(tbl, static_cast<std::size_t>(*cnt));
             }
+            add_links(rt, *lc);
             loaded_batches.push_back(std::move(lc));
         }
 #if !defined(_WIN32)
@@ -611,6 +619,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     std::printf("[native] PNG loader: %s\n", obs::recomp::native_image::install(rt, arena, heap) ? "native" : "translated");
+    rt.link();
 
     // Install milestone stop & diagnostic fault handler (uses setjmp/longjmp on the main thread
     // to safely unwind out of `extern "C"` hooks without crossing noexcept boundaries).

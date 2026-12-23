@@ -28,6 +28,8 @@ struct RuntimeHooks {
     std::uint32_t (*segment_base)(CpuState* state, int segment) = nullptr;
     // CPUID leaf eax / sub-leaf ecx with fixed deterministic CPU feature profile.
     void (*cpuid)(CpuState* state) = nullptr;
+    // Like `import_call`, with the shim that `Runtime::link` found beforehand.
+    void (*import_linked)(CpuState* state, const void* shim) = nullptr;
     // Owner of this table (`obs::recomp::Runtime`).
     void* context = nullptr;
 };

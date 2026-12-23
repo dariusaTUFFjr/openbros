@@ -227,6 +227,7 @@ public:
         ucrt_->on_spawn_thread = [this](GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out) {
             return win32_->spawn_guest_thread(start_va, arg_va, tid_out);
         };
+        ucrt_->files_changed = [this] { win32_->files_changed(); };
         if (cfg.backup_saves) {
             ucrt_->before_overwrite = win32_->before_overwrite = [](const std::string& p) {
                 (void)obs::platform::SaveInspector::backup_before_overwrite(p);
@@ -297,6 +298,8 @@ public:
             }
             (void)native_image::install(*rt_, arena_, *heap_);
             hide_cursor_before_drawing();
+            nap_while_loading();
+            rt_->link();
         }
         return true;
     }
@@ -352,6 +355,11 @@ public:
             const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
             if (tbl != nullptr && cnt != nullptr) {
                 rt_->add_table(tbl, static_cast<std::size_t>(*cnt));
+            }
+            const auto* links = static_cast<const LinkRow*>(lc->symbol("obs_link_table"));
+            const auto* link_count = static_cast<const std::uint64_t*>(lc->symbol("obs_link_table_count"));
+            if (links != nullptr && link_count != nullptr) {
+                rt_->add_links(links, static_cast<std::size_t>(*link_count));
             }
             loaded_batches_.push_back(std::move(lc));
         }
@@ -501,6 +509,33 @@ private:
         if (translated == nullptr || translated == kHook) return;
         original.store(translated, std::memory_order_release);
         rt_->replace(kBeforeCursor, kHook);
+    }
+
+    // 0x5261b0 runs what the thread that loads pictures wants done on the main thread. Loading a save calls it
+    // in a tight loop until a picture is there, which keeps taking the locks that the other thread needs.
+    // Back-to-back calls that found nothing to do nap instead.
+    void nap_while_loading() {
+        constexpr GuestAddr kRunRequest = 0x005261B0U;  // GOG 1.5.1.8 and 1.5.2.3
+        static constexpr std::uint8_t kCheck[7] = {0x83, 0xBB, 0xC0, 0x00, 0x00, 0x00, 0x00};  // cmp [ebx+0xc0],0
+        static std::atomic<GuestFn> original{nullptr};
+        static std::atomic<GuestArena*> arena{nullptr};
+        static constexpr GuestFn kHook = [](CpuState* s) {
+            static thread_local std::chrono::steady_clock::time_point last{};
+            const GuestArena& a = *arena.load(std::memory_order_acquire);
+            const bool work = a.read<std::uint32_t>(s->gpr[1] + 0xC0U) != 0U ||
+                              a.read<std::uint32_t>(s->gpr[1] + 0xC4U) != 0U;
+            if (!work && std::chrono::steady_clock::now() - last < std::chrono::microseconds(20)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            original.load(std::memory_order_acquire)(s);
+            last = std::chrono::steady_clock::now();
+        };
+        arena.store(&arena_, std::memory_order_release);
+        const GuestFn translated = rt_->find(kRunRequest);
+        if (translated == nullptr || translated == kHook) return;
+        if (std::memcmp(arena_.guest_ptr(kRunRequest + 0x5EU), kCheck, sizeof(kCheck)) != 0) return;
+        original.store(translated, std::memory_order_release);
+        rt_->replace(kRunRequest, kHook);
     }
 
     struct LoadedPe {

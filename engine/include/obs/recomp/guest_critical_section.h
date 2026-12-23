@@ -20,8 +20,10 @@ class GuestCriticalSection {
 public:
     static constexpr std::size_t kSize = 24U;
 
-    GuestCriticalSection(GuestArena& arena, GuestAddr va) noexcept
-        : words_(arena.guest_ptr<std::uint32_t>(va)), va_(va) {}
+    // `me` is a number that no other thread uses: the address of the guest thread's TEB, or 0 for the
+    // number that this class gives the calling thread.
+    GuestCriticalSection(GuestArena& arena, GuestAddr va, std::uint32_t me = 0U) noexcept
+        : words_(arena.guest_ptr<std::uint32_t>(va)), va_(va), me_(me) {}
 
     // Also for `DeleteCriticalSection`.
     void reset() const noexcept {
@@ -30,7 +32,7 @@ public:
 
     [[nodiscard]] bool try_enter() const noexcept {
         if (words_ == nullptr) return true;
-        const std::uint32_t me = thread_id();
+        const std::uint32_t me = this->me();
         if (__atomic_load_n(&words_[kOwner], __ATOMIC_RELAXED) == me) {
             ++words_[kDepth];
             return true;
@@ -58,7 +60,7 @@ public:
 
     // Does nothing on a thread that does not own the lock.
     void leave() const {
-        if (words_ == nullptr || __atomic_load_n(&words_[kOwner], __ATOMIC_RELAXED) != thread_id()) return;
+        if (words_ == nullptr || __atomic_load_n(&words_[kOwner], __ATOMIC_RELAXED) != me()) return;
         if (--words_[kDepth] != 0U) return;
         __atomic_store_n(&words_[kOwner], 0U, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&words_[kWaiters], __ATOMIC_SEQ_CST) == 0U) return;
@@ -82,6 +84,8 @@ private:
         return id;
     }
 
+    [[nodiscard]] std::uint32_t me() const noexcept { return me_ != 0U ? me_ : thread_id(); }
+
     [[nodiscard]] Bucket& bucket() const {
         static std::array<Bucket, 64> buckets;
         return buckets[(va_ >> 3U) % buckets.size()];
@@ -89,6 +93,7 @@ private:
 
     std::uint32_t* words_;
     GuestAddr va_;
+    std::uint32_t me_;
 };
 
 }  // namespace obs::recomp

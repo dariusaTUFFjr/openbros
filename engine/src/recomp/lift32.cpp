@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Verifier.h>
 
 #include "lift32_ctx.h"
@@ -518,6 +519,7 @@ struct Pe32Translator::Impl {
     std::string init_error;
     std::map<std::uint32_t, llvm::Function*> declared;
     std::vector<std::uint32_t> defined_vas;
+    std::map<std::pair<std::uint32_t, bool>, llvm::GlobalVariable*> links;  // by address and whether an import
     LiftReport32 report;
     double total_lift_ms = 0.0;
 
@@ -532,6 +534,38 @@ struct Pe32Translator::Impl {
         mod = std::make_unique<llvm::Module>("obs_recomp32", *ctx);
         declared.clear();
         defined_vas.clear();
+        links.clear();
+    }
+
+    // Calls a function of another module, or an import shim, through a cell that `Runtime::link` fills.
+    // The builder ends up in a new block.
+    void call_linked(r1::Ctx& c, std::uint32_t va, bool is_import) {
+        auto& B = c.B;
+        llvm::GlobalVariable*& cell = links[{va, is_import}];
+        if (cell == nullptr) {
+            cell = new llvm::GlobalVariable(*mod, c.ptr(), false, llvm::GlobalValue::InternalLinkage,
+                                            llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(c.ptr())),
+                                            "obs_link");
+        }
+        llvm::Function* F = B.GetInsertBlock()->getParent();
+        llvm::BasicBlock* known = llvm::BasicBlock::Create(c.C, "linked", F);
+        llvm::BasicBlock* unknown = llvm::BasicBlock::Create(c.C, "unlinked", F);
+        llvm::BasicBlock* done = llvm::BasicBlock::Create(c.C, "called", F);
+        llvm::Value* target = B.CreateLoad(c.ptr(), cell);
+        B.CreateCondBr(B.CreateIsNotNull(target), known, unknown,
+                       llvm::MDBuilder(c.C).createBranchWeights(1000U, 1U));
+        B.SetInsertPoint(known);
+        if (is_import) {
+            c.call_hook(offsetof(RuntimeHooks, import_linked), {target}, {c.ptr()});
+        } else {
+            B.CreateCall(guest_fn_ty(), target, {c.state});
+        }
+        B.CreateBr(done);
+        B.SetInsertPoint(unknown);
+        c.call_hook(is_import ? offsetof(RuntimeHooks, import_call) : offsetof(RuntimeHooks, dispatch),
+                    {B.getInt32(va)}, {B.getInt32Ty()});
+        B.CreateBr(done);
+        B.SetInsertPoint(done);
     }
 
     llvm::Function* get_or_declare(std::uint32_t va) {
@@ -713,12 +747,10 @@ struct Pe32Translator::Impl {
                         if (dit != declared.end()) {
                             B.CreateCall(dit->second, {c.state});
                         } else {
-                            c.call_hook(offsetof(RuntimeHooks, dispatch), {B.getInt32(target)},
-                                        {B.getInt32Ty()});
+                            call_linked(c, target, false);
                         }
                     } else if (indirect == nullptr) {
-                        c.call_hook(offsetof(RuntimeHooks, import_call), {B.getInt32(iat_slot)},
-                                    {B.getInt32Ty()});
+                        call_linked(c, iat_slot, true);
                     } else {
                         c.call_hook(offsetof(RuntimeHooks, dispatch),
                                     {B.CreateZExtOrTrunc(indirect, B.getInt32Ty())}, {B.getInt32Ty()});
@@ -771,15 +803,13 @@ struct Pe32Translator::Impl {
                                 B.CreateCall(dit->second, {c.state});
                             } else {
                                 c.flush();
-                                c.call_hook(offsetof(RuntimeHooks, dispatch), {B.getInt32(tgt)},
-                                            {B.getInt32Ty()});
+                                call_linked(c, tgt, false);
                             }
                             B.CreateRetVoid();
                         }
                     } else if (is_iat_slot(d, iat_slot)) {
                         c.flush();
-                        c.call_hook(offsetof(RuntimeHooks, import_call), {B.getInt32(iat_slot)},
-                                    {B.getInt32Ty()});
+                        call_linked(c, iat_slot, true);
                         B.CreateRetVoid();
                     } else if (auto jtit = jt_by_va.find(d.va); jtit != jt_by_va.end()) {
                         llvm::Value* target = B.CreateZExtOrTrunc(c.read(d, 0), B.getInt32Ty());
@@ -880,6 +910,18 @@ struct Pe32Translator::Impl {
                                  llvm::ConstantArray::get(arr_ty, rows), "obs_fn_table");
         new llvm::GlobalVariable(*mod, i64, true, llvm::GlobalValue::ExternalLinkage,
                                  llvm::ConstantInt::get(i64, rows.size()), "obs_fn_table_count");
+        // Same layout: `obs::recomp::LinkRow { uint32_t va; uint32_t is_import; const void** cell; }`.
+        std::vector<llvm::Constant*> link_rows;
+        for (const auto& [key, cell] : links) {
+            link_rows.push_back(llvm::ConstantStruct::get(
+                row_ty, {llvm::ConstantInt::get(i32, key.first),
+                         llvm::ConstantInt::get(i32, key.second ? 1U : 0U), cell}));
+        }
+        auto* links_ty = llvm::ArrayType::get(row_ty, link_rows.size());
+        new llvm::GlobalVariable(*mod, links_ty, true, llvm::GlobalValue::ExternalLinkage,
+                                 llvm::ConstantArray::get(links_ty, link_rows), "obs_link_table");
+        new llvm::GlobalVariable(*mod, i64, true, llvm::GlobalValue::ExternalLinkage,
+                                 llvm::ConstantInt::get(i64, link_rows.size()), "obs_link_table_count");
         // Matches `obs::recomp::BatchInfo`.
         auto* info_ty = llvm::StructType::get(*ctx, {i32, i32, i64, i32, i32});
         new llvm::GlobalVariable(
