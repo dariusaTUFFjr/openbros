@@ -270,6 +270,39 @@ void test_window_procedure() {
     CHECK(cpu.gpr[4] == esp);
 }
 
+// The game's achievement and statistics calls, with the arguments it pushes (0x5065e0..0x50670b, 0x49c140).
+void test_offline_galaxy_stats() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, {});
+    CHECK(win32.bind(0x00603000U, "Galaxy.dll", "?GetInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ"));
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+    const std::uint32_t esp = cpu.gpr[4];
+    const auto call = [&](std::uint32_t object, std::uint32_t slot, std::uint32_t args) {
+        CHECK(object != 0U);
+        cpu.gpr[4] = esp - 4U * args - 4U;
+        arena.write<std::uint32_t>(cpu.gpr[4], 0x00401234U);
+        rt.hooks()->dispatch(&cpu, arena.read<std::uint32_t>(arena.read<std::uint32_t>(object) + slot));
+        CHECK(cpu.eip == 0x00401234U && cpu.gpr[4] == esp);
+        return cpu.gpr[0];
+    };
+    call_import(rt, cpu, 0x00603000U, {});
+    const std::uint32_t galaxy = cpu.gpr[0];
+    const std::uint32_t stats = call(galaxy, 0x28U, 0U);
+    CHECK(call(stats, 0x04U, 2U) == 0U);  // RequestUserStatsAndAchievements
+    CHECK(call(stats, 0x08U, 3U) == 0U);  // GetStatInt
+    CHECK(call(stats, 0x10U, 2U) == 0U);  // SetStatInt
+    CHECK(call(stats, 0x1CU, 5U) == 0U);  // GetAchievement
+    CHECK(call(stats, 0x20U, 1U) == 0U);  // SetAchievement
+    CHECK(call(stats, 0x28U, 0U) == 0U);  // StoreStatsAndAchievements
+}
+
 void test_win32_fs_and_window_wgl() {
     const auto tmp = std::filesystem::temp_directory_path() / "openbros_m2_test";
     std::error_code ec;
@@ -426,6 +459,7 @@ int main() {
     test_heap_and_ucrt_and_seh();
     test_native_crt();
     test_window_procedure();
+    test_offline_galaxy_stats();
     test_win32_fs_and_window_wgl();
     test_pe_tls_and_indirect_iat_stub();
     if (g_failures != 0) {

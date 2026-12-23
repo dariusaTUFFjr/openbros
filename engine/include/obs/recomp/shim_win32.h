@@ -1021,8 +1021,8 @@ public:
         }
         if (dll == "galaxy.dll") {
             // Offline GOG Galaxy SDK stub (`CreateInstance`, `GetInstance`, `ResetInstance`).
-            // Returns a valid offline `IGalaxy*` singleton whose `GetUser()` returns a valid
-            // offline `IUser*` no-op object and `GetListenerRegistrar()` returns nullptr.
+            // Returns a valid offline `IGalaxy*` singleton whose `GetUser()` and `GetStats()` return
+            // offline no-op objects and `GetListenerRegistrar()` returns nullptr.
             rt_.register_import(slot_va, [this, name](CpuState& s, GuestArena&) {
                 if (name.find("ResetInstance") != std::string::npos) {
                     s.gpr[0] = 0U;
@@ -1405,30 +1405,44 @@ private:
         // Offline `IUser` (24 slots): `SignInGalaxy` (+0x18, 1 arg = 4B), `SignedIn` returns 0.
         const GuestAddr user_vtbl = heap_.alloc(24U * 4U, true);
         const GuestAddr user_obj = heap_.alloc(8U, true);
-        const std::uint32_t noop0 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 0U);
-        });
-        const std::uint32_t noop4 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 4U);
-        });
-        const std::uint32_t noop12 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 12U);
-        });
+        const auto noop = [this](std::uint32_t arg_bytes) {
+            return rt_.register_stub([this, arg_bytes](CpuState& s, GuestArena&) {
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s, arg_bytes);
+            });
+        };
+        const std::uint32_t noop0 = noop(0U);
+        const std::uint32_t noop4 = noop(4U);
+        const std::uint32_t noop8 = noop(8U);
+        const std::uint32_t noop12 = noop(12U);
         for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(user_vtbl + i * 4U, noop0);
         arena_.write<std::uint32_t>(user_vtbl + 0x18U, noop4);  // IUser::SignInGalaxy(listener)
         arena_.write<std::uint32_t>(user_obj, user_vtbl);
 
+        // Offline `IStats` (24 slots): nothing is unlocked or stored. The game calls it without a null
+        // check when a campaign ends (`storeStatistics`, 0x5066f0). A `GalaxyID` is 8 bytes by value.
+        const GuestAddr stats_vtbl = heap_.alloc(24U * 4U, true);
+        const GuestAddr stats_obj = heap_.alloc(8U, true);
+        for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(stats_vtbl + i * 4U, noop0);
+        arena_.write<std::uint32_t>(stats_vtbl + 0x04U, noop8);       // RequestUserStatsAndAchievements(id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x08U, noop12);      // GetStatInt(name, id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x10U, noop8);       // SetStatInt(name, value)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x1CU, noop(20U));   // GetAchievement(name, unlocked, time, id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x20U, noop4);       // SetAchievement(name)
+        arena_.write<std::uint32_t>(stats_obj, stats_vtbl);           // +0x28 StoreStatsAndAchievements()
+
         // Offline `IGalaxy` (24 slots): `Init` (+0x08, 3 args = 12B), `GetUser` (+0x14 -> user_obj),
-        // `GetListenerRegistrar` (+0x3C -> 0).
+        // `GetStats` (+0x28 -> stats_obj), `GetListenerRegistrar` (+0x3C -> 0).
         const GuestAddr gal_vtbl = heap_.alloc(24U * 4U, true);
         const GuestAddr gal_obj = heap_.alloc(8U, true);
         for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(gal_vtbl + i * 4U, noop0);
         arena_.write<std::uint32_t>(gal_vtbl + 0x08U, noop12);  // IGalaxy::Init(id, secret, throwEx)
         arena_.write<std::uint32_t>(gal_vtbl + 0x14U, rt_.register_stub([this, user_obj](CpuState& s, GuestArena&) {
             s.gpr[0] = user_obj;
+            rt_.return_from_import(s, 0U);
+        }));
+        arena_.write<std::uint32_t>(gal_vtbl + 0x28U, rt_.register_stub([this, stats_obj](CpuState& s, GuestArena&) {
+            s.gpr[0] = stats_obj;
             rt_.return_from_import(s, 0U);
         }));
         arena_.write<std::uint32_t>(gal_obj, gal_vtbl);
