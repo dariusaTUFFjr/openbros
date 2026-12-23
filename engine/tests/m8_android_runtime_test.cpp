@@ -476,9 +476,12 @@ void test_drawn_cursor_is_hidden() {
     arena.write<std::uint32_t>(block + 0x108U, block + 0x200U);
     obs::recomp::GuestSession::hide_drawn_cursor(arena);  // not a `UICursor`
     CHECK(arena.read<std::uint8_t>(block + 0x218U) == 0U);
-    arena.write<std::uint32_t>(block + 0x200U, 0x0062A400U);
-    obs::recomp::GuestSession::hide_drawn_cursor(arena);
-    CHECK(arena.read<std::uint8_t>(block + 0x218U) == 1U);
+    for (const std::uint32_t vtable : {0x0062A400U, 0x0062A3E8U}) {  // GOG 1.5.1.8, 1.5.2.3
+        arena.write<std::uint32_t>(block + 0x200U, vtable);
+        arena.write<std::uint8_t>(block + 0x218U, 0U);
+        obs::recomp::GuestSession::hide_drawn_cursor(arena);
+        CHECK(arena.read<std::uint8_t>(block + 0x218U) == 1U);
+    }
     obs::recomp::GuestSession::set_pointer_over_menu(arena, true);
     CHECK(arena.read<std::uint8_t>(block + 0x138U) == 1U);
     obs::recomp::GuestSession::set_pointer_over_menu(arena, false);

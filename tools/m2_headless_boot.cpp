@@ -8,6 +8,7 @@
 //      until `wglCreateContext` (or exit/fault), printing full diagnostics.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <csetjmp>
 #include <cstdint>
@@ -359,8 +360,10 @@ int main(int argc, char** argv) {
 
     // Whether any function of the three images reads flags across a call. Only needed to translate.
     // For the GOG 1.5.1.8 files every hit was looked at: tables mistaken for code, `pushfd` in crash
-    // reports, and `_chkesp`, which only debug builds call. Other files must have no hit at all.
-    constexpr std::uint64_t kReviewedFlagReaders = 0x6FF61319CBFBE18AULL;
+    // reports, and `_chkesp`, which only debug builds call. 1.5.2.3 has the same hits: its code differs in
+    // data addresses and one constant. Other files must have no hit at all.
+    constexpr std::array<std::uint64_t, 2> kReviewedFlagReaders = {0x6FF61319CBFBE18AULL,   // 1.5.1.8
+                                                                   0xFF39149CB9B75B92ULL};  // 1.5.2.3
     int flags_private = -1;
     const auto private_flags = [&]() {
         if (flags_private >= 0) return flags_private != 0;
@@ -382,7 +385,10 @@ int main(int argc, char** argv) {
                 mix(va);
             }
         }
-        flags_private = crossing == 0U || fingerprint == kReviewedFlagReaders ? 1 : 0;
+        flags_private = crossing == 0U || std::find(kReviewedFlagReaders.begin(), kReviewedFlagReaders.end(),
+                                                      fingerprint) != kReviewedFlagReaders.end()
+                            ? 1
+                            : 0;
         std::printf("[flags] %zu possible reader(s) across calls, fingerprint 0x%016llx: %s\n", crossing,
                     static_cast<unsigned long long>(fingerprint),
                     flags_private != 0 ? "flags stay private" : "not reviewed, flags are stored at calls");

@@ -457,7 +457,8 @@ public:
     // shows the pointer of a mouse.
     static void hide_drawn_cursor(GuestArena& arena) {
         constexpr GuestAddr kUiManager = 0x00666A40U;
-        constexpr GuestAddr kUiCursorVtable = 0x0062A400U;
+        constexpr GuestAddr kUiCursorVtable1518 = 0x0062A400U;  // GOG 1.5.1.8
+        constexpr GuestAddr kUiCursorVtable1523 = 0x0062A3E8U;  // GOG 1.5.2.3
         GuestAddr p = kUiManager;
         for (const std::uint32_t next : {0x0CU, 0x08U, 0x00U}) {
             if (!arena.is_committed(p, 4U)) return;
@@ -465,7 +466,9 @@ public:
             if (p == 0U) return;
             p += next;
         }
-        if (!arena.is_committed(p, 0x1CU) || arena.read<std::uint32_t>(p) != kUiCursorVtable) return;
+        if (!arena.is_committed(p, 0x1CU)) return;
+        const std::uint32_t vtable = arena.read<std::uint32_t>(p);
+        if (vtable != kUiCursorVtable1518 && vtable != kUiCursorVtable1523) return;
         arena.write<std::uint8_t>(p + 0x18U, 1U);
     }
 
