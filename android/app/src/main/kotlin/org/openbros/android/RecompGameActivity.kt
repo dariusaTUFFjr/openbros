@@ -266,6 +266,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         applyPreferredRefreshRate(next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
         coherentBridge.setPageSettings(next.uiScale, next.hoverHoldMs)
+        coherentBridge.touchFeedback = next.hapticsEnabled
         if (OpenBrosNative.loaded) {
             OpenBrosNative.nativeUpdateRuntimeSettings(
                 next.fpsCap,

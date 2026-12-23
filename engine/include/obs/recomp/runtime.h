@@ -160,6 +160,10 @@ public:
 
     [[nodiscard]] GuestFn find(std::uint32_t va) const noexcept { return fns_.find(va); }
 
+    // Puts a native function in place of a translated one, before the guest's threads start. Calls from
+    // inside the same translated module do not come here and keep the translated one.
+    void replace(std::uint32_t va, GuestFn fn) { fns_.slot(va) = fn; }
+
     [[nodiscard]] std::size_t function_count() const noexcept { return fns_.size(); }
 
     // Registers a host shim at a synthetic 32-bit guest VA (`0x7F000000+`) so indirect calls

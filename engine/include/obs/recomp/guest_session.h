@@ -36,6 +36,7 @@
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
@@ -192,7 +193,6 @@ public:
         coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
         coherent_->on_load_url = cbs_.on_load_url;
         coherent_->on_advance = [this, &input_hub] {
-            hide_drawn_cursor(rt_->arena());
             set_pointer_over_menu(rt_->arena(), input_hub.begin_frame());
         };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
@@ -295,6 +295,8 @@ public:
                 if (error) *error = load_err;
                 return false;
             }
+            (void)native_image::install(*rt_, arena_, *heap_);
+            hide_cursor_before_drawing();
         }
         return true;
     }
@@ -453,8 +455,8 @@ public:
     [[nodiscard]] shim::Win32Shim* win32() noexcept { return win32_.get(); }
 
     // The game draws a cursor itself (0x51ebe9) unless its `UICursor` says that the system does (+0x18). Its
-    // scripts turn that off, so it is set again every frame: a touch screen has no cursor, and Android
-    // shows the pointer of a mouse.
+    // scripts turn that off, for example when a tap picks a skill, so it is set again right before the game
+    // looks: a touch screen has no cursor, and Android shows the pointer of a mouse.
     static void hide_drawn_cursor(GuestArena& arena) {
         constexpr GuestAddr kUiManager = 0x00666A40U;
         constexpr GuestAddr kUiCursorVtable1518 = 0x0062A400U;  // GOG 1.5.1.8
@@ -485,6 +487,22 @@ public:
     }
 
 private:
+    // 0x51ebd5, just before that check, is the only call of 0x579540.
+    void hide_cursor_before_drawing() {
+        constexpr GuestAddr kBeforeCursor = 0x00579540U;  // GOG 1.5.1.8 and 1.5.2.3
+        static std::atomic<GuestFn> original{nullptr};
+        static std::atomic<GuestArena*> arena{nullptr};
+        static constexpr GuestFn kHook = [](CpuState* s) {
+            hide_drawn_cursor(*arena.load(std::memory_order_acquire));
+            original.load(std::memory_order_acquire)(s);
+        };
+        arena.store(&arena_, std::memory_order_release);
+        const GuestFn translated = rt_->find(kBeforeCursor);
+        if (translated == nullptr || translated == kHook) return;
+        original.store(translated, std::memory_order_release);
+        rt_->replace(kBeforeCursor, kHook);
+    }
+
     struct LoadedPe {
         std::string dll_key;
         std::string tag;

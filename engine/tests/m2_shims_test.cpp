@@ -13,13 +13,18 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 #include <unordered_map>
 
+#include "obs/platform/archive_reader.h"
 #include "obs/platform/big_stack_thread.h"
+#include "obs/platform/dir_cache.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_critical_section.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/seh32.h"
 #include "obs/recomp/shim_ucrt32.h"
@@ -540,9 +545,230 @@ void test_big_stack_thread() {
     CHECK(touched == 3072);
 }
 
+void test_critical_section() {
+    obs::recomp::GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    const std::uint32_t va = arena.alloc_region(0x1000U, &err);
+    const obs::recomp::GuestCriticalSection cs(arena, va);
+    std::memset(arena.guest_ptr(va), 0xCD, 24U);  // what a heap block may hold before the game sets it up
+    cs.reset();
+    const auto never = [] { return false; };
+
+    // The owner may enter again. Other threads get in after as many leaves.
+    cs.enter(never);
+    CHECK(cs.try_enter());
+    std::thread([&] { CHECK(!cs.try_enter()); cs.leave(); }).join();  // not the owner: no effect
+    cs.leave();
+    std::thread([&] { CHECK(!cs.try_enter()); }).join();
+    cs.leave();
+    std::thread([&] { CHECK(cs.try_enter()); cs.leave(); }).join();
+
+    int counter = 0;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 20000; ++i) {
+                cs.enter(never);
+                ++counter;
+                cs.leave();
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    CHECK(counter == 80000);
+
+    // A stopped session does not wait for an owner that is gone.
+    std::thread([&] { cs.enter(never); }).join();
+    std::atomic<bool> stopping{false};
+    std::thread waiter([&] { cs.enter([&] { return stopping.load(); }); });
+    stopping.store(true);
+    waiter.join();
+}
+
+void test_archive_reader_and_dir_cache() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "obs_m2_archive_reader";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string path = (dir / "Data.zip").string();
+    std::string bytes(100000U, '\0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>((i * 31U + i / 257U) & 0xFFU);
+    std::ofstream(path, std::ios::binary) << bytes;
+
+    CHECK(obs::platform::SharedFile::open((dir / "none").string()) == nullptr);
+    CHECK(obs::platform::SharedFile::open(dir.string()) == nullptr);
+    const auto file = obs::platform::SharedFile::open(path);
+    CHECK(file != nullptr);
+    if (file == nullptr) return;
+    // The same seeks and reads as on a stdio file, with sizes around the buffer's.
+    obs::platform::ArchiveReader reader(file);
+    std::FILE* ref = std::fopen(path.c_str(), "rb");
+    std::vector<char> a(70000U);
+    std::vector<char> b(70000U);
+    std::uint32_t seed = 1U;
+    const auto next = [&seed](std::uint32_t n) { return (seed = seed * 1103515245U + 12345U) / 65536U % n; };
+    for (int i = 0; i < 3000; ++i) {
+        const int origin = static_cast<int>(next(3U));
+        const long offset = static_cast<long>(next(120000U)) - (origin == SEEK_SET ? 10000L : 60000L);
+        CHECK(reader.seek(offset, origin) == (std::fseek(ref, offset, origin) == 0));
+        const std::size_t n = next(4U) == 0U ? next(70000U) : next(40U);
+        const std::size_t got = reader.read(a.data(), n);
+        CHECK(got == std::fread(b.data(), 1U, n, ref));
+        CHECK(std::memcmp(a.data(), b.data(), got) == 0);
+        CHECK(reader.position() == static_cast<std::uint64_t>(std::ftell(ref)));
+    }
+    std::fclose(ref);
+
+    obs::platform::DirCache cache;
+    CHECK(cache.find(dir.string(), "DATA.ZIP") == "Data.zip");
+    CHECK(cache.find(dir.string(), "other.txt").empty());
+    CHECK(cache.find((dir / "none").string(), "x").empty());
+    // A folder that settled is remembered, and a change is still seen.
+    fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    CHECK(cache.find(dir.string(), "other.txt").empty());
+    CHECK(cache.find(dir.string(), "data.zip") == "Data.zip");
+    std::ofstream((dir / "Other.txt").string()) << "x";
+    CHECK(cache.find(dir.string(), "other.txt") == "Other.txt");
+    std::ofstream((dir / "other.txt").string()) << "x";
+    CHECK(cache.find(dir.string(), "other.txt") == "other.txt");
+    CHECK(cache.find(dir.string(), "Other.txt") == "Other.txt");
+    fs::remove((dir / "Data.zip"));
+    CHECK(cache.find(dir.string(), "data.zip").empty());
+    fs::remove_all(dir);
+}
+
+#if defined(OBS_HAS_ZLIB)
+// A PNG of `w` x `h` with every filter type in turn, its data split into small chunks.
+std::vector<std::uint8_t> make_png(std::uint32_t w, std::uint32_t h, std::uint32_t n, const std::vector<std::uint8_t>& px) {
+    std::vector<std::uint8_t> raw;
+    const std::size_t stride = std::size_t{w} * n;
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const std::uint32_t type = y % 5U;
+        raw.push_back(static_cast<std::uint8_t>(type));
+        for (std::size_t i = 0; i < stride; ++i) {
+            const auto at = [&](std::size_t back_rows, std::size_t back) {
+                return y < back_rows || i < back ? 0 : int{px[(y - back_rows) * stride + i - back]};
+            };
+            const int a = at(0, n);
+            const int b = at(1, 0);
+            const int c = at(1, n);
+            const int p = a + b - c;
+            const int pa = std::abs(p - a);
+            const int pb = std::abs(p - b);
+            const int pc = std::abs(p - c);
+            const int guess[5] = {0, a, b, (a + b) / 2, pa <= pb && pa <= pc ? a : (pb <= pc ? b : c)};
+            raw.push_back(static_cast<std::uint8_t>(px[y * stride + i] - guess[type]));
+        }
+    }
+    uLongf packed_size = compressBound(static_cast<uLong>(raw.size()));
+    std::vector<std::uint8_t> packed(packed_size);
+    CHECK(compress(packed.data(), &packed_size, raw.data(), static_cast<uLong>(raw.size())) == Z_OK);
+    std::vector<std::uint8_t> out = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    const auto put32 = [&](std::vector<std::uint8_t>& v, std::uint32_t x) {
+        for (int shift = 24; shift >= 0; shift -= 8) v.push_back(static_cast<std::uint8_t>(x >> shift));
+    };
+    const auto chunk = [&](const char* type, const std::uint8_t* data, std::size_t size) {
+        put32(out, static_cast<std::uint32_t>(size));
+        out.insert(out.end(), type, type + 4);
+        out.insert(out.end(), data, data + size);
+        put32(out, 0U);  // the CRC, which the game does not check
+    };
+    std::vector<std::uint8_t> header;
+    put32(header, w);
+    put32(header, h);
+    header.insert(header.end(), {8U, static_cast<std::uint8_t>(n == 4U ? 6U : 2U), 0U, 0U, 0U});
+    chunk("IHDR", header.data(), header.size());
+    chunk("tEXt", header.data(), 3U);
+    for (std::size_t i = 0; i < packed_size; i += 1000U) chunk("IDAT", packed.data() + i, std::min<std::size_t>(1000U, packed_size - i));
+    chunk("IEND", nullptr, 0U);
+    return out;
+}
+
+void test_native_png() {
+    using namespace obs::recomp;
+    for (const std::uint32_t n : {3U, 4U}) {
+        const std::uint32_t w = 61U;
+        const std::uint32_t h = 43U;
+        std::vector<std::uint8_t> px(std::size_t{w} * h * n);
+        for (std::size_t i = 0; i < px.size(); ++i) px[i] = static_cast<std::uint8_t>((i * i / 7U) ^ (i >> 3U));
+        const std::vector<std::uint8_t> file = make_png(w, h, n, px);
+        native_image::Png png;
+        CHECK(native_image::parse(file.data(), file.size(), png));
+        CHECK(png.width == w && png.height == h && png.channels == n);
+        std::vector<std::uint8_t> out(px.size());
+        CHECK(native_image::decode(png, out.data(), n));
+        CHECK(out == px);
+        std::vector<std::uint8_t> rgba(std::size_t{w} * h * 4U);
+        CHECK(native_image::decode(png, rgba.data(), 4U));
+        bool same = true;
+        for (std::size_t i = 0; i < std::size_t{w} * h; ++i) {
+            for (std::uint32_t k = 0; k < 4U; ++k) same = same && rgba[i * 4U + k] == (k < n ? px[i * n + k] : 255U);
+        }
+        CHECK(same);
+
+        // Cut short, or damaged: never an answer, never a read past the end.
+        for (std::size_t size = 0; size < file.size(); size += 97U) {
+            const std::vector<std::uint8_t> cut(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(size));
+            CHECK(!native_image::parse(cut.data(), cut.size(), png));
+        }
+        std::vector<std::uint8_t> bad = file;
+        bad[bad.size() / 2U] ^= 0x55U;
+        if (native_image::parse(bad.data(), bad.size(), png)) CHECK(!native_image::decode(png, out.data(), n));
+    }
+
+    // In place of the game's function: handles a PNG itself and passes everything else on.
+    GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    GuestHeap heap(arena);
+    Runtime rt(arena);
+    CHECK(arena.commit_range(0x005C4000U, 0x1000U, &err));
+    static int passed_on = 0;
+    passed_on = 0;
+    const FnRow row{0x005C4EA0U, 0U, [](CpuState* s) { ++passed_on; s->gpr[0] = 0U; }};
+    rt.add_table(&row, 1U);
+    CHECK(!native_image::install(rt, arena, heap));  // other code is there
+    const std::uint8_t start[10] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xB8, 0x00, 0x00, 0x00, 0xA1};
+    const std::uint8_t call[5] = {0xE8, 0xC9, 0xFD, 0xFF, 0xFF};
+    std::memcpy(arena.guest_ptr(0x005C4EA0U), start, sizeof(start));
+    std::memcpy(arena.guest_ptr(0x005C4EF2U), call, sizeof(call));
+    CHECK(native_image::install(rt, arena, heap));
+
+    const std::vector<std::uint8_t> px(12U, 9U);
+    const std::vector<std::uint8_t> file = make_png(2U, 2U, 3U, px);
+    const GuestAddr buffer = heap.alloc(file.size());
+    std::memcpy(arena.guest_ptr(buffer), file.data(), file.size());
+    const GuestAddr out = heap.alloc(12U, true);
+    const GuestAddr stack = heap.alloc(4096U) + 2048U;
+    CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    const auto load = [&](std::uint32_t size) {
+        const std::uint32_t words[7] = {0x0040DEADU, buffer, size, out, out + 4U, out + 8U, 4U};
+        std::memcpy(arena.guest_ptr(stack), words, sizeof(words));
+        cpu.gpr[4] = stack;
+        rt.hooks()->dispatch(&cpu, 0x005C4EA0U);
+        return cpu.gpr[0];
+    };
+    const GuestAddr pixels = load(static_cast<std::uint32_t>(file.size()));
+    CHECK(pixels != 0U && passed_on == 0);
+    CHECK(cpu.eip == 0x0040DEADU && cpu.gpr[4] == stack + 4U);
+    CHECK(arena.read<std::uint32_t>(out) == 2U && arena.read<std::uint32_t>(out + 4U) == 2U);
+    CHECK(arena.read<std::uint32_t>(out + 8U) == 4U);
+    CHECK(pixels != 0U && arena.read<std::uint32_t>(pixels) == 0xFF090909U);
+    CHECK(load(20U) == 0U && passed_on == 1);
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if defined(OBS_HAS_ZLIB)
+    test_native_png();
+#endif
+    test_critical_section();
+    test_archive_reader_and_dir_cache();
     test_big_stack_thread();
     test_heap_and_ucrt_and_seh();
     test_native_crt();

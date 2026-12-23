@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <csetjmp>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +38,7 @@
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
@@ -99,6 +102,7 @@ int main(int argc, char** argv) {
     bool target_arm64 = false;
     std::size_t jobs = 1U;
     std::string dump_frame_path;
+    std::string calls_path;
     std::size_t max_frames = 0U;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -116,6 +120,7 @@ int main(int argc, char** argv) {
                 emit_only = true;
             }
         }
+        else if (a == "--calls" && i + 1 < argc) calls_path = argv[++i];
         else if (a == "--dump-frame" && i + 1 < argc) dump_frame_path = argv[++i];
         else if (a == "--max-frames" && i + 1 < argc) max_frames = static_cast<std::size_t>(std::atoi(argv[++i]));
     }
@@ -219,6 +224,48 @@ int main(int argc, char** argv) {
     coherent.on_trigger_event = [](const std::string& name, const std::string& args) {
         std::printf("[coherent] TriggerEvent('%s', %s)\n", name.c_str(), args.c_str());
         std::fflush(stdout);
+    };
+
+    // `--calls <file>`: plays back what the page asked the game for, to measure a campaign start without
+    // a page. One call per line: milliseconds after the previous one was answered, name, JSON arguments.
+    struct PageCall {
+        std::chrono::milliseconds after{0};
+        std::string name;
+        std::string args;
+    };
+    std::vector<PageCall> page_calls;
+    if (!calls_path.empty()) {
+        std::ifstream in(calls_path);
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream fields(line);
+            long ms = 0;
+            PageCall call;
+            if (!(fields >> ms >> call.name)) continue;
+            call.after = std::chrono::milliseconds(ms);
+            std::getline(fields >> std::ws, call.args);
+            page_calls.push_back(std::move(call));
+        }
+        std::printf("[calls] %zu calls from %s\n", page_calls.size(), calls_path.c_str());
+    }
+    std::size_t next_page_call = 0U;
+    std::size_t answered_page_calls = 0U;
+    const auto page_start = std::chrono::steady_clock::now();
+    auto last_answer = page_start;
+    coherent.on_resolve_call = [&](int, const std::string&) {
+        ++answered_page_calls;
+        last_answer = std::chrono::steady_clock::now();
+    };
+    coherent.on_advance = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (next_page_call == page_calls.size() || answered_page_calls != next_page_call ||
+            now - last_answer < page_calls[next_page_call].after) {
+            return;
+        }
+        const PageCall& call = page_calls[next_page_call++];
+        std::printf("[calls] %.1f s: %s %.60s\n", std::chrono::duration<double>(now - page_start).count(),
+                    call.name.c_str(), call.args.c_str());
+        std::fflush(stdout);
+        coherent.enqueue_js_call(static_cast<int>(next_page_call), call.name, call.args);
     };
 
     // Configure Win32 & UCRT shims.
@@ -558,6 +605,8 @@ int main(int argc, char** argv) {
     std::printf("[runtime] registered %zu translated functions across 3 images\n", rt.function_count());
     std::fflush(stdout);
 
+    std::printf("[native] PNG loader: %s\n", obs::recomp::native_image::install(rt, arena, heap) ? "native" : "translated");
+
     // Install milestone stop & diagnostic fault handler (uses setjmp/longjmp on the main thread
     // to safely unwind out of `extern "C"` hooks without crossing noexcept boundaries).
     bool reached_wgl = false;
@@ -642,7 +691,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[summary] opened_files=%zu | CreateWindow=%zu | wglCreateContext=%zu | frames=%zu | draw_calls=%zu | shaders=%zu | coherent_binds=%zu | coherent_events=%zu\n",
-                win32.opened_files_log.size(), win32.create_window_count,
+                win32.opened_files, win32.create_window_count,
                 win32.wgl_create_count + gl_shim.wgl_create_count(), presented_frames,
                 gl_shim.draw_call_count(), gl_shim.shaders_translated(),
                 coherent.bound_handlers().size(), coherent.triggered_events().size());

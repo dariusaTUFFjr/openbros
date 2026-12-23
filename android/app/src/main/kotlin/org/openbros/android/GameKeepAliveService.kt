@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 /**
  * Foreground keep-alive service running in the `:recomp` process while Battle Brothers is live
@@ -20,6 +22,21 @@ class GameKeepAliveService : Service() {
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
+    }
+
+    // If the process ends while the player swipes the game away, Android starts this service again, only to
+    // tell it about the swipe: `onStartCommand` is not called then, and the notification is back.
+    override fun onCreate() {
+        super.onCreate()
+        Handler(Looper.getMainLooper()).postDelayed(::stopWithoutGame, 1000)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) = stopWithoutGame()
+
+    private fun stopWithoutGame() {
+        if (RecompGameActivity.openScreens.get() > 0) return
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -52,10 +69,7 @@ class GameKeepAliveService : Service() {
             stopSelf()
         }
         // Android may restart the service alone after a crash: there is no game to keep then.
-        if (RecompGameActivity.openScreens.get() == 0) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
+        stopWithoutGame()
         return START_NOT_STICKY
     }
 

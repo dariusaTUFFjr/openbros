@@ -17,7 +17,7 @@ object QuickOptionsStore {
         QuickOptionsState(
             uiScale = o.optDouble("uiScale", d.uiScale.toDouble()).toFloat().coerceIn(0.6f, 1f),
             fpsCap = o.optInt("fpsCap", d.fpsCap),
-            hoverHoldMs = o.optInt("hoverHoldMs", d.hoverHoldMs).coerceIn(150, 400),
+            hoverHoldMs = o.optInt("holdMs", d.hoverHoldMs).coerceIn(250, 700),
             masterVolume = o.optDouble("masterVolume", d.masterVolume.toDouble()).toFloat().coerceIn(0f, 1f),
             hapticsEnabled = o.optBoolean("hapticsEnabled", d.hapticsEnabled),
             hapticsStrength = o.optInt("hapticsStrength", d.hapticsStrength).coerceIn(10, 100)
@@ -33,7 +33,7 @@ object QuickOptionsStore {
                 JSONObject()
                     .put("uiScale", s.uiScale.toDouble())
                     .put("fpsCap", s.fpsCap)
-                    .put("hoverHoldMs", s.hoverHoldMs)
+                    .put("holdMs", s.hoverHoldMs)
                     .put("masterVolume", s.masterVolume.toDouble())
                     .put("hapticsEnabled", s.hapticsEnabled)
                     .put("hapticsStrength", s.hapticsStrength)

@@ -48,7 +48,7 @@ struct Win32Msg {
 };
 
 struct HexGestureConfig {
-    std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
+    std::uint32_t hover_hold_ms = 250U;     // 150..700 ms press-and-hold hover tooltip delay
     float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
     std::uint32_t drag_delay_ms = 60U;      // Time for a second finger to land: a pinch must not start as a drag
     float pinch_step = 1.25f;               // Finger distance ratio per wheel step: the game's own zoom per step
@@ -198,7 +198,7 @@ public:
 
     void set_hex_config(HexGestureConfig cfg) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
-        cfg.hover_hold_ms = std::clamp<std::uint32_t>(cfg.hover_hold_ms, 150U, 400U);
+        cfg.hover_hold_ms = std::clamp<std::uint32_t>(cfg.hover_hold_ms, 150U, 700U);
         hex_cfg_ = cfg;
     }
 

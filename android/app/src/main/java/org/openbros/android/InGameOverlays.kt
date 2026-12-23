@@ -45,7 +45,7 @@ import kotlin.math.roundToInt
 data class QuickOptionsState(
     val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
     val fpsCap: Int = 60,                       // 30 or 60 FPS
-    val hoverHoldMs: Int = 250,                 // 150 .. 400 ms long-press hover tooltip delay
+    val hoverHoldMs: Int = 400,                 // 250 .. 700 ms long-press hover tooltip delay
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
@@ -132,7 +132,7 @@ fun QuickOptionsOverlay(
                         Slider(
                             value = state.hoverHoldMs.toFloat(),
                             onValueChange = { onUpdate(state.copy(hoverHoldMs = it.roundToInt())) },
-                            valueRange = 150f..400f,
+                            valueRange = 250f..700f,
                         )
                     }
                     2 -> { // Audio & Combat Haptics

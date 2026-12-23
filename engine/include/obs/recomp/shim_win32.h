@@ -26,10 +26,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "obs/platform/archive_reader.h"
 #include "obs/platform/big_stack_thread.h"
+#include "obs/platform/dir_cache.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
+#include "obs/recomp/guest_critical_section.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/runtime.h"
@@ -149,7 +152,8 @@ public:
     // Track loaded module bases (`name_lower -> base_va`) for GetModuleHandleA/W & GetProcAddress.
     std::unordered_map<std::string, std::uint32_t> module_bases;
     std::unordered_map<std::string, std::uint32_t> dynamic_exports;
-    std::vector<std::string> opened_files_log;
+    std::vector<std::string> opened_files_log;  // the first ones
+    std::size_t opened_files = 0U;
     std::size_t wgl_create_count = 0U;
     std::size_t create_window_count = 0U;
 
@@ -160,7 +164,9 @@ public:
     }
 
     // Translates a Win32 path (relative or `C:\...`) to a host filesystem path (case-insensitive on Linux).
-    std::string map_win32_path(const std::string& raw) const {
+    // `absent`: set when the path is known not to exist, so that the caller need not look again.
+    std::string map_win32_path(const std::string& raw, bool* absent = nullptr) {
+        if (absent != nullptr) *absent = false;
         std::string p = raw;
         for (char& c : p) {
             if (c == '\\') c = '/';
@@ -228,36 +234,20 @@ public:
                 return it->second.host_path;
             }
             // Known absent inside read-only install tree -> return synthetic non-existent marker.
+            if (absent != nullptr) *absent = true;
             return std::string("\x01missing/") + rel_key;
         }
 
         // Resolve each component case-insensitively on POSIX hosts.
-        std::filesystem::path cur = host_root;
+        std::string cur = host_root;
+        bool found = true;
         for (std::size_t i = start_idx; i < parts.size(); ++i) {
-            const std::filesystem::path direct = cur / parts[i];
-            std::error_code ec;
-            if (std::filesystem::exists(direct, ec)) {
-                cur = direct;
-                continue;
-            }
-            const std::string want = lower_str(parts[i]);
-            bool matched = false;
-            if (std::filesystem::is_directory(cur, ec)) {
-                for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
-                    if (lower_str(entry.path().filename().string()) == want) {
-                        cur = entry.path();
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (!matched) {
-                cur = direct;
-                for (std::size_t j = i + 1U; j < parts.size(); ++j) cur /= parts[j];
-                break;
-            }
+            const std::string name = found ? dir_cache_.find(cur, parts[i]) : std::string();
+            found = !name.empty();
+            cur += "/" + (found ? name : parts[i]);
         }
-        return cur.string();
+        if (absent != nullptr) *absent = !found;
+        return cur;
     }
 
     bool bind(std::uint32_t slot_va, const std::string& dll_raw, const std::string& name) {
@@ -380,34 +370,27 @@ public:
                 }
             });
             // Real thread-safe sync primitives (`CRITICAL_SECTION`, `Event`, `WaitForSingleObject`).
-            if (name == "InitializeCriticalSection" || name == "InitializeSListHead") {
-                return reg_void_std(1, [](CpuState&) {});
+            if (name == "InitializeSListHead") return reg_void_std(1, [](CpuState&) {});
+            if (name == "InitializeCriticalSection" || name == "DeleteCriticalSection") {
+                return reg_void_std(1, [this](CpuState& s) { critical_section(s).reset(); });
             }
             if (name == "EnterCriticalSection") {
                 return reg_void_std(1, [this](CpuState& s) {
-                    // A thread that was stopped may still own it: do not wait for that owner.
-                    const auto cs = get_cs(rt_.stack_arg32(s, 0U));
-                    if (cs->try_lock()) return;
-                    while (!cs->try_lock_for(std::chrono::milliseconds(50))) {
-                        if (rt_.stopping()) return;
-                    }
+                    critical_section(s).enter([this] { return rt_.stopping(); });
                 });
             }
             if (name == "LeaveCriticalSection") {
-                return reg_void_std(1, [this](CpuState& s) {
-                    get_cs(rt_.stack_arg32(s, 0U))->unlock();
+                return reg_void_std(1, [this](CpuState& s) { critical_section(s).leave(); });
+            }
+            if (name == "InitializeCriticalSectionAndSpinCount") {
+                return reg_std(2, [this](CpuState& s) {
+                    critical_section(s).reset();
+                    return 1U;
                 });
             }
-            if (name == "DeleteCriticalSection") {
-                return reg_void_std(1, [this](CpuState& s) {
-                    std::lock_guard<std::mutex> lock(sync_mu_);
-                    crit_sections_.erase(rt_.stack_arg32(s, 0U));
-                });
-            }
-            if (name == "InitializeCriticalSectionAndSpinCount") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "TryEnterCriticalSection") {
                 return reg_std(1, [this](CpuState& s) {
-                    return get_cs(rt_.stack_arg32(s, 0U))->try_lock() ? 1U : 0U;
+                    return critical_section(s).try_enter() ? 1U : 0U;
                 });
             }
             if (name == "InterlockedFlushSList") return reg_std(1, [](CpuState&) { return 0U; });
@@ -518,8 +501,10 @@ public:
                                                 : arena_.read_cstr(rt_.stack_arg32(s, 0U));
                     const std::uint32_t access = rt_.stack_arg32(s, 1U);
                     const std::uint32_t disp = rt_.stack_arg32(s, 4U);
-                    const std::string host = map_win32_path(raw);
-                    if (!host.empty() && host[0] == '\x01') {
+                    const bool want_write = (access & 0x40000000U) != 0U;
+                    bool absent = false;
+                    const std::string host = map_win32_path(raw, &absent);
+                    if (absent && (!want_write || host[0] == '\x01')) {
                         proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
                         return 0xFFFFFFFFU;
                     }
@@ -528,7 +513,16 @@ public:
                         proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
                         return 0xFFFFFFFFU;
                     }
-                    const bool want_write = (access & 0x40000000U) != 0U;
+                    if (!want_write) {
+                        if (auto reader = open_archive(host)) {
+                            const std::uint32_t h = next_handle_++;
+                            open_files_[h] = {nullptr, host, std::move(reader)};
+                            log_opened(host);
+                            proc_.set_last_error(s.teb, 0U);
+                            return h;
+                        }
+                    }
+                    archives_.erase(host);  // handles that are open keep the old one
                     const char* mode = "rb";
                     if (want_write) {
                         if (disp == 2U || disp == 1U || disp == 5U) mode = "w+b";
@@ -548,8 +542,8 @@ public:
                         return 0xFFFFFFFFU;
                     }
                     const std::uint32_t h = next_handle_++;
-                    open_files_[h] = {fp, host};
-                    opened_files_log.push_back(host);
+                    open_files_[h] = {fp, host, nullptr};
+                    log_opened(host);
                     proc_.set_last_error(s.teb, 0U);
                     return h;
                 });
@@ -560,9 +554,9 @@ public:
                     const GuestAddr buf = rt_.stack_arg32(s, 1U);
                     const std::uint32_t n = rt_.stack_arg32(s, 2U);
                     const GuestAddr out_n = rt_.stack_arg32(s, 3U);
-                    auto it = open_files_.find(h);
-                    if (it == open_files_.end() || it->second.fp == nullptr || buf == 0U) return 0U;
-                    const std::size_t got = std::fread(arena_.guest_ptr(buf), 1U, n, it->second.fp);
+                    OpenFile* const file = find_file(h);
+                    if (file == nullptr || buf == 0U) return 0U;
+                    const std::size_t got = file->read(arena_.guest_ptr(buf), n);
                     if (out_n != 0U) arena_.write<std::uint32_t>(out_n, static_cast<std::uint32_t>(got));
                     return 1U;
                 });
@@ -573,9 +567,9 @@ public:
                     const GuestAddr buf = rt_.stack_arg32(s, 1U);
                     const std::uint32_t n = rt_.stack_arg32(s, 2U);
                     const GuestAddr out_n = rt_.stack_arg32(s, 3U);
-                    auto it = open_files_.find(h);
-                    if (it == open_files_.end() || it->second.fp == nullptr || buf == 0U) return 0U;
-                    const std::size_t put = std::fwrite(arena_.guest_ptr(buf), 1U, n, it->second.fp);
+                    OpenFile* const file = find_file(h);
+                    if (file == nullptr || file->fp == nullptr || buf == 0U) return 0U;
+                    const std::size_t put = std::fwrite(arena_.guest_ptr(buf), 1U, n, file->fp);
                     if (out_n != 0U) arena_.write<std::uint32_t>(out_n, static_cast<std::uint32_t>(put));
                     return 1U;
                 });
@@ -586,16 +580,16 @@ public:
                     const std::int32_t dist_lo = static_cast<std::int32_t>(rt_.stack_arg32(s, 1U));
                     const GuestAddr dist_hi_ptr = rt_.stack_arg32(s, 2U);
                     const std::uint32_t method = rt_.stack_arg32(s, 3U);
-                    auto it = open_files_.find(h);
-                    if (it == open_files_.end() || it->second.fp == nullptr) return 0xFFFFFFFFU;
+                    OpenFile* const file = find_file(h);
+                    if (file == nullptr) return 0xFFFFFFFFU;
                     std::int64_t dist = dist_lo;
                     if (dist_hi_ptr != 0U) {
                         const std::int32_t hi = arena_.read<std::int32_t>(dist_hi_ptr);
                         dist = (static_cast<std::int64_t>(hi) << 32) | static_cast<std::uint32_t>(dist_lo);
                     }
                     const int origin = method == 1U ? SEEK_CUR : (method == 2U ? SEEK_END : SEEK_SET);
-                    if (std::fseek(it->second.fp, static_cast<long>(dist), origin) != 0) return 0xFFFFFFFFU;
-                    const long pos = std::ftell(it->second.fp);
+                    if (!file->seek(dist, origin)) return 0xFFFFFFFFU;
+                    const std::int64_t pos = file->position();
                     if (dist_hi_ptr != 0U) {
                         arena_.write<std::int32_t>(dist_hi_ptr, static_cast<std::int32_t>((static_cast<std::uint64_t>(pos) >> 32U) & 0xFFFFFFFFULL));
                     }
@@ -608,11 +602,11 @@ public:
                     const std::int64_t dist = arena_.read<std::int64_t>(s.gpr[4] + 8U);
                     const GuestAddr new_pos = rt_.stack_arg32(s, 3U);
                     const std::uint32_t method = rt_.stack_arg32(s, 4U);
-                    auto it = open_files_.find(h);
-                    if (it == open_files_.end() || it->second.fp == nullptr) return 0U;
+                    OpenFile* const file = find_file(h);
+                    if (file == nullptr) return 0U;
                     const int origin = method == 1U ? SEEK_CUR : (method == 2U ? SEEK_END : SEEK_SET);
-                    if (std::fseek(it->second.fp, static_cast<long>(dist), origin) != 0) return 0U;
-                    if (new_pos != 0U) arena_.write<std::int64_t>(new_pos, static_cast<std::int64_t>(std::ftell(it->second.fp)));
+                    if (!file->seek(dist, origin)) return 0U;
+                    if (new_pos != 0U) arena_.write<std::int64_t>(new_pos, file->position());
                     return 1U;
                 });
             }
@@ -620,12 +614,9 @@ public:
                 return reg_file(2, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const GuestAddr hi_ptr = rt_.stack_arg32(s, 1U);
-                    auto it = open_files_.find(h);
-                    if (it == open_files_.end() || it->second.fp == nullptr) return 0xFFFFFFFFU;
-                    const long cur = std::ftell(it->second.fp);
-                    std::fseek(it->second.fp, 0, SEEK_END);
-                    const long end = std::ftell(it->second.fp);
-                    std::fseek(it->second.fp, cur, SEEK_SET);
+                    OpenFile* const file = find_file(h);
+                    if (file == nullptr) return 0xFFFFFFFFU;
+                    const std::int64_t end = file->size();
                     if (hi_ptr != 0U) arena_.write<std::uint32_t>(hi_ptr, static_cast<std::uint32_t>((static_cast<std::uint64_t>(end) >> 32U) & 0xFFFFFFFFULL));
                     return static_cast<std::uint32_t>(end & 0xFFFFFFFFULL);
                 });
@@ -640,8 +631,9 @@ public:
             if (name == "GetFileAttributesA") {
                 return reg_file(1, [this](CpuState& s) {
                     const std::string raw = arena_.read_cstr(rt_.stack_arg32(s, 0U));
-                    const std::string host = map_win32_path(raw);
-                    if (!host.empty() && host[0] == '\x01') {
+                    bool absent = false;
+                    const std::string host = map_win32_path(raw, &absent);
+                    if (absent) {
                         proc_.set_last_error(s.teb, 2U);
                         return 0xFFFFFFFFU;
                     }
@@ -651,19 +643,21 @@ public:
                         return 0xFFFFFFFFU;
                     }
                     std::error_code ec;
-                    if (!std::filesystem::exists(host, ec)) {
+                    const auto status = std::filesystem::status(host, ec);
+                    if (!std::filesystem::exists(status)) {
                         proc_.set_last_error(s.teb, 2U);
                         return 0xFFFFFFFFU;
                     }
-                    return std::filesystem::is_directory(host, ec) ? 0x10U : 0x20U;
+                    return std::filesystem::is_directory(status) ? 0x10U : 0x20U;
                 });
             }
             if (name == "GetFileAttributesExW") {
                 return reg_file(3, [this](CpuState& s) {
                     const std::string raw = read_wstr(rt_.stack_arg32(s, 0U));
-                    const std::string host = map_win32_path(raw);
+                    bool absent = false;
+                    const std::string host = map_win32_path(raw, &absent);
                     const GuestAddr out = rt_.stack_arg32(s, 2U);
-                    if (!host.empty() && host[0] == '\x01') {
+                    if (absent) {
                         proc_.set_last_error(s.teb, 2U);
                         return 0U;
                     }
@@ -1321,10 +1315,53 @@ private:
         return it != window_longs_.end() ? it->second : 0U;
     }
 
+    // An installed file opened for reading has `reader`, any other file `fp`.
     struct OpenFile {
         std::FILE* fp = nullptr;
         std::string host_path;
+        std::unique_ptr<platform::ArchiveReader> reader;
+
+        [[nodiscard]] std::size_t read(void* dst, std::size_t n) {
+            return reader != nullptr ? reader->read(dst, n) : std::fread(dst, 1U, n, fp);
+        }
+        [[nodiscard]] bool seek(std::int64_t offset, int origin) {
+            return reader != nullptr ? reader->seek(offset, origin)
+                                     : std::fseek(fp, static_cast<long>(offset), origin) == 0;
+        }
+        [[nodiscard]] std::int64_t position() const {
+            return reader != nullptr ? static_cast<std::int64_t>(reader->position())
+                                     : static_cast<std::int64_t>(std::ftell(fp));
+        }
+        [[nodiscard]] std::int64_t size() {
+            if (reader != nullptr) return static_cast<std::int64_t>(reader->size());
+            const long cur = std::ftell(fp);
+            std::fseek(fp, 0, SEEK_END);
+            const long end = std::ftell(fp);
+            std::fseek(fp, cur, SEEK_SET);
+            return static_cast<std::int64_t>(end);
+        }
     };
+
+    void log_opened(const std::string& host) {
+        if (opened_files++ < 32U) opened_files_log.push_back(host);
+    }
+
+    // Null if `h` is not an open file.
+    [[nodiscard]] OpenFile* find_file(std::uint32_t h) {
+        const auto it = open_files_.find(h);
+        return it != open_files_.end() ? &it->second : nullptr;
+    }
+
+    // Null if `host` is not an installed file.
+    [[nodiscard]] std::unique_ptr<platform::ArchiveReader> open_archive(const std::string& host) {
+        const auto inside = [&host](const std::string& dir) {
+            return !dir.empty() && host.size() > dir.size() && host[dir.size()] == '/' && host.compare(0U, dir.size(), dir) == 0;
+        };
+        if (!install_indexed_ || !inside(cfg_.install_host_dir) || inside(cfg_.user_docs_host_dir)) return nullptr;
+        auto& file = archives_[host];
+        if (file == nullptr) file = platform::SharedFile::open(host);
+        return file != nullptr ? std::make_unique<platform::ArchiveReader>(file) : nullptr;
+    }
     struct FindEntry {
         std::string name;
         bool is_dir = false;
@@ -1529,11 +1566,9 @@ private:
         multi_cv_.notify_all();
     }
 
-    std::shared_ptr<std::recursive_timed_mutex> get_cs(GuestAddr va) {
-        std::lock_guard<std::mutex> lock(sync_mu_);
-        auto& ptr = crit_sections_[va];
-        if (!ptr) ptr = std::make_shared<std::recursive_timed_mutex>();
-        return ptr;
+    // The one that the first argument of the call points to.
+    [[nodiscard]] GuestCriticalSection critical_section(const CpuState& s) {
+        return {arena_, rt_.stack_arg32(s, 0U)};
     }
 
     std::shared_ptr<EventObj> find_event(std::uint32_t h) {
@@ -1576,6 +1611,8 @@ private:
     Win32Config cfg_;
     bool install_indexed_ = false;
     std::unordered_map<std::string, InstallEntry> install_index_;
+    platform::DirCache dir_cache_;
+    std::unordered_map<std::string, std::shared_ptr<const platform::SharedFile>> archives_;  // by host path
     std::string cur_dir_;
     std::chrono::steady_clock::time_point start_time_;
     std::atomic<std::uint32_t> next_handle_{0x100U};
@@ -1587,7 +1624,6 @@ private:
     std::uint32_t wnd_proc_ = 0U;  // guest WNDPROC of the single game window
     std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;
     std::mutex sync_mu_;
-    std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_timed_mutex>> crit_sections_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
     std::vector<platform::BigStackThread> worker_threads_;
     GuestAddr galaxy_obj_va_ = 0U;

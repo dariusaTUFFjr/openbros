@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.net.Uri
 import android.util.Log
+import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -52,7 +53,10 @@ class CoherentWebViewBridge(
     private val waiting = ArrayDeque<String>()
     @Volatile
     private var uiScale = 1f
-    private var hoverHoldMs = 250
+    private var hoverHoldMs = 400
+
+    /** A short vibration when a button is pressed or a tooltip is held open. */
+    var touchFeedback = true
 
     private var worldPointer = WorldPointer.ON // as the page has it
 
@@ -140,6 +144,7 @@ class CoherentWebViewBridge(
         if (!pageReady) return // `onPageReady` applies the current values
         webView.evaluateJavascript(
             "window.__obsHoverMs = $hoverHoldMs;" +
+                "window.__obsDp = ${pageWidth() * webView.resources.displayMetrics.density / webView.width.coerceAtLeast(1)};" +
                 "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
             null
         )
@@ -187,13 +192,16 @@ class CoherentWebViewBridge(
         applyPageSettings()
     }
 
-    /** Asks the page whether an HTML element is at this position (0..1 of the view's size). */
-    fun hitTestUi(fx: Float, fy: Float, onResult: (hitsUi: Boolean) -> Unit) {
+    /**
+     * Asks the page whether an HTML element is at this position (0..1 of the view's size). A [finger]
+     * also hits a button that it narrowly misses.
+     */
+    fun hitTestUi(fx: Float, fy: Float, finger: Boolean = false, onResult: (hitsUi: Boolean) -> Unit) {
         if (!pageReady) {
             onResult(false)
             return
         }
-        webView.evaluateJavascript("window.__obsHitTest($fx, $fy)") { raw -> onResult(raw == "true") }
+        webView.evaluateJavascript("window.__obsHitTest($fx, $fy, $finger)") { raw -> onResult(raw == "true") }
     }
 
     /** Gamepad cursor on the page. [type] is `move`, `down`, `up` or `wheel` ([value] = notches up). */
@@ -222,6 +230,12 @@ class CoherentWebViewBridge(
         }
 
         @JavascriptInterface
+        fun feedback(held: Boolean) {
+            val kind = if (held) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.VIRTUAL_KEY
+            webView.post { if (touchFeedback) webView.performHapticFeedback(kind) }
+        }
+
+        @JavascriptInterface
         fun textFocus(focused: Boolean, fieldY: Float) { // middle of the field, 0 to 1 of the page's height
             textFieldFocused = focused
             webView.post { onTextFocus(focused, fieldY) }
@@ -231,7 +245,8 @@ class CoherentWebViewBridge(
     companion object {
         // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
         private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
-            ".ui-control.button-4>.label{margin-top:0.8rem!important}"
+            ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
+            ".obs-pressed{filter:brightness(1.35)}"
         const val VIRTUAL_HOST = "coui.openbros.local"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
@@ -298,7 +313,8 @@ class CoherentWebViewBridge(
             (function() {
                 if (window.__obsBridgeInstalled) return;
                 window.__obsBridgeInstalled = true;
-                window.__obsHoverMs = 250;
+                window.__obsHoverMs = 400;
+                window.__obsDp = 2; // CSS pixels of the page in one dp of the screen
                 var nextCallId = 1;
                 var pendingCalls = {};
 
@@ -442,14 +458,47 @@ class CoherentWebViewBridge(
                     }
                     return false;
                 }
-                window.__obsHitTest = function(fx, fy) {
+                window.__obsHitTest = function(fx, fy, finger) {
                     var x = fx * window.innerWidth, y = fy * window.innerHeight;
                     var isUi = document.elementsFromPoint(x, y).some(function(el) {
                         return el !== document.body && el !== document.documentElement && isDrawn(el) && !isFaded(el);
                     });
+                    if (!isUi && finger) isUi = !!buttonNear(x, y, 6);
                     if (!isUi) hover(null, x, y); // a touch on the map closes a menu's tooltip
                     return isUi;
                 };
+
+                // The button that this element belongs to: what has a click handler, but no whole screen.
+                function buttonOf(el) {
+                    for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+                        var events = window.jQuery && window.jQuery._data(el, 'events');
+                        if (!/^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && !el.classList.contains('skill') &&
+                            !(events && (events.click || events.mousedown))) continue;
+                        var box = el.getBoundingClientRect();
+                        return box.width * box.height < window.innerWidth * window.innerHeight / 8 ? el : null;
+                    }
+                    return null;
+                }
+                function distance(el, x, y) {
+                    var box = el.getBoundingClientRect();
+                    return Math.hypot(Math.max(box.left - x, 0, x - box.right), Math.max(box.top - y, 0, y - box.bottom));
+                }
+                // The game's buttons were made for a mouse and are smaller than a finger: the closest one
+                // within `dp` of the touch, as the element that is there.
+                function buttonNear(x, y, dp) {
+                    var best = null, bestDistance = dp * window.__obsDp;
+                    for (var ring = 1; ring <= 2; ring++) {
+                        for (var i = 0; i < 8; i++) {
+                            var r = dp * window.__obsDp * ring / 2, a = i * Math.PI / 4;
+                            var el = document.elementFromPoint(x + r * Math.cos(a), y + r * Math.sin(a));
+                            var found = el && buttonOf(el);
+                            if (!found || isFaded(found)) continue;
+                            var d = distance(found, x, y);
+                            if (d < bestDistance) { best = el; bestDistance = d; }
+                        }
+                    }
+                    return best;
+                }
 
                 // 3. Mouse events
                 var hovered = null;
@@ -518,14 +567,27 @@ class CoherentWebViewBridge(
                 // 5. Touch: tap = click, hold = tooltip, two fingers = right click, swipe on a list = scroll.
                 // `preventDefault` stops the browser from sending its own second set of mouse events.
                 var timer = null, held = false, moved = false, active = false, button = 0;
-                var startX = 0, startY = 0, scroller = null, scrollTop = 0;
+                var startX = 0, startY = 0, scroller = null, scrollTop = 0, lit = null;
+                var DRAGGABLE = '[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h';
+
+                function light(el) {
+                    if (lit) lit.classList.remove('obs-pressed');
+                    lit = el;
+                    if (lit) lit.classList.add('obs-pressed');
+                }
+                // Like Android's own buttons: a finger may slide on a button, and a little off it.
+                function stillOn(x, y) {
+                    var el = pressTarget && !scroller && !pressTarget.closest(DRAGGABLE) && buttonOf(pressTarget);
+                    return !!el && el.isConnected && distance(el, x, y) <= 10 * window.__obsDp;
+                }
 
                 function end(x, y, click) {
                     clearTimeout(timer);
+                    light(null);
                     if (!active) return;
                     active = false;
                     if (scroller) scroller = null;
-                    if (pressed) release(document.elementFromPoint(x, y), x, y, button, click);
+                    if (pressed) release(click ? pressTarget : document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
                 }
                 // The page's checkboxes stop `touchend` on its way up, so it is taken on the way down and
@@ -539,7 +601,7 @@ class CoherentWebViewBridge(
                 document.addEventListener('touchend', function(e) {
                     e.preventDefault();
                     if (e.touches.length !== 0 || !e.isTrusted) return;
-                    var t = e.changedTouches[0], click = !held && !moved;
+                    var t = e.changedTouches[0], click = !held && (!moved || stillOn(t.clientX, t.clientY));
                     finish = function() { end(t.clientX, t.clientY, click); };
                     setTimeout(finishTouch, 0);
                 }, { passive: false, capture: true });
@@ -560,19 +622,26 @@ class CoherentWebViewBridge(
                     startX = x; startY = y;
                     button = 0;
                     var target = document.elementFromPoint(x, y);
+                    if (!buttonOf(target)) target = buttonNear(x, y, 10) || target;
                     hover(target, x, y);
                     fireMouse(target, 'mousemove', x, y, 0);
                     press(target, x, y, button);
-                    timer = setTimeout(function() { held = true; }, window.__obsHoverMs);
+                    light(buttonOf(target));
+                    if (lit) window.OpenBrosNative.feedback(false);
+                    timer = setTimeout(function() {
+                        held = true;
+                        if (lit) window.OpenBrosNative.feedback(true);
+                        light(null); // letting go now only closes the tooltip
+                    }, window.__obsHoverMs);
                 }, { passive: false });
 
                 document.addEventListener('touchmove', function(e) {
                     e.preventDefault();
                     if (!active || e.touches.length !== 1 || !e.isTrusted) return;
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
-                    if (!moved && Math.hypot(x - startX, y - startY) > 8) {
+                    if (!moved && Math.hypot(x - startX, y - startY) > 8 * window.__obsDp) {
                         moved = true;
-                        clearTimeout(timer);
+                        if (!stillOn(x, y)) clearTimeout(timer);
                         // A vertical swipe scrolls a list, unless it starts on something to drag.
                         if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
                             !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h')) {
@@ -584,10 +653,13 @@ class CoherentWebViewBridge(
                         }
                     }
                     if (scroller) {
+                        light(null);
                         window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
                         return;
                     }
-                    var el = document.elementFromPoint(x, y);
+                    // On a button the finger keeps it, also where it only touched the edge.
+                    var on = !moved || stillOn(x, y), el = on ? pressTarget : document.elementFromPoint(x, y);
+                    light(on && !held && pressTarget ? buttonOf(pressTarget) : null);
                     hover(el, x, y);
                     fireMouse(el || pressTarget, 'mousemove', x, y, button);
                 }, { passive: false });

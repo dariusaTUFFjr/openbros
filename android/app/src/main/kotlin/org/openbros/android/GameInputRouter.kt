@@ -32,7 +32,7 @@ class GameInputRouter(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) ask(event.x, event.y)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) ask(event.x, event.y, event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER)
         route(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (target != Target.ASKING) target = Target.NONE
@@ -77,12 +77,12 @@ class GameInputRouter(
         }
     }
 
-    private fun ask(x: Float, y: Float) {
+    private fun ask(x: Float, y: Float, finger: Boolean) {
         waiting.forEach { it.recycle() }
         waiting.clear()
         target = Target.ASKING
         val asked = ++gesture
-        bridge.hitTestUi(x / width.coerceAtLeast(1), y / height.coerceAtLeast(1)) { onPage ->
+        bridge.hitTestUi(x / width.coerceAtLeast(1), y / height.coerceAtLeast(1), finger) { onPage ->
             if (asked == gesture && target == Target.ASKING) decide(if (onPage) Target.PAGE else Target.GAME)
         }
     }
