@@ -26,6 +26,7 @@
 #include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
+#include "obs/platform/sampler.h"
 #include "obs/platform/save_inspector.h"
 #include "obs/platform/smaps_summary.h"
 #include "obs/platform/vfs.h"
@@ -388,6 +389,7 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
         __android_log_print(ANDROID_LOG_INFO, "OpenBros", "Starting Battle Brothers ARM64 runtime (%zu functions)",
                             running->function_count());
         std::string stop_reason;
+        const auto sampler = obs::platform::ThreadSampler::start_if_wanted(scfg.user_docs_dir + "/../profile");
         (void)running->run(&stop_reason);
         std::unique_ptr<obs::recomp::GuestSession> done;
         {

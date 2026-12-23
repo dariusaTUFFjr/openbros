@@ -606,7 +606,7 @@ class CoherentWebViewBridge(
                 // 5. Touch: tap = click, hold = tooltip, two fingers = right click, swipe on a list = scroll.
                 // `preventDefault` stops the browser from sending its own second set of mouse events.
                 var timer = null, held = false, moved = false, active = false, button = 0;
-                var startX = 0, startY = 0, scroller = null, scrollTop = 0, lit = null;
+                var startX = 0, startY = 0, startTime = 0, scroller = null, scrollTop = 0, lit = null;
                 var DRAGGABLE = '[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h';
 
                 function light(el) {
@@ -672,7 +672,7 @@ class CoherentWebViewBridge(
                     }
                     if (e.touches.length !== 1) return;
                     active = true; held = false; moved = false;
-                    startX = x; startY = y;
+                    startX = x; startY = y; startTime = Date.now();
                     button = 0;
                     var target = document.elementFromPoint(x, y);
                     if (!buttonOf(target)) target = buttonNear(x, y, 10) || target;
@@ -694,6 +694,9 @@ class CoherentWebViewBridge(
                     }, window.__obsHoverMs);
                 }, { passive: false });
 
+                // On the way down, before the game's own drag code: that picks an item up at the first pixel. Here it
+                // only sees a finger that really moves, and none that scrolls. In a list a swipe up or down that
+                // starts on an item scrolls too; the item is picked up sideways, or after holding it a moment.
                 document.addEventListener('touchmove', function(e) {
                     e.preventDefault();
                     if (!active || e.touches.length !== 1 || !e.isTrusted) return;
@@ -701,31 +704,36 @@ class CoherentWebViewBridge(
                     if (!moved && Math.hypot(x - startX, y - startY) > 8 * window.__obsDp) {
                         moved = true;
                         if (!stillOn(x, y)) clearTimeout(timer);
-                        // A vertical swipe scrolls a list, unless it starts on something to drag.
-                        if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
-                            !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h')) {
-                            scroller = pressTarget.closest('.aciScrollBar'); // every list of the game
-                            if (scroller) {
-                                scrollTop = scroller.querySelector('.aciSb_cnt').scrollTop;
+                        var list = pressTarget && pressTarget.closest('.aciScrollBar'); // every list of the game
+                        if (list && !pressTarget.closest('.aciSb_bar_v, .aciSb_bar_h') &&
+                            Math.abs(y - startY) > Math.abs(x - startX)) {
+                            var content = list.querySelector('.aciSb_cnt'), item = pressTarget.closest(DRAGGABLE);
+                            if (content && (!item || (Date.now() - startTime < 250 &&
+                                content.scrollHeight > content.clientHeight + 2))) {
+                                scroller = list;
+                                scrollTop = content.scrollTop;
                                 cancelPress();
+                                clearTimeout(timer);
                                 if (pressed) release(pressTarget, x, y, button, false);
                                 hover(null, x, y);
+                                light(null);
                             }
                         }
-                        pressNow();
+                        if (!scroller) pressNow();
                     }
                     if (scroller) {
-                        light(null);
+                        e.stopImmediatePropagation();
                         window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
                         return;
                     }
+                    if (!moved) e.stopImmediatePropagation();
                     if (waitingPress) return;
                     // On a button the finger keeps it, also where it only touched the edge.
                     var on = !moved || stillOn(x, y), el = on ? pressTarget : document.elementFromPoint(x, y);
                     light(on && !held && pressTarget ? buttonOf(pressTarget) : null);
                     hover(el, x, y);
                     fireMouse(el || pressTarget, 'mousemove', x, y, button);
-                }, { passive: false });
+                }, { passive: false, capture: true });
 
                 // Android takes a touch away for a gesture, a call or a touch elsewhere. The game's drag code
                 // knows only `touchend`: without one the item stays in the air and nothing can be dragged again.
