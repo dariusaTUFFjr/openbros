@@ -16,7 +16,7 @@ which automated checks it passed; they do not mean that everything works well in
 | Touch: camera drag, item drag | Work on the phone: the map and the item follow the finger. |
 | Touch: tap to move, tooltips of the map | Work on the phone, in battle and on the world map. |
 | Touch: checkboxes, swiping a list | Work on the phone. |
-| Touch: pinch | Zooms the world map, but raced to the end; now one step per 1.25x of finger distance, not tested on the phone yet. |
+| Touch: pinch | Works on the phone: the size of the world map follows the distance between the fingers. |
 | Leaving and returning | Home and back by the icon works in a battle. |
 | Sound | The phone plays the game's stream; not confirmed by ear yet. |
 | Automatic keyboard for text fields | Works on the phone: opens, the picture moves up, closes. |
@@ -29,7 +29,10 @@ which automated checks it passed; they do not mean that everything works well in
   does not spin, and music is decoded at low priority. Measured near the company: 59.9 at fast speed, no late
   frames. Zoomed out it was still 50 to 51, with about 45 of 267 frames late.
 - There a worker's job took about 4 ms on a fast core and 10 to 36 ms on a slow one, and Android still moved
-  workers to slow cores. They now stay on the fast cores. **The effect of that is not measured yet.**
+  workers to slow cores. They now stay on the fast cores: no job took
+  longer than 14 ms. The same scene reached 51.5 to 57.4 (13 to 37 late frames), but 48 to 52 while a music track
+  loaded. What is left: about 12 ms of main thread work and 5 ms of waiting for workers, one after the other, in
+  a frame of 16.7 ms.
 - Calls through pointers use a flat lookup table instead of hash maps, a lock and a copied `std::function`.
 - `native_crt.h`: `memcpy`, `memmove`, `memset`, `memchr`, `strchr`, `strrchr` and `strstr` run as native
   code instead of translated DLL code. Number and text formatting makes fewer copies.
