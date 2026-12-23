@@ -495,6 +495,12 @@ Java_org_openbros_android_OpenBrosNative_nativeSurfaceDestroyed(JNIEnv*, jclass)
     if (old != nullptr) ANativeWindow_release(old);
 }
 
+// Before a session starts or its window changes: how many game pixels the screen is high at most.
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativeSetViewHeight(JNIEnv*, jclass, jint pixels) {
+    obs::graphics::AspectScaler::set_view_height(static_cast<std::uint32_t>(pixels > 0 ? pixels : 0));
+}
+
 // Width in game pixels for a window size: the HTML UI is laid out at the same width.
 JNIEXPORT jint JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeLogicalWidth(JNIEnv*, jclass, jint width, jint height) {

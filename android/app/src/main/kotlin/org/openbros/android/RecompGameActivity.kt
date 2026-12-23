@@ -610,6 +610,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         val installDir = File(filesDir, "bb/install").absolutePath
         val userDocsDir = File(UserStorage.userDir(filesDir), "Documents").apply { mkdirs() }.absolutePath
         val recompCacheDir = UserStorage.recompSoCacheDir(filesDir).apply { mkdirs() }.absolutePath
+        // Battlefield and world map are shown larger on a phone, in step with the page's controls.
+        val large = CoherentWebViewBridge.phoneFactor(height / resources.displayMetrics.density)
+        OpenBrosNative.nativeSetViewHeight((1080 - 144 * large).roundToInt())
         coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(width, height)
         if (nativeSession == 0) {
             nativeSession = OpenBrosNative.nativeStartSession(

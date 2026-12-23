@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 
 namespace obs::graphics {
@@ -44,11 +45,22 @@ public:
 
     AspectScaler() = default;
 
+    // How many of the game's pixels the screen is high at most. Fewer pixels show a smaller part of the
+    // battlefield and the world map, larger. Applies from the next `configure` on.
+    static void set_view_height(std::uint32_t pixels) noexcept {
+        view_height().store(std::clamp(pixels, kMinLogicalHeight, kDefaultMaxLogicalHeight), std::memory_order_relaxed);
+    }
+    [[nodiscard]] static std::atomic<std::uint32_t>& view_height() noexcept {
+        static std::atomic<std::uint32_t> pixels{kDefaultMaxLogicalHeight};
+        return pixels;
+    }
+
     // Recomputes aspect-locked logical dimensions from the physical Android SurfaceView size
     // and optional user render scale (`render_scale` in [0.5, 1.0]).
     DisplayMetrics configure(std::uint32_t phys_w, std::uint32_t phys_h,
                              float render_scale = 1.0f,
-                             std::uint32_t max_logical_height = kDefaultMaxLogicalHeight) noexcept {
+                             std::uint32_t max_logical_height = 0U) noexcept {
+        if (max_logical_height == 0U) max_logical_height = view_height().load(std::memory_order_relaxed);
         phys_w = std::max<std::uint32_t>(phys_w, 320U);
         phys_h = std::max<std::uint32_t>(phys_h, 240U);
         render_scale = std::clamp(render_scale, 0.5f, 1.0f);

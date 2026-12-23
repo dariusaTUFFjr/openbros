@@ -84,6 +84,9 @@ object OpenBrosNative {
     external fun nativeSurfaceDestroyed()
 
     @JvmStatic
+    external fun nativeSetViewHeight(pixels: Int)
+
+    @JvmStatic
     external fun nativeLogicalWidth(width: Int, height: Int): Int
 
     @JvmStatic

@@ -145,6 +145,7 @@ class CoherentWebViewBridge(
         webView.evaluateJavascript(
             "window.__obsHoverMs = $hoverHoldMs;" +
                 "window.__obsDp = ${pageWidth() * webView.resources.displayMetrics.density / webView.width.coerceAtLeast(1)};" +
+                "document.documentElement.style.setProperty('--obs-large', '${largeFactor()}');" +
                 "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
             null
         )
@@ -158,8 +159,14 @@ class CoherentWebViewBridge(
     private fun pageWidth(): Int {
         val w = webView.width
         val h = webView.height
-        return if (w <= 0 || h <= 0) logicalWidth else (784f / uiScale * w / h).roundToInt()
+        // The widest menus need 1040: a screen that is almost square gets more lines instead.
+        return if (w <= 0 || h <= 0) logicalWidth else (784f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
     }
+
+    /** How much larger the controls are, where the screen is wide enough for them. */
+    private fun largeFactor(): Float =
+        phoneFactor(webView.height / webView.resources.displayMetrics.density) *
+            ((pageWidth() - 1040f) / 300f).coerceIn(0f, 1f)
 
     /** Puts the bridge in front of the page's own scripts, which call `engine` while they load. */
     private fun injectBridge(html: ByteArray): ByteArray {
@@ -246,7 +253,39 @@ class CoherentWebViewBridge(
         // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
         private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
             ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
-            ".obs-pressed{filter:brightness(1.35)}"
+            ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
+
+        // The game's controls are laid out for a mouse. `--obs-large` goes from 0, their size on a computer
+        // and on a tablet, to 1 on a phone. The skills stand in rows of six, not eight, to have the room.
+        private const val LARGE_CONTROLS_CSS = ":root{--obs-large:0}" +
+            ".turnsequencebar-module .skills-container{position:absolute!important;left:0!important;bottom:0!important;width:0!important;height:0!important;margin:0!important;transform-origin:0 100%;transform:scale(calc(1.15 + 0.25*var(--obs-large))) translateX(-10.9rem)}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+1){left:11.0rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+2){left:15.2rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+3){left:19.4rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+4){left:23.6rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+5){left:27.8rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+6){left:32.0rem!important;bottom:0!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+7){bottom:4.7rem!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+13){bottom:9.4rem!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+19){bottom:14.1rem!important}" +
+            ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+25){bottom:18.8rem!important}" +
+            ".turnsequencebar-module .top-container .buttons-container{transform:scale(calc(1 + 0.3*var(--obs-large)));transform-origin:0 100%}" +
+            ".tactical-screen .turnsequencebar-module{transform:scale(calc(1 + 0.1*var(--obs-large)));transform-origin:50% 100%;bottom:calc(2.6rem - 2rem*var(--obs-large))!important}" +
+            ".tactical-screen .topbar-container>.right-module-container{transform:scale(calc(1 + 0.25*var(--obs-large)));transform-origin:100% 0}" +
+            ".tactical-screen .topbar-container>.left-module-container,.new-log-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:0 0}" +
+            ".tactical-screen .topbar-container>.middle-module-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
+            ".tactical-speed-controls-container{transform:translateY(calc(0.8rem*var(--obs-large))) scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
+            ".world-screen>.topbar-container .left-module-container{transform:scale(calc(1 + 0.18*var(--obs-large)));transform-origin:0 0}" +
+            ".world-screen>.topbar-container .right-module-container{transform:scale(calc(1 + 0.18*var(--obs-large)));transform-origin:100% 0}" +
+            ".world-screen>.topbar-container .middle-module-container{transform:scale(calc(1 + 0.2*var(--obs-large)));transform-origin:50% 0}" +
+            ".world-screen>.active-contract-panel-container{transform:scale(calc(1 + 0.15*var(--obs-large)));transform-origin:100% 0;top:calc(6rem + 1.6rem*var(--obs-large))!important}" +
+            "html .default-font-very-small,html .title-font-very-small,html .text-font-very-small,html .description-font-very-small{font-size:calc(1.2rem + .12rem*var(--obs-large))}" +
+            "html .default-font-small,html .title-font-small,html .text-font-small,html .description-font-small{font-size:calc(1.4rem + .12rem*var(--obs-large))}" +
+            "html .default-font-medium,html .title-font-medium,html .text-font-medium,html .description-font-medium{font-size:calc(1.6rem + .12rem*var(--obs-large))}" +
+            "html .default-font-normal,html .title-font-normal,html .text-font-normal,html .description-font-normal{font-size:calc(1.8rem + .12rem*var(--obs-large))}"
+
+        /** 1 for a phone, 0 for a tablet, by the height of the screen in dp. */
+        fun phoneFactor(heightDp: Float): Float = ((600f - heightDp) / 200f).coerceIn(0f, 1f)
         const val VIRTUAL_HOST = "coui.openbros.local"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
