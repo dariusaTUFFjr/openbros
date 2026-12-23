@@ -30,7 +30,7 @@ class CoherentWebViewBridge(
     private val webView: WebView,
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
-    private val onTextFocus: (focused: Boolean) -> Unit,
+    private val onTextFocus: (focused: Boolean, fieldY: Float) -> Unit,
     private val onReady: () -> Unit,
 ) {
     /** Layout width of the page in CSS pixels: the width the game renders at. */
@@ -222,9 +222,9 @@ class CoherentWebViewBridge(
         }
 
         @JavascriptInterface
-        fun textFocus(focused: Boolean) {
+        fun textFocus(focused: Boolean, fieldY: Float) { // middle of the field, 0 to 1 of the page's height
             textFieldFocused = focused
-            webView.post { onTextFocus(focused) }
+            webView.post { onTextFocus(focused, fieldY) }
         }
     }
 
@@ -391,8 +391,12 @@ class CoherentWebViewBridge(
                     return !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable ||
                         (el.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|range)$/i.test(el.type)));
                 }
-                document.addEventListener('focusin', function(e) { window.OpenBrosNative.textFocus(isTextField(e.target)); });
-                document.addEventListener('focusout', function() { window.OpenBrosNative.textFocus(false); });
+                function reportFocus(el) {
+                    var text = isTextField(el), box = text ? el.getBoundingClientRect() : null;
+                    window.OpenBrosNative.textFocus(text, text ? (box.top + box.bottom) / 2 / window.innerHeight : 0);
+                }
+                document.addEventListener('focusin', function(e) { reportFocus(e.target); });
+                document.addEventListener('focusout', function() { reportFocus(null); });
 
                 // 2. The battle and the world map lie under see-through elements that fill the screen, so
                 // only an element that shows something counts.
@@ -458,8 +462,10 @@ class CoherentWebViewBridge(
                     fireMouse(el, 'mousedown', x, y, button);
                     if (button !== 2) {
                         // Synthetic events do not move the focus.
-                        if (isTextField(el)) el.focus();
-                        else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+                        if (isTextField(el)) {
+                            el.focus();
+                            reportFocus(el); // it may have had the focus, with the keyboard closed
+                        } else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
                     }
                 }
                 function release(el, x, y, button, click) {

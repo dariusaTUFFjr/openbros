@@ -8,15 +8,24 @@ which automated checks it passed; they do not mean that everything works well in
 | :--- | :--- |
 | Start, main menu, options | Works on the phone. |
 | Scenario battle | Played and won on the phone, with portraits and icons shown. |
-| New campaign | Works. Creating a world took 2 min 8 s (8 rejected maps, then one accepted); it was about 8 minutes before. |
+| New campaign | Works. Creating a world took 2 min 8 s (8 rejected maps, then one accepted) and 1 min 24 s (3 rejected); it was about 8 minutes before. |
+| World map | Works on the phone: camera, travelling, town, market (buying by dragging), recruits, events. |
+| Saving and loading | Saving works. Loading is not tested yet. |
+| Back to the main menu | Leaving a battle or a campaign crashed; fixed and tested with a scenario. |
 | Touch: camera drag, item drag | Work on the phone: the map and the item follow the finger. |
-| Touch: tap to move, tooltips of the map | Every tap on the map was ignored; fixed, not tested on the phone yet. |
+| Touch: tap to move, tooltips of the map | Work on the phone, in battle and on the world map. |
+| Touch: checkboxes, swiping a list | Neither worked; fixed, not tested on the phone yet. |
 | Touch: pinch | Not tested on the phone yet. |
 | Leaving and returning | Home and back by the icon works in a battle. |
 | Sound | The phone plays the game's stream; not confirmed by ear yet. |
-| Automatic keyboard for text fields | Implemented; not tested on the phone yet. |
+| Automatic keyboard for text fields | Did not appear, so a save could not be named; fixed, not tested on the phone yet. |
 
 ### Speed
+- World map, measured before the change below: 60 frames per second paused, 58.6 at normal speed and 57.8 at fast
+  speed. While music was being decoded, 42 of 457 frames were late. The main thread waits every frame for script
+  jobs of the game's worker threads, and those ran on the slow cores about 70% of the time.
+- Worker threads now ask for the fast cores too (`PerformanceHintSession`), waits end with the signal, waiting
+  does not spin, and music is decoded at low priority. **The effect is not measured yet.**
 - Calls through pointers use a flat lookup table instead of hash maps, a lock and a copied `std::function`.
 - `native_crt.h`: `memcpy`, `memmove`, `memset`, `memchr`, `strchr`, `strrchr` and `strstr` run as native
   code instead of translated DLL code. Number and text formatting makes fewer copies.

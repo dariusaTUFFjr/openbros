@@ -75,6 +75,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private val padButtonOnPage = HashMap<Int, Boolean>()
     private var wheelTriggerHeld = false
 
+    private var textFieldY = 0f // of the page's height
+    private var keyboardHeight = 0
+
     private val deadKeyAccumulator = NativeKeyboardMapper.DeadKeyAccumulator()
     private val gamepadBindings = GamepadBindings()
     private var virtualCursorX: Float = 960f
@@ -239,8 +242,22 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             )
         )
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            rootContainer.setOnApplyWindowInsetsListener { _, insets ->
+                keyboardHeight = insets.getInsets(WindowInsets.Type.ime()).bottom
+                keepTextFieldVisible()
+                insets
+            }
+        }
+
         setContentView(rootContainer)
         applyQuickOptions(quickOptionsState)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Without the input focus the page never says that one of its text fields got it.
+        if (hasFocus && ::coherentWebView.isInitialized) coherentWebView.requestFocus()
     }
 
     private fun applyQuickOptions(next: QuickOptionsState) {
@@ -265,7 +282,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     }
 
     /** Follows the focus of the game's text fields, for example a company name. */
-    private fun showSoftKeyboard(show: Boolean) {
+    private fun showSoftKeyboard(show: Boolean, fieldY: Float) {
+        textFieldY = fieldY
+        keepTextFieldVisible()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         if (show) {
             coherentWebView.requestFocus()
@@ -273,6 +292,17 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         } else {
             imm.hideSoftInputFromWindow(coherentWebView.windowToken, 0)
         }
+    }
+
+    /** Moves the picture up while the keyboard would cover the text field. */
+    private fun keepTextFieldVisible() {
+        val height = rootContainer.height
+        val shift = if (keyboardHeight > 0 && coherentBridge.textFieldFocused) {
+            ((height - keyboardHeight) / 2f - textFieldY * height).coerceIn(-keyboardHeight.toFloat(), 0f)
+        } else {
+            0f
+        }
+        rootContainer.translationY = shift
     }
 
     override fun onPause() {
@@ -450,7 +480,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         }
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    // Before the page sees it: a focused page would scroll with the stick.
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (OpenBrosNative.loaded &&
             (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
             event.actionMasked == MotionEvent.ACTION_MOVE
@@ -486,7 +517,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             wheelTriggerHeld = notch != 0
             return true
         }
-        return super.onGenericMotionEvent(event)
+        return super.dispatchGenericMotionEvent(event)
     }
 
     /** Pointer events that [GameInputRouter] found to be meant for the game world. */
