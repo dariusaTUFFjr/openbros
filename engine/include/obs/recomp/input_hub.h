@@ -51,7 +51,7 @@ struct HexGestureConfig {
     std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
     float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
     std::uint32_t drag_delay_ms = 60U;      // Time for a second finger to land: a pinch must not start as a drag
-    float pinch_wheel_sensitivity = 1.0f;   // Pinch distance -> WM_MOUSEWHEEL delta multiplier
+    float pinch_step = 1.25f;               // Finger distance ratio per wheel step: the game's own zoom per step
 };
 
 // Issue #16 (OpenWSE2): UTF-8 <-> `\uXXXX` JSON string escaping so Cyrillic, CJK, and Arabic
@@ -294,7 +294,8 @@ public:
             p1_id_ = pointer_id;
             p1_x_ = gx;
             p1_y_ = gy;
-            pinch_last_dist_ = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
+            pinch_start_dist_ = pinch_distance_locked();
+            pinch_steps_ = 0;
             pinch_moved_ = false;
             gesture_ = GestureState::two_finger;
             active_pointers_ = 2;
@@ -329,16 +330,17 @@ public:
             queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(ix, iy),
                               static_cast<std::uint32_t>(now_ms), ix, iy});
         } else if (active_pointers_ == 2) {
-            const float dist = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
-            const float delta = dist - pinch_last_dist_;
-            if (std::fabs(delta) >= 12.0f) {
-                pinch_moved_ = true;
-                pinch_last_dist_ = dist;
+            const float dist = pinch_distance_locked();
+            if (std::fabs(dist - pinch_start_dist_) >= 12.0f) pinch_moved_ = true;
+            // The game takes whole wheel steps only. The map's size follows the distance between the fingers,
+            // however many events that takes; more than half a step, so that a trembling finger does nothing.
+            const float level = std::log(dist / pinch_start_dist_) / std::log(hex_cfg_.pinch_step);
+            while (std::fabs(level - static_cast<float>(pinch_steps_)) >= 0.6f) {
+                const int step = level > static_cast<float>(pinch_steps_) ? 1 : -1;
+                pinch_steps_ += step;
                 const std::int32_t mx = static_cast<std::int32_t>(std::lround((p0_x_ + p1_x_) * 0.5f));
                 const std::int32_t my = static_cast<std::int32_t>(std::lround((p0_y_ + p1_y_) * 0.5f));
-                const std::int32_t wheel = static_cast<std::int32_t>(
-                    std::lround((delta > 0.0f ? 120.0f : -120.0f) * hex_cfg_.pinch_wheel_sensitivity));
-                const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(wheel)) << 16U) |
+                const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(120 * step)) << 16U) |
                                          current_mouse_wparam_locked();
                 queue_.push_back({hwnd_, wm::kMouseWheel, wp, pack_xy(mx, my),
                                   static_cast<std::uint32_t>(now_ms), mx, my});
@@ -480,6 +482,11 @@ private:
                           cursor_x_, cursor_y_, true, kFramesToLeave});
     }
 
+    // Not below 40: the ratio of two tiny distances says nothing.
+    float pinch_distance_locked() const noexcept {
+        return std::max(40.0f, std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_));
+    }
+
     void reset_gesture_locked() noexcept {
         active_pointers_ = 0;
         p0_id_ = p1_id_ = -1;
@@ -532,7 +539,8 @@ private:
     float p0_x_ = 0.0f, p0_y_ = 0.0f;
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
-    float pinch_last_dist_ = 0.0f;
+    float pinch_start_dist_ = 40.0f;
+    int pinch_steps_ = 0;  // wheel steps sent since the second finger landed
     bool pinch_moved_ = false;
     GestureState gesture_ = GestureState::idle;
 };

@@ -6,6 +6,7 @@
 #ifdef __ANDROID__
 
 #include <dlfcn.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -180,10 +182,44 @@ namespace {
 bool set_current_thread_nice(int nice) noexcept {
     return ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), nice) == 0;
 }
+
+[[nodiscard]] long read_cpu_number(int cpu, const char* file) noexcept {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
+    long value = 0;
+    if (std::FILE* f = std::fopen(path, "re")) {
+        if (std::fscanf(f, "%ld", &value) != 1) value = 0;
+        std::fclose(f);
+    }
+    return value;
+}
+
+// The cores with at least half the speed of the fastest one; none if that is all of them or just one.
+[[nodiscard]] cpu_set_t find_fast_cores() noexcept {
+    cpu_set_t fast;
+    CPU_ZERO(&fast);
+    const int count = static_cast<int>(std::min<long>(::sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE));
+    for (const char* file : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
+        long best = 0;
+        for (int i = 0; i < count; ++i) best = std::max(best, read_cpu_number(i, file));
+        if (best == 0) continue;
+        for (int i = 0; i < count; ++i) {
+            if (read_cpu_number(i, file) * 2 >= best) CPU_SET(i, &fast);
+        }
+        break;
+    }
+    if (CPU_COUNT(&fast) < 2 || CPU_COUNT(&fast) == count) CPU_ZERO(&fast);
+    return fast;
+}
 }  // namespace
 
 bool raise_current_thread_priority() noexcept { return set_current_thread_nice(-4); }
 bool lower_current_thread_priority() noexcept { return set_current_thread_nice(10); }
+
+bool keep_current_thread_on_fast_cores() noexcept {
+    static const cpu_set_t fast = find_fast_cores();
+    return CPU_COUNT(&fast) != 0 && ::sched_setaffinity(0, sizeof(fast), &fast) == 0;
+}
 
 }  // namespace obs::platform::android_perf
 

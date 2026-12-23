@@ -363,6 +363,7 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     cbs.on_stop = [](const std::string& reason) { notify_game_stopped(reason); };
     // The main thread waits for the workers' part of each frame, so they need the fast cores as well.
     cbs.on_guest_thread = [&adpf](bool running) {
+        if (running) (void)obs::platform::android_perf::keep_current_thread_on_fast_cores();
         if (adpf && !running) {
             adpf->remove_current_thread();
         } else if (running && !(adpf && adpf->add_current_thread())) {

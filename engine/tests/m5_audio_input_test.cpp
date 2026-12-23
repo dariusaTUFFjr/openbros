@@ -357,8 +357,8 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     // 4. 2-finger pinch -> WM_MOUSEWHEEL zoom
     hub.on_touch_down(0, 400.0f, 400.0f, 2000U);
     hub.on_touch_down(1, 500.0f, 400.0f, 2010U);
-    hub.on_touch_move(1, 560.0f, 400.0f, 2040U);  // Spread apart -> zoom in (+120)
-    hub.on_touch_up(1, 560.0f, 400.0f, 2060U);
+    hub.on_touch_move(1, 530.0f, 400.0f, 2040U);  // Spread apart -> zoom in (+120)
+    hub.on_touch_up(1, 530.0f, 400.0f, 2060U);
     hub.on_touch_up(0, 400.0f, 400.0f, 2070U);
     CHECK(!hub.begin_frame());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseWheel);
@@ -372,6 +372,33 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(cyr)) == cyr);
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(cjk)) == cjk);
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(ara)) == ara);
+
+    // The zoom depends on the distance between the fingers, not on the number of events, and pinching back undoes it.
+    for (const int parts : {1, 8, 200}) {
+        obs::recomp::shim::InputHub h;
+        const auto steps = [&h] {
+            obs::recomp::shim::Win32Msg w{};
+            int sum = 0;
+            for (int frame = 0; frame < 8; ++frame) {
+                (void)h.begin_frame();
+                while (h.peek_message(w, true)) {
+                    if (w.message == obs::recomp::shim::wm::kMouseWheel) sum += static_cast<std::int16_t>(w.wparam >> 16U) / 120;
+                }
+            }
+            return sum;
+        };
+        h.on_touch_down(0, 400.0f, 400.0f, 0U);
+        h.on_touch_down(1, 600.0f, 400.0f, 10U);
+        const auto part = [parts](int i) { return static_cast<float>(i) / static_cast<float>(parts); };
+        for (int i = 1; i <= parts; ++i) h.on_touch_move(1, 600.0f + 200.0f * part(i), 400.0f, 20U);
+        CHECK(steps() == 3);  // twice the distance: 1.25 * 1.25 * 1.25
+        for (int i = 1; i <= parts; ++i) h.on_touch_move(1, 800.0f - 200.0f * part(i), 400.0f, 30U);
+        CHECK(steps() == -3);
+        h.on_touch_move(1, 604.0f, 400.0f, 40U);
+        CHECK(steps() == 0);
+        h.on_touch_up(1, 604.0f, 400.0f, 50U);
+        h.on_touch_up(0, 400.0f, 400.0f, 60U);
+    }
 
     // A gesture that the system cancels must not click, and must release a drag. Characters beyond
     // U+FFFF arrive as two WM_CHAR messages.

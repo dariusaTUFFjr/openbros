@@ -43,6 +43,9 @@ private:
 
 bool raise_current_thread_priority() noexcept;
 bool lower_current_thread_priority() noexcept;  // for work that nothing on screen waits for
+// For a thread that a frame waits for. The session above only asks for fast cores: a thread that works in
+// short bursts still ends up on a slow one. Does nothing on a phone without at least two fast cores.
+bool keep_current_thread_on_fast_cores() noexcept;
 
 #else
 
@@ -68,6 +71,7 @@ private:
 
 inline bool raise_current_thread_priority() noexcept { return false; }
 inline bool lower_current_thread_priority() noexcept { return false; }
+inline bool keep_current_thread_on_fast_cores() noexcept { return false; }
 
 #endif
 
