@@ -9,8 +9,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <utility>
 #include <string>
 #include <thread>
 #include <vector>
@@ -795,6 +798,74 @@ void test_native_png() {
     CHECK(pixels != 0U && arena.read<std::uint32_t>(pixels) == 0xFF090909U);
     CHECK(load(20U) == 0U && passed_on == 1);
 }
+
+// What the game does to a decoded picture, statement by statement.
+void game_pixels(std::vector<std::uint8_t>& d, int w, int h, std::uint32_t flags) {
+    const auto at = [&](int x, int y) { return d.data() + (static_cast<std::ptrdiff_t>(y) * w + x) * 4; };
+    if ((flags & 0x10U) != 0U) {
+        for (int y = 0; 2 * y < h; ++y) {
+            for (int k = 0; k < w * 4; ++k) std::swap(at(0, y)[k], at(0, h - y - 1)[k]);
+        }
+    }
+    for (int tx = 0; (flags & 0x02U) != 0U && tx < w / 16; ++tx) {
+        for (int ty = 0; ty < h / 16; ++ty) {
+            std::uint32_t sum[4] = {};
+            const auto add = [&](int x0, int y0, int x1, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    for (int x = x0; x < x1; ++x) {
+                        if (at(x, y)[3] <= 16U) continue;
+                        for (int k = 0; k < 3; ++k) sum[k] += at(x, y)[k];
+                        ++sum[3];
+                    }
+                }
+            };
+            const int x0 = tx * 16, y0 = ty * 16;
+            int x1 = x0 + 16, y1 = y0 + 16;
+            bool clear = false;
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) clear = clear || at(x, y)[3] == 0U;
+            }
+            if (!clear) continue;
+            add(x0, y0, x1, y1);
+            if (sum[3] == 0U) {
+                x1 = std::min(w, x0 + 32);
+                y1 = std::min(h, y0 + 32);
+                add(std::max(0, x0 - 16), std::max(0, y0 - 16), x1, y1);
+            }
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    if (at(x, y)[3] != 0U) continue;
+                    for (int k = 0; k < 3; ++k) at(x, y)[k] = static_cast<std::uint8_t>(sum[3] != 0U ? sum[k] / sum[3] : 0U);
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; (flags & 0x01U) != 0U && i < d.size(); i += 4U) {
+        for (std::size_t k = 0; k < 3U; ++k) d[i + k] = static_cast<std::uint8_t>((d[i + 3U] * d[i + k] + 128U) >> 8U);
+    }
+}
+
+void test_picture_pixels() {
+    std::mt19937 rng(7U);
+    for (int round = 0; round < 200; ++round) {
+        const int w = 1 + static_cast<int>(rng() % 90U), h = 1 + static_cast<int>(rng() % 90U);
+        std::vector<std::uint8_t> a(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+        for (auto& v : a) v = static_cast<std::uint8_t>(rng());
+        for (int k = 0; k < 6; ++k) {  // areas that are solid, clear or nearly clear
+            const int x0 = static_cast<int>(rng() % 90U), y0 = static_cast<int>(rng() % 90U), size = static_cast<int>(rng() % 60U);
+            const auto alpha = static_cast<std::uint8_t>(k % 3 == 0 ? 255U : k % 3 == 1 ? 0U : rng() % 18U);
+            for (int y = y0; y < std::min(h, y0 + size); ++y) {
+                for (int x = x0; x < std::min(w, x0 + size); ++x) a[static_cast<std::size_t>((y * w + x) * 4 + 3)] = alpha;
+            }
+        }
+        std::vector<std::uint32_t> b(a.size() / 4U);
+        std::memcpy(b.data(), a.data(), a.size());
+        const std::uint32_t flags = rng() & 0x13U;
+        game_pixels(a, w, h, flags);
+        obs::recomp::native_image::prepare_pixels(b.data(), static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), flags);
+        CHECK(std::memcmp(a.data(), b.data(), a.size()) == 0);
+    }
+}
 #endif
 
 }  // namespace
@@ -802,6 +873,7 @@ void test_native_png() {
 int main() {
 #if defined(OBS_HAS_ZLIB)
     test_native_png();
+    test_picture_pixels();
 #endif
     test_critical_section();
     test_linked_calls();

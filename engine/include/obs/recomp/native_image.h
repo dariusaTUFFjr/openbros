@@ -18,6 +18,7 @@
 
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/picture_pixels.h"
 #include "obs/recomp/runtime.h"
 
 #if defined(OBS_HAS_ZLIB)
@@ -164,6 +165,24 @@ namespace detail {
 
 inline std::atomic<GuestFn> g_original{nullptr};
 inline std::atomic<GuestHeap*> g_heap{nullptr};
+inline std::atomic<GuestFn> g_load_picture{nullptr};
+inline thread_local GuestAddr t_picture = 0U;  // the picture object that this thread loads
+
+inline constexpr GuestAddr kLoadPicture = 0x00532340U;    // 1.5.1.8 and 1.5.2.3
+inline constexpr GuestAddr kPictureDecoded = 0x00532534U;  // where it goes on after `stbi_load_from_memory`
+inline constexpr std::uint32_t kPictureFlags = 0x48U;
+
+// thiscall: reads and decodes a picture, then changes its pixels as its flags say. `load_from_memory` does that
+// last part too and takes the flags away meanwhile, so that the game finds nothing left to do.
+inline void load_picture(CpuState* s) {
+    char* const flags = reinterpret_cast<char*>(static_cast<std::uintptr_t>(s->arena_base)) + s->gpr[1] + kPictureFlags;
+    std::uint32_t before = 0U;
+    std::memcpy(&before, flags, 4U);
+    const GuestAddr outer = std::exchange(t_picture, s->gpr[1]);
+    g_load_picture.load(std::memory_order_acquire)(s);
+    t_picture = outer;
+    std::memcpy(flags, &before, 4U);
+}
 
 // cdecl: stbi_uc* stbi_load_from_memory(const stbi_uc* buffer, int len, int* x, int* y, int* comp, int req_comp)
 inline void load_from_memory(CpuState* s) {
@@ -185,6 +204,13 @@ inline void load_from_memory(CpuState* s) {
             const std::uint32_t results[3] = {png.width, png.height, channels};
             for (std::uint32_t i = 0U; i < 3U; ++i) {
                 if (word(3U + i) != 0U) std::memcpy(base + word(3U + i), &results[i], 4U);
+            }
+            if (t_picture != 0U && word(0U) == kPictureDecoded && channels == 4U) {
+                std::uint32_t flags = 0U;
+                std::memcpy(&flags, base + t_picture + kPictureFlags, 4U);
+                prepare_pixels(reinterpret_cast<std::uint32_t*>(base + pixels), png.width, png.height, flags);
+                flags &= ~(kPremultiply | kFillClear | kFlip);
+                std::memcpy(base + t_picture + kPictureFlags, &flags, 4U);
             }
             std::atomic_thread_fence(std::memory_order_acq_rel);
             s->gpr[0] = pixels;
@@ -214,6 +240,16 @@ inline bool install(Runtime& rt, GuestArena& arena, GuestHeap& heap) {
     detail::g_original.store(original, std::memory_order_release);
     detail::g_heap.store(&heap, std::memory_order_release);
     rt.replace(kLoad, &detail::load_from_memory);
+
+    static constexpr std::uint8_t kCallLoad[5] = {0xE8, 0x6C, 0x29, 0x09, 0x00};           // call 0x5c4ea0
+    static constexpr std::uint8_t kTestFlip[8] = {0x8B, 0x43, 0x48, 0xC1, 0xE8, 0x04, 0xA8, 0x01};
+    const GuestFn picture = rt.find(detail::kLoadPicture);
+    if (picture != nullptr && picture != &detail::load_picture && arena.is_committed(detail::kLoadPicture, 0x800U) &&
+        std::memcmp(arena.guest_ptr(detail::kPictureDecoded - 5U), kCallLoad, sizeof(kCallLoad)) == 0 &&
+        std::memcmp(arena.guest_ptr(0x0053261EU), kTestFlip, sizeof(kTestFlip)) == 0) {
+        detail::g_load_picture.store(picture, std::memory_order_release);
+        rt.replace(detail::kLoadPicture, &detail::load_picture);
+    }
     return true;
 }
 
