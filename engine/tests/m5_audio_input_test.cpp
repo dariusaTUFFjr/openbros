@@ -297,23 +297,26 @@ void test_wav_mixer_haptics_and_irrklang() {
     CHECK(cpu.gpr[0] == 0U);
 }
 
-// The pointer stays on the map for the whole frame that took the last message, then leaves it.
-void check_pointer_leaves(obs::recomp::shim::InputHub& hub) {
+// The pointer stays on the map for the whole frame that took the last message, then leaves it. After a drag of
+// the map no tile is marked in the meantime.
+void check_pointer_leaves(obs::recomp::shim::InputHub& hub, bool dragged = false) {
     obs::recomp::shim::Win32Msg m{};
     CHECK(!hub.peek_message(m, true));
-    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
-    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
-    CHECK(hub.begin_frame());
+    CHECK(hub.begin_frame() == dragged && !hub.menus_take_mouse() && !hub.peek_message(m, true));
+    CHECK(hub.begin_frame() == dragged && !hub.menus_take_mouse() && !hub.peek_message(m, true));
+    CHECK(hub.begin_frame() && hub.menus_take_mouse());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
     CHECK(!hub.peek_message(m, true));
 }
 
-// The game sees the pointer in one frame, the press in the next and the release in the one after that.
+// The game sees the pointer for three frames, then the press, and the release in the frame after that.
 void check_click(obs::recomp::shim::InputHub& hub, std::uint32_t down, std::uint32_t up) {
     obs::recomp::shim::Win32Msg m{};
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && !m.over_page);
     for (const std::uint32_t expected : {down, up}) {
-        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        for (int frame = 0; frame < (expected == down ? 3 : 1); ++frame) {
+            CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        }
         CHECK(hub.peek_message(m, true) && m.message == expected);
     }
     check_pointer_leaves(hub);
@@ -419,7 +422,28 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
             up += m.message == obs::recomp::shim::wm::kLButtonUp ? 1 : 0;
         }
         CHECK(down == 1 && up == 1);
-        check_pointer_leaves(h);
+        check_pointer_leaves(h, true);
+        // A finger that rests and then moves drags the map, from where it became a drag and off the tiles.
+        h.on_touch_down(0, 100.0f, 100.0f, 100U);
+        h.tick_hover(400U);
+        h.on_touch_move(0, 104.0f, 100.0f, 410U);
+        h.on_touch_move(0, 120.0f, 100.0f, 420U);
+        h.on_touch_move(0, 150.0f, 100.0f, 430U);
+        h.on_touch_up(0, 150.0f, 100.0f, 440U);
+        std::vector<std::pair<std::uint32_t, bool>> seen;
+        for (int frame = 0; frame < 8; ++frame) {
+            // Off the tiles from the first message of the drag on, yet the menus do not take it.
+            CHECK(h.begin_frame() == (frame > 0) && h.menus_take_mouse() == (frame >= 3));
+            while (h.peek_message(m, true)) {
+                seen.emplace_back(m.message, m.map_drag);
+                if (m.message == obs::recomp::shim::wm::kLButtonDown) CHECK(m.pt_x == 120);
+            }
+        }
+        const std::vector<std::pair<std::uint32_t, bool>> expected{
+            {obs::recomp::shim::wm::kMouseMove, false},   {obs::recomp::shim::wm::kMouseMove, true},
+            {obs::recomp::shim::wm::kLButtonDown, true},  {obs::recomp::shim::wm::kMouseMove, true},
+            {obs::recomp::shim::wm::kLButtonUp, true},    {obs::recomp::shim::wm::kMouseMove, false}};
+        CHECK(seen == expected);
         // The first finger of a pinch moves before the second one lands, and a quick flick: no click.
         h.on_touch_down(0, 100.0f, 100.0f, 200U);
         h.on_touch_move(0, 130.0f, 100.0f, 220U);

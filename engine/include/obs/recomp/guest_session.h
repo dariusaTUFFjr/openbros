@@ -299,6 +299,7 @@ public:
             (void)native_image::install(*rt_, arena_, *heap_);
             hide_cursor_before_drawing();
             nap_while_loading();
+            let_map_drags_through(input_hub);
             rt_->link();
         }
         return true;
@@ -509,6 +510,32 @@ private:
         if (translated == nullptr || translated == kHook) return;
         original.store(translated, std::memory_order_release);
         rt_->replace(kBeforeCursor, kHook);
+    }
+
+    // 0x56ca50 passes a mouse message to the menus and says whether they took it, which is the note of
+    // `set_pointer_over_menu`. While the map is dragged that note only keeps the marker off its tiles: the
+    // game must still get the messages, or the map stands still.
+    void let_map_drags_through(shim::InputHub& input_hub) {
+        constexpr GuestAddr kMenusTakeMouse = 0x0056CA50U;  // GOG 1.5.1.8 and 1.5.2.3
+        static constexpr std::uint8_t kEnd[7] = {0x8A, 0x46, 0x38, 0x5B, 0x5F, 0x5E, 0x8B};  // mov al,[esi+0x38]
+        static std::atomic<GuestFn> original{nullptr};
+        static std::atomic<GuestArena*> arena{nullptr};
+        static std::atomic<shim::InputHub*> hub{nullptr};
+        static constexpr GuestFn kHook = [](CpuState* s) {
+            GuestArena& a = *arena.load(std::memory_order_acquire);
+            const GuestAddr note = s->gpr[1] + 0x38U;
+            const std::uint8_t before = a.read<std::uint8_t>(note);
+            a.write<std::uint8_t>(note, hub.load(std::memory_order_acquire)->menus_take_mouse() ? 1U : 0U);
+            original.load(std::memory_order_acquire)(s);
+            a.write<std::uint8_t>(note, before);
+        };
+        arena.store(&arena_, std::memory_order_release);
+        hub.store(&input_hub, std::memory_order_release);
+        const GuestFn translated = rt_->find(kMenusTakeMouse);
+        if (translated == nullptr || translated == kHook) return;
+        if (std::memcmp(arena_.guest_ptr(kMenusTakeMouse + 0x148U), kEnd, sizeof(kEnd)) != 0) return;
+        original.store(translated, std::memory_order_release);
+        rt_->replace(kMenusTakeMouse, kHook);
     }
 
     // 0x5261b0 runs what the thread that loads pictures wants done on the main thread. Loading a save calls it
