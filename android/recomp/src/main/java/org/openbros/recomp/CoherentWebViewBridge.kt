@@ -272,6 +272,8 @@ class CoherentWebViewBridge(
             ".tactical-screen .turnsequencebar-module{transform:scale(calc(1 + 0.1*var(--obs-large)));transform-origin:50% 100%;bottom:calc(2.6rem - 2rem*var(--obs-large))!important}" +
             ".tactical-screen .topbar-container>.right-module-container{transform:scale(calc(1 + 0.25*var(--obs-large)));transform-origin:100% 0}" +
             ".tactical-screen .topbar-container>.left-module-container,.new-log-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:0 0}" +
+            // The paper of the battle log ends before the text does.
+            ".tactical-screen .topbar-event-log-module .ui-control.list{background-size:100% 41.1rem!important}" +
             ".tactical-screen .topbar-container>.middle-module-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
             ".tactical-speed-controls-container{transform:translateY(calc(0.8rem*var(--obs-large))) scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
             ".world-screen>.topbar-container .left-module-container{transform:scale(calc(1 + 0.18*var(--obs-large)));transform-origin:0 0}" +
@@ -398,7 +400,7 @@ class CoherentWebViewBridge(
             for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
                 if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE') continue;
                 var b = c.getBoundingClientRect(), s;
-                if (b.width >= W * 0.25 && b.height >= H * 0.4 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
+                if (b.width >= W * 0.25 && b.height >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
                     s = getComputedStyle(c);
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
                     var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
@@ -417,6 +419,7 @@ class CoherentWebViewBridge(
         if (mine) w.style.removeProperty('transform'); // it has moved since, or its content has changed
         else if (getComputedStyle(w).transform !== 'none' || w.closest('.character-screen')) return;
         var W = innerWidth, H = innerHeight, b = w.getBoundingClientRect(), rim = 0.7 * r;
+        if (b.height < H * 0.4) return; // a small box may well belong at the side
         var k = Math.min(1, (W - 2 * rim) / b.width, (H - 2 * rim) / b.height);
         function shift(start, end, size, page) {
             var before = start, after = page - end, off = (after - before) / 2;
@@ -445,7 +448,16 @@ class CoherentWebViewBridge(
     // Text that touches the window's frame, which is part of its picture, or that its own box cuts off.
     function texts(w, r) {
         var walker = document.createTreeWalker(w, NodeFilter.SHOW_TEXT), range = document.createRange(), n, jobs = [];
-        var b = w.getBoundingClientRect(), count = 0;
+        var b = w.getBoundingClientRect(), count = 0, clips = new Map();
+        // Where the box around it cuts text off below, unless the text can be scrolled.
+        function clip(e) {
+            if (e === w || e.matches('.aciSb_cnt,.jspContainer,.scroll-container,.jspPane')) return Infinity;
+            if (!clips.has(e)) {
+                var cuts = getComputedStyle(e).overflowY === 'hidden';
+                clips.set(e, Math.min(clip(e.parentElement), cuts ? e.getBoundingClientRect().bottom : Infinity));
+            }
+            return clips.get(e);
+        }
         while ((n = walker.nextNode()) && count < 1500) {
             if (!/\S/.test(n.nodeValue)) continue;
             var e = n.parentElement;
@@ -457,6 +469,11 @@ class CoherentWebViewBridge(
             var block = e;
             while (block !== w && getComputedStyle(block).display === 'inline') block = block.parentElement;
             if (block === w) continue;
+            var end = clip(block), top = block.getBoundingClientRect().top;
+            if (t.bottom > end + 2 && t.height > 2 * parseFloat(s.fontSize) && end - top > 0.7 * (t.bottom - top)) {
+                jobs.push([block, 'font-size', (end - top) / (t.bottom - top) * parseFloat(s.fontSize) + 'px']);
+                continue;
+            }
             if (s.whiteSpace === 'nowrap' || range.getClientRects().length === 1) {
                 var over = block.scrollWidth - block.clientWidth;
                 if (over > 1 && block.childElementCount === 0 && getComputedStyle(block).overflowX === 'hidden' && !block.closest('input,textarea')) {

@@ -14,7 +14,7 @@ data class OpenBrosConfig(
     val activeProfile: String = "Vanilla",
     val aspectMode: String = "auto_widescreen", // "auto_widescreen", "fit_16_9"
     val uiScalePercent: Int = 100,              // 60..100: 100 is the largest that fits the screen
-    val fpsCap: Int = 60,                       // 30, 60, 0 (uncapped)
+    val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 (uncapped)
     val combatHaptics: Boolean = true,
     val ironmanCrashBackup: Boolean = true,
     val hardwareCursor: Boolean = true,

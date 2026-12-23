@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,7 +45,7 @@ import kotlin.math.roundToInt
  */
 data class QuickOptionsState(
     val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
-    val fpsCap: Int = 60,                       // 30 or 60 FPS
+    val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 for no limit
     val hoverHoldMs: Int = 400,                 // 250 .. 700 ms long-press hover tooltip delay
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
@@ -119,13 +120,25 @@ fun QuickOptionsOverlay(
                             valueRange = 0.6f..1f,
                         )
                         Spacer(Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("30 FPS Battery Saver", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.fpsCap == 30,
-                                onCheckedChange = { onUpdate(state.copy(fpsCap = if (it) 30 else 60)) },
-                            )
+                        Text("Frame rate", color = BoneText)
+                        val context = LocalContext.current
+                        val rates = remember { ScreenRates.choices(context) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            rates.forEach { rate ->
+                                val active = rate == state.fpsCap
+                                Button(
+                                    onClick = { onUpdate(state.copy(fpsCap = rate)) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (active) GoldAccent else Color(0xFF28221D),
+                                        contentColor = if (active) Color(0xFF14110E) else BoneText,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("$rate", fontSize = 13.sp, maxLines = 1)
+                                }
+                            }
                         }
+                        Text("A higher rate is smoother, warms the phone and uses more battery.", color = MutedText, fontSize = 12.sp)
                     }
                     1 -> { // Controls
                         Text("Hover Tooltip Hold: ${state.hoverHoldMs} ms", color = BoneText)

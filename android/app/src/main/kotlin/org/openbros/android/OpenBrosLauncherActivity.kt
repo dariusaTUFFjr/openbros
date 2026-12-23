@@ -85,6 +85,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
@@ -1055,8 +1056,10 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                     )
                 )
                 Text("Frame rate", color = colors.textPrimary)
+                val screen = LocalContext.current
+                val rates = remember { ScreenRates.choices(screen) + 0 }
                 ButtonRow {
-                    listOf(30, 60, 0).forEach { cap ->
+                    rates.forEach { cap ->
                         SmallButton(
                             if (cap == 0) "No Limit" else "$cap FPS",
                             { onConfigChange(config.copy(fpsCap = cap)) },

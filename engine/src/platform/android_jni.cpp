@@ -347,15 +347,21 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     cbs.on_trigger_event = [](const std::string& name, const std::string& args) { notify_trigger_event(name, args); };
     cbs.on_resolve_call = [](int id, const std::string& res) { notify_resolve_call(id, res); };
     cbs.on_haptic_pulse = [](const obs::recomp::shim::CombatHapticPulse& p) { notify_haptic_pulse(p); };
-    cbs.on_after_swap_buffers = [&st, &adpf, &last_frame_tp](std::size_t) {
+    cbs.on_after_swap_buffers = [&st, &adpf, &last_frame_tp, target_ns](std::size_t) mutable {
         const auto now = std::chrono::steady_clock::now();
         const std::int64_t work_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_frame_tp).count();
         if (adpf) adpf->report_actual(work_ns);
         const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
         std::int64_t sleep_ns = 0;
+        std::int64_t wanted_ns = 0;
         {
             std::lock_guard<std::mutex> lock(st.mu);
             sleep_ns = st.pacer.compute_sleep_ns(now_ns);
+            wanted_ns = st.pacer.target_frame_ns();
+        }
+        if (wanted_ns != target_ns) {  // the frame rate was changed in the game's menu
+            target_ns = wanted_ns;
+            if (adpf) adpf->update_target(target_ns > 0 ? target_ns : 16666667LL);
         }
         if (sleep_ns > 500000LL) std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
         service_window(st);

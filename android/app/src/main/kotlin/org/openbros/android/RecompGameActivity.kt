@@ -119,7 +119,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         )
 
         configureFullscreenAndCutouts()
-        applyPreferredRefreshRate(requestedFpsCap)
+        ScreenRates.apply(this, requestedFpsCap)
         GameKeepAliveService.start(this)
 
         val installDir = File(filesDir, "bb/install")
@@ -264,7 +264,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private fun applyQuickOptions(next: QuickOptionsState) {
         quickOptionsState = next
         requestedFpsCap = next.fpsCap
-        applyPreferredRefreshRate(next.fpsCap)
+        ScreenRates.apply(this, next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
         coherentBridge.setPageSettings(next.uiScale, next.hoverHoldMs)
         coherentBridge.touchFeedback = next.hapticsEnabled
@@ -661,13 +661,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 )
         }
-    }
-
-    private fun applyPreferredRefreshRate(fpsCap: Int) {
-        if (fpsCap <= 0) return
-        val lp = window.attributes
-        lp.preferredRefreshRate = fpsCap.toFloat()
-        window.attributes = lp
     }
 
     private fun applySurfaceFrameRate(surface: Surface?, fpsCap: Int) {
