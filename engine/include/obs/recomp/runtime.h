@@ -11,12 +11,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "obs/recomp/cpu_state.h"
@@ -68,6 +68,56 @@ struct Fault {
     return "fault";
 }
 
+// Guest VA -> pointer, for the lookup behind every indirect call: one flat array, linear probing, at
+// most half full. VA 0 marks an empty slot. Filled before the guest's threads start.
+template <typename T>
+class VaTable {
+public:
+    [[nodiscard]] T find(std::uint32_t va) const noexcept {
+        if (va == 0U || rows_.empty()) return nullptr;
+        for (std::size_t i = index(va);; i = (i + 1U) & (rows_.size() - 1U)) {
+            if (rows_[i].va == va) return rows_[i].value;
+            if (rows_[i].va == 0U) return nullptr;
+        }
+    }
+
+    // Returns the slot of `va`, empty (`nullptr`) if it is new.
+    T& slot(std::uint32_t va) {
+        if ((count_ + 1U) * 2U > rows_.size()) grow();
+        std::size_t i = index(va);
+        while (rows_[i].va != va && rows_[i].va != 0U) i = (i + 1U) & (rows_.size() - 1U);
+        if (rows_[i].va == 0U) {
+            rows_[i].va = va;
+            ++count_;
+        }
+        return rows_[i].value;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+
+private:
+    struct Row {
+        std::uint32_t va = 0;
+        T value = nullptr;
+    };
+
+    [[nodiscard]] std::size_t index(std::uint32_t va) const noexcept {
+        return ((va * 0x9E3779B1U) >> 8U) & (rows_.size() - 1U);
+    }
+
+    void grow() {
+        std::vector<Row> old(rows_.empty() ? 1024U : rows_.size() * 2U);
+        old.swap(rows_);
+        count_ = 0U;
+        for (const Row& r : old) {
+            if (r.va != 0U) slot(r.va) = r.value;
+        }
+    }
+
+    std::vector<Row> rows_;
+    std::size_t count_ = 0;
+};
+
 class Runtime {
 public:
     static constexpr std::uint32_t kFaultEip = 0xFA017FA0U;
@@ -102,26 +152,28 @@ public:
     void add_table(const FnRow* rows, std::size_t count) {
         for (std::size_t i = 0; i < count; ++i) {
             if (rows[i].va != 0U && rows[i].fn != nullptr) {
-                fn_map_.try_emplace(rows[i].va, rows[i].fn);
+                GuestFn& fn = fns_.slot(rows[i].va);
+                if (fn == nullptr) fn = rows[i].fn;
             }
         }
     }
 
-    [[nodiscard]] GuestFn find(std::uint32_t va) const noexcept {
-        const auto it = fn_map_.find(va);
-        return it != fn_map_.end() ? it->second : nullptr;
-    }
+    [[nodiscard]] GuestFn find(std::uint32_t va) const noexcept { return fns_.find(va); }
 
-    [[nodiscard]] std::size_t function_count() const noexcept { return fn_map_.size(); }
+    [[nodiscard]] std::size_t function_count() const noexcept { return fns_.size(); }
 
     // Registers a host shim at a synthetic 32-bit guest VA (`0x7F000000+`) so indirect calls
     // through cached IAT slots (`mov edi, [iat]; call edi`) and dynamic `GetProcAddress` /
     // `wglGetProcAddress` pointers dispatch seamlessly to host shims (thread-safe).
     std::uint32_t register_stub(ImportShim shim) {
-        std::unique_lock<std::shared_mutex> lock(stub_mu_);
-        const std::uint32_t stub_va = kSyntheticStubBase + next_stub_id_++ * 4U;
-        stub_shims_[stub_va] = std::move(shim);
-        return stub_va;
+        const std::lock_guard<std::mutex> lock(shim_mu_);
+        if (next_stub_id_ >= kMaxStubs) {
+            std::fprintf(stderr, "openbros recomp: too many host stubs\n");
+            std::abort();
+        }
+        const std::uint32_t id = next_stub_id_++;
+        stubs_[id].store(&shims_.emplace_back(std::move(shim)), std::memory_order_release);
+        return kSyntheticStubBase + id * 4U;
     }
 
     void register_import(std::uint32_t iat_slot_va, ImportShim shim, bool patch_iat = true) {
@@ -129,7 +181,8 @@ public:
             const std::uint32_t stub_va = register_stub(shim);
             (void)arena_.write<std::uint32_t>(iat_slot_va, stub_va);
         }
-        imports_[iat_slot_va] = std::move(shim);
+        const std::lock_guard<std::mutex> lock(shim_mu_);
+        imports_.slot(iat_slot_va) = &shims_.emplace_back(std::move(shim));
     }
 
     // Standard 32-bit cdecl/stdcall/thiscall return helper: pops 32-bit return address + `clean_bytes`.
@@ -226,6 +279,12 @@ private:
         return true;
     }
 
+    [[nodiscard]] const ImportShim* find_stub(std::uint32_t va) const noexcept {
+        const std::uint32_t off = va - kSyntheticStubBase;
+        if ((off & 3U) != 0U || off / 4U >= kMaxStubs) return nullptr;
+        return stubs_[off / 4U].load(std::memory_order_acquire);
+    }
+
     static Runtime& self(CpuState* s) noexcept {
         return *static_cast<Runtime*>(s->hooks->context);
     }
@@ -238,15 +297,8 @@ private:
             fn(s);
             return;
         }
-        ImportShim shim;
-        {
-            std::shared_lock<std::shared_mutex> lock(r.stub_mu_);
-            if (const auto it = r.stub_shims_.find(va); it != r.stub_shims_.end()) {
-                shim = it->second;
-            }
-        }
-        if (shim) {
-            shim(*s, r.arena_);
+        if (const ImportShim* shim = r.find_stub(va)) {
+            (*shim)(*s, r.arena_);
             (void)r.leave_if_stopping(*s);
             return;
         }
@@ -257,9 +309,8 @@ private:
     static void hook_import(CpuState* s, std::uint32_t slot_va) {
         Runtime& r = self(s);
         if (r.leave_if_stopping(*s)) return;
-        const auto it = r.imports_.find(slot_va);
-        if (it != r.imports_.end()) {
-            it->second(*s, r.arena_);
+        if (const ImportShim* shim = r.imports_.find(slot_va)) {
+            (*shim)(*s, r.arena_);
             (void)r.leave_if_stopping(*s);
             return;
         }
@@ -303,10 +354,13 @@ private:
 
     GuestArena& arena_;
     RuntimeHooks hooks_{};
-    std::unordered_map<std::uint32_t, GuestFn> fn_map_;
-    std::unordered_map<std::uint32_t, ImportShim> imports_;
-    mutable std::shared_mutex stub_mu_;
-    std::unordered_map<std::uint32_t, ImportShim> stub_shims_;
+    static constexpr std::uint32_t kMaxStubs = 65536U;
+    VaTable<GuestFn> fns_;
+    std::mutex shim_mu_;  // for adding shims; calls take no lock
+    std::deque<ImportShim> shims_;  // owns them: entries never move
+    VaTable<const ImportShim*> imports_;
+    std::unique_ptr<std::atomic<const ImportShim*>[]> stubs_ =
+        std::make_unique<std::atomic<const ImportShim*>[]>(kMaxStubs);
     std::uint32_t next_stub_id_ = 1U;
     std::atomic<bool> stopping_{false};
 };

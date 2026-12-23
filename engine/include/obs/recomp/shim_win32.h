@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "obs/platform/big_stack_thread.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
@@ -69,11 +70,14 @@ public:
     // Wakes every guest thread blocked in a wait, so that it notices `Runtime::stopping()`.
     void wake_all() {
         shutting_down_.store(true);
-        std::lock_guard<std::mutex> lock(sync_mu_);
-        for (auto& [_, ev] : events_) {
-            std::lock_guard<std::mutex> el(ev->mu);
-            ev->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            for (auto& [_, ev] : events_) {
+                std::lock_guard<std::mutex> el(ev->mu);
+                ev->cv.notify_all();
+            }
         }
+        wake_multi_waits();
     }
 
     // Ends all guest worker threads. They run translated code on arena memory, so this must finish
@@ -81,7 +85,7 @@ public:
     void stop_and_join() {
         rt_.request_stop();
         wake_all();
-        std::vector<std::thread> threads;
+        std::vector<platform::BigStackThread> threads;
         {
             std::lock_guard<std::mutex> lock(sync_mu_);
             threads.swap(worker_threads_);
@@ -91,7 +95,7 @@ public:
         }
     }
 
-    // Spawns a real host `std::thread` running a 32-bit `__stdcall` guest thread proc
+    // Spawns a real host thread running a 32-bit `__stdcall` guest thread proc
     // (`unsigned __stdcall proc(void* arg)`), with its own 512 KiB guest stack, TEB, and PE `.tls`.
     std::uint32_t spawn_guest_thread(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out = nullptr) {
         if (rt_.find(start_va) == nullptr || rt_.stopping()) return 0U;
@@ -118,19 +122,23 @@ public:
                 tcpu.gpr[4] = stack_top;
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], arg_va);
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], 0x0040DEADU);
+                if (on_guest_thread) on_guest_thread(true);
                 (void)rt_.run_guest(tcpu, start_va, 0x0040DEADU);
-                std::lock_guard<std::mutex> el(done_ev->mu);
-                done_ev->signaled = true;
-                done_ev->cv.notify_all();
+                if (on_guest_thread) on_guest_thread(false);
+                signal(*done_ev);
             });
         }
         return h;
     }
 
+    // Called on each guest worker thread as it starts (true) and ends (false).
+    std::function<void(bool running)> on_guest_thread;
     // Optional milestone callback fired when `wglCreateContext` is reached (M2 headless exit gate).
     std::function<void()> on_wgl_create_context;
     // Optional SwapBuffers hook wired to `obs::graphics::Gles32Backend::swap_buffers()` in M3+.
     std::function<bool()> on_swap_buffers;
+    // Called after each presented frame on the game's main thread, for shims that call back into it.
+    std::function<void(const CpuState&)> on_frame;
     // Optional OpenGL proc resolver fallback for `GetProcAddress(opengl32, name)`.
     std::function<std::uint32_t(const std::string&)> on_gl_get_proc;
     // Optional unified input hub (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`).
@@ -353,7 +361,18 @@ public:
             if (name == "Sleep") return reg_void_std(1, [this](CpuState& s) {
                 const std::uint32_t ms = rt_.stack_arg32(s, 0U);
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-                if (ms == 0U) std::this_thread::yield();
+                if (ms == 0U) {
+                    // The game's main loop waits for its worker thread with `while (busy) Sleep(0)`. Back-to-back
+                    // calls nap instead, which leaves the fast core to that worker.
+                    static thread_local std::chrono::steady_clock::time_point last{};
+                    if (until - last < std::chrono::microseconds(20)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    } else {
+                        std::this_thread::yield();
+                    }
+                    last = std::chrono::steady_clock::now();
+                    return;
+                }
                 // In slices, so that a long sleep does not hold up the end of the session.
                 for (auto now = std::chrono::steady_clock::now(); now < until && !rt_.stopping();
                      now = std::chrono::steady_clock::now()) {
@@ -368,6 +387,7 @@ public:
                 return reg_void_std(1, [this](CpuState& s) {
                     // A thread that was stopped may still own it: do not wait for that owner.
                     const auto cs = get_cs(rt_.stack_arg32(s, 0U));
+                    if (cs->try_lock()) return;
                     while (!cs->try_lock_for(std::chrono::milliseconds(50))) {
                         if (rt_.stopping()) return;
                     }
@@ -406,11 +426,7 @@ public:
             if (name == "CreateMutexA") return reg_std(3, [this](CpuState&) { return next_handle_.fetch_add(1U); });
             if (name == "SetEvent") {
                 return reg_std(1, [this](CpuState& s) {
-                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) {
-                        std::lock_guard<std::mutex> el(ev->mu);
-                        ev->signaled = true;
-                        ev->cv.notify_all();
-                    }
+                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) signal(*ev);
                     return 1U;
                 });
             }
@@ -453,10 +469,14 @@ public:
                     for (std::uint32_t i = 0; i < count && handles_va != 0U; ++i) {
                         evs.push_back(find_event(arena_.read<std::uint32_t>(handles_va + i * 4U)));
                     }
-                    const auto deadline = (ms == 0xFFFFFFFFU)
-                                              ? std::chrono::steady_clock::time_point::max()
-                                              : std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
                     while (!shutting_down_.load()) {
+                        // Read before the events: a signal that comes after this ends the wait below.
+                        std::uint64_t seen = 0U;
+                        {
+                            std::lock_guard<std::mutex> lock(multi_mu_);
+                            seen = multi_signals_;
+                        }
                         for (std::uint32_t i = 0; i < count; ++i) {
                             if (!evs[i]) continue;
                             std::lock_guard<std::mutex> el(evs[i]->mu);
@@ -465,8 +485,13 @@ public:
                                 return i;  // WAIT_OBJECT_0 + i
                             }
                         }
-                        if (std::chrono::steady_clock::now() >= deadline) return 0x00000102U;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        std::unique_lock<std::mutex> lock(multi_mu_);
+                        const auto signalled = [&] { return multi_signals_ != seen || shutting_down_.load(); };
+                        if (ms == 0xFFFFFFFFU) {
+                            multi_cv_.wait(lock, signalled);
+                        } else if (!multi_cv_.wait_until(lock, deadline, signalled)) {
+                            return 0x00000102U;  // WAIT_TIMEOUT
+                        }
                     }
                     return 0U;
                 });
@@ -1017,8 +1042,8 @@ public:
         }
         if (dll == "galaxy.dll") {
             // Offline GOG Galaxy SDK stub (`CreateInstance`, `GetInstance`, `ResetInstance`).
-            // Returns a valid offline `IGalaxy*` singleton whose `GetUser()` returns a valid
-            // offline `IUser*` no-op object and `GetListenerRegistrar()` returns nullptr.
+            // Returns a valid offline `IGalaxy*` singleton whose `GetUser()` and `GetStats()` return
+            // offline no-op objects and `GetListenerRegistrar()` returns nullptr.
             rt_.register_import(slot_va, [this, name](CpuState& s, GuestArena&) {
                 if (name.find("ResetInstance") != std::string::npos) {
                     s.gpr[0] = 0U;
@@ -1097,11 +1122,13 @@ public:
                 return reg_std(2, [](CpuState&) { return 0U; });
             }
             if (name == "SetForegroundWindow" || name == "SetFocus" ||
-                name == "SetCapture" || name == "SetCursor" || name == "LoadCursorFromFileA" ||
+                name == "SetCapture" || name == "SetCursor" ||
                 name == "DestroyIcon" || name == "FlashWindowEx" ||
                 name == "TrackMouseEvent" || name == "TranslateMessage") {
                 return reg_std(1, [](CpuState&) { return 0U; });
             }
+            // Without a system cursor the game would draw one itself, which a touch screen does not need.
+            if (name == "LoadCursorFromFileA") return reg_std(1, [](CpuState&) { return 0x00030001U; });
             if (name == "DispatchMessageW") {
                 return reg_std(1, [this](CpuState& s) {
                     const GuestAddr m = rt_.stack_arg32(s, 0U);
@@ -1182,8 +1209,10 @@ public:
             if (name == "SetWindowPos" || name == "CreateIcon") return reg_std(7, [](CpuState&) { return 1U; });
         }
         if (dll == "gdi32.dll") {
-            if (name == "SwapBuffers") return reg_std(1, [this](CpuState&) {
-                return (on_swap_buffers && !on_swap_buffers()) ? 0U : 1U;
+            if (name == "SwapBuffers") return reg_std(1, [this](CpuState& s) {
+                const bool ok = !on_swap_buffers || on_swap_buffers();
+                if (on_frame) on_frame(s);
+                return ok ? 1U : 0U;
             });
             if (name == "ChoosePixelFormat") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "GetDeviceCaps") return reg_std(2, [this](CpuState& s) {
@@ -1397,30 +1426,44 @@ private:
         // Offline `IUser` (24 slots): `SignInGalaxy` (+0x18, 1 arg = 4B), `SignedIn` returns 0.
         const GuestAddr user_vtbl = heap_.alloc(24U * 4U, true);
         const GuestAddr user_obj = heap_.alloc(8U, true);
-        const std::uint32_t noop0 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 0U);
-        });
-        const std::uint32_t noop4 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 4U);
-        });
-        const std::uint32_t noop12 = rt_.register_stub([this](CpuState& s, GuestArena&) {
-            s.gpr[0] = 0U;
-            rt_.return_from_import(s, 12U);
-        });
+        const auto noop = [this](std::uint32_t arg_bytes) {
+            return rt_.register_stub([this, arg_bytes](CpuState& s, GuestArena&) {
+                s.gpr[0] = 0U;
+                rt_.return_from_import(s, arg_bytes);
+            });
+        };
+        const std::uint32_t noop0 = noop(0U);
+        const std::uint32_t noop4 = noop(4U);
+        const std::uint32_t noop8 = noop(8U);
+        const std::uint32_t noop12 = noop(12U);
         for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(user_vtbl + i * 4U, noop0);
         arena_.write<std::uint32_t>(user_vtbl + 0x18U, noop4);  // IUser::SignInGalaxy(listener)
         arena_.write<std::uint32_t>(user_obj, user_vtbl);
 
+        // Offline `IStats` (24 slots): nothing is unlocked or stored. The game calls it without a null
+        // check when a campaign ends (`storeStatistics`, 0x5066f0). A `GalaxyID` is 8 bytes by value.
+        const GuestAddr stats_vtbl = heap_.alloc(24U * 4U, true);
+        const GuestAddr stats_obj = heap_.alloc(8U, true);
+        for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(stats_vtbl + i * 4U, noop0);
+        arena_.write<std::uint32_t>(stats_vtbl + 0x04U, noop8);       // RequestUserStatsAndAchievements(id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x08U, noop12);      // GetStatInt(name, id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x10U, noop8);       // SetStatInt(name, value)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x1CU, noop(20U));   // GetAchievement(name, unlocked, time, id)
+        arena_.write<std::uint32_t>(stats_vtbl + 0x20U, noop4);       // SetAchievement(name)
+        arena_.write<std::uint32_t>(stats_obj, stats_vtbl);           // +0x28 StoreStatsAndAchievements()
+
         // Offline `IGalaxy` (24 slots): `Init` (+0x08, 3 args = 12B), `GetUser` (+0x14 -> user_obj),
-        // `GetListenerRegistrar` (+0x3C -> 0).
+        // `GetStats` (+0x28 -> stats_obj), `GetListenerRegistrar` (+0x3C -> 0).
         const GuestAddr gal_vtbl = heap_.alloc(24U * 4U, true);
         const GuestAddr gal_obj = heap_.alloc(8U, true);
         for (std::uint32_t i = 0; i < 24U; ++i) arena_.write<std::uint32_t>(gal_vtbl + i * 4U, noop0);
         arena_.write<std::uint32_t>(gal_vtbl + 0x08U, noop12);  // IGalaxy::Init(id, secret, throwEx)
         arena_.write<std::uint32_t>(gal_vtbl + 0x14U, rt_.register_stub([this, user_obj](CpuState& s, GuestArena&) {
             s.gpr[0] = user_obj;
+            rt_.return_from_import(s, 0U);
+        }));
+        arena_.write<std::uint32_t>(gal_vtbl + 0x28U, rt_.register_stub([this, stats_obj](CpuState& s, GuestArena&) {
+            s.gpr[0] = stats_obj;
             rt_.return_from_import(s, 0U);
         }));
         arena_.write<std::uint32_t>(gal_obj, gal_vtbl);
@@ -1465,6 +1508,24 @@ private:
         bool manual_reset = false;
         bool signaled = false;
     };
+
+    void signal(EventObj& ev) {
+        {
+            std::lock_guard<std::mutex> el(ev.mu);
+            ev.signaled = true;
+            ev.cv.notify_all();
+        }
+        wake_multi_waits();
+    }
+
+    // Has every `WaitForMultipleObjects` look at its events again.
+    void wake_multi_waits() {
+        {
+            std::lock_guard<std::mutex> lock(multi_mu_);
+            ++multi_signals_;
+        }
+        multi_cv_.notify_all();
+    }
 
     std::shared_ptr<std::recursive_timed_mutex> get_cs(GuestAddr va) {
         std::lock_guard<std::mutex> lock(sync_mu_);
@@ -1517,13 +1578,16 @@ private:
     std::chrono::steady_clock::time_point start_time_;
     std::atomic<std::uint32_t> next_handle_{0x100U};
     std::atomic<bool> shutting_down_{false};
+    std::mutex multi_mu_;
+    std::condition_variable multi_cv_;
+    std::uint64_t multi_signals_ = 0U;
     std::recursive_mutex files_mu_;
     std::uint32_t wnd_proc_ = 0U;  // guest WNDPROC of the single game window
     std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;
     std::mutex sync_mu_;
     std::unordered_map<GuestAddr, std::shared_ptr<std::recursive_timed_mutex>> crit_sections_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
-    std::vector<std::thread> worker_threads_;
+    std::vector<platform::BigStackThread> worker_threads_;
     GuestAddr galaxy_obj_va_ = 0U;
     GuestAddr irrklang_obj_va_ = 0U;
     std::mt19937 rng_{0x53454544U};

@@ -1,5 +1,46 @@
 # OpenBros Status Ledger
 
+## Now: early development, first real use on a phone
+Tested on one phone only (OPPO CPH2599, Android 16). The lists further down record what was built and
+which automated checks it passed; they do not mean that everything works well in play.
+
+| Area | State |
+| :--- | :--- |
+| Start, main menu, options | Works on the phone. |
+| Scenario battle | Played and won on the phone, with portraits and icons shown. |
+| New campaign | Works. Creating a world took 2 min 8 s (8 rejected maps, then one accepted) and 1 min 24 s (3 rejected); it was about 8 minutes before. |
+| World map | Works on the phone: camera, travelling, town, market (buying by dragging), recruits, events. |
+| Saving and loading | Work on the phone; loading takes about 5 seconds. No autosave appeared from day 2 to day 7 or on entering and leaving a town; not known yet whether the original saves then. |
+| Options | Changes are kept in `config.cfg`. |
+| Back to the main menu | Leaving a battle or a campaign crashed; fixed and tested with both. |
+| Touch: camera drag, item drag | Work on the phone: the map and the item follow the finger. |
+| Touch: tap to move, tooltips of the map | Work on the phone, in battle and on the world map. |
+| Touch: checkboxes, swiping a list | Work on the phone. |
+| Touch: pinch | Works on the phone: the size of the world map follows the distance between the fingers. |
+| Leaving and returning | Home and back by the icon works in a battle. |
+| Sound | The phone plays the game's stream; not confirmed by ear yet. |
+| Automatic keyboard for text fields | Works on the phone: opens, the picture moves up, closes. |
+
+### Speed
+- World map, measured before the change below: 60 frames per second paused, 58.6 at normal speed and 57.8 at fast
+  speed. While music was being decoded, 42 of 457 frames were late. The main thread waits every frame for script
+  jobs of the game's worker threads, and those ran on the slow cores about 70% of the time.
+- Worker threads now ask for the fast cores too (`PerformanceHintSession`), waits end with the signal, waiting
+  does not spin, and music is decoded at low priority. Measured near the company: 59.9 at fast speed, no late
+  frames. Zoomed out it was still 50 to 51, with about 45 of 267 frames late.
+- There a worker's job took about 4 ms on a fast core and 10 to 36 ms on a slow one, and Android still moved
+  workers to slow cores. They now stay on the fast cores: no job took
+  longer than 14 ms. The same scene reached 51.5 to 57.4 (13 to 37 late frames), but 48 to 52 while a music track
+  loaded. What is left: about 12 ms of main thread work and 5 ms of waiting for workers, one after the other, in
+  a frame of 16.7 ms.
+- Calls through pointers use a flat lookup table instead of hash maps, a lock and a copied `std::function`.
+- `native_crt.h`: `memcpy`, `memmove`, `memset`, `memchr`, `strchr`, `strrchr` and `strstr` run as native
+  code instead of translated DLL code. Number and text formatting makes fewer copies.
+- Translated code no longer stores CPU flags at calls and returns. `flags_cross_calls` looks for code that would
+  need them; every hit in the GOG 1.5.1.8 files was reviewed (data tables, crash reports). Other files with hits
+  keep the slower form. **Needs a newly prepared zip**; an old one keeps working.
+- `prepare_for_phone.ps1` translates several parts at once (`-Jobs`).
+
 ## Current Milestone: **M0–M7 Complete** (Full OpenBros Host, Recompiler, GLES 3.2, CoherentUIGT, Audio/Input, Launcher/Mods/Saves, & Performance/Release Architecture Verified)
 
 ### Completed in M0 & M1

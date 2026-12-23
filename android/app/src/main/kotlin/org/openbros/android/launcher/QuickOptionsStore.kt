@@ -15,10 +15,9 @@ object QuickOptionsStore {
         val o = JSONObject(file(filesDir).readText())
         val d = QuickOptionsState()
         QuickOptionsState(
-            uiScale = o.optDouble("uiScale", d.uiScale.toDouble()).toFloat().coerceIn(0.75f, 1.75f),
+            uiScale = o.optDouble("uiScale", d.uiScale.toDouble()).toFloat().coerceIn(0.6f, 1f),
             fpsCap = o.optInt("fpsCap", d.fpsCap),
             hoverHoldMs = o.optInt("hoverHoldMs", d.hoverHoldMs).coerceIn(150, 400),
-            showHotkeyDock = o.optBoolean("showHotkeyDock", d.showHotkeyDock),
             masterVolume = o.optDouble("masterVolume", d.masterVolume.toDouble()).toFloat().coerceIn(0f, 1f),
             hapticsEnabled = o.optBoolean("hapticsEnabled", d.hapticsEnabled),
             hapticsStrength = o.optInt("hapticsStrength", d.hapticsStrength).coerceIn(10, 100)
@@ -35,7 +34,6 @@ object QuickOptionsStore {
                     .put("uiScale", s.uiScale.toDouble())
                     .put("fpsCap", s.fpsCap)
                     .put("hoverHoldMs", s.hoverHoldMs)
-                    .put("showHotkeyDock", s.showHotkeyDock)
                     .put("masterVolume", s.masterVolume.toDouble())
                     .put("hapticsEnabled", s.hapticsEnabled)
                     .put("hapticsStrength", s.hapticsStrength)
@@ -49,10 +47,9 @@ object QuickOptionsStore {
     fun mergeInto(filesDir: File, cfg: OpenBrosConfig): OpenBrosConfig {
         val s = load(filesDir) ?: return cfg
         return cfg.copy(
-            uiScalePercent = Math.round(s.uiScale * 100f).coerceIn(75, 175),
+            uiScalePercent = Math.round(s.uiScale * 100f).coerceIn(60, 100),
             fpsCap = s.fpsCap,
-            combatHaptics = s.hapticsEnabled,
-            showCombatHotkeyDock = s.showHotkeyDock
+            combatHaptics = s.hapticsEnabled
         )
     }
 }

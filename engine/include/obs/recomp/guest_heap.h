@@ -5,9 +5,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -28,10 +30,21 @@ public:
         const std::size_t req = size == 0U ? 16U : ((size + 15U) & ~std::size_t{15U});
         std::lock_guard<std::mutex> lock(mu_);
 
+        if (req <= kSmallMax) {
+            auto& list = small_free_[req / 16U];
+            if (list.size() > held_back(req)) {
+                const GuestAddr payload = list.front();
+                list.pop_front();
+                write_header(payload, static_cast<std::uint32_t>(req), true);
+                std::memset(arena_.guest_ptr(payload), 0, req);
+                return payload;
+            }
+        }
+
         // First-fit from free list of matching or slightly larger blocks.
         // Zero reused blocks so retail Win32 C++ constructors that omit zero-init on fresh
         // startup heap pages never read stale bytes from an earlier freed allocation.
-        auto it = free_by_size_.lower_bound(req);
+        auto it = req <= kSmallMax ? free_by_size_.end() : free_by_size_.lower_bound(req);
         if (it != free_by_size_.end() && it->first <= req * 2U + 64U) {
             const GuestAddr payload = it->second;
             const std::size_t cap = it->first;
@@ -77,7 +90,11 @@ public:
         const Header h = read_header(payload);
         if (h.magic != kHeaderMagic || h.in_use == 0U) return;
         write_header(payload, h.capacity, false);
-        free_by_size_.emplace(h.capacity, payload);
+        if (h.capacity <= kSmallMax) {
+            small_free_[h.capacity / 16U].push_back(payload);
+        } else {
+            free_by_size_.emplace(h.capacity, payload);
+        }
     }
 
     GuestAddr realloc(GuestAddr payload, std::size_t new_size) {
@@ -143,8 +160,14 @@ private:
         return arena_.read<Header>(payload - kHeaderSize);
     }
 
+    // Small blocks: one list per size, oldest first. A game listener that removes itself frees the list
+    // node that the loop around it reads next (0x54eca6), so a freed block keeps its contents for a while.
+    static constexpr std::size_t kSmallMax = 1024U;
+    static constexpr std::size_t held_back(std::size_t size) noexcept { return size <= 64U ? 4096U : 256U; }
+
     GuestArena& arena_;
     std::mutex mu_;
+    std::array<std::deque<GuestAddr>, kSmallMax / 16U + 1U> small_free_;
     GuestAddr slab_cur_ = 0U;
     std::size_t slab_rem_ = 0U;
     std::multimap<std::size_t, GuestAddr> free_by_size_;

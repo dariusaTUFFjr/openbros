@@ -140,6 +140,18 @@ public:
         paused_.store(paused, std::memory_order_release);
     }
 
+    // Stops the stream while paused, so that the phone can rest, and starts it again. Call from the
+    // thread that submits frames. Returns whether the device is paused.
+    bool follow_pause() {
+        const bool paused = paused_.load(std::memory_order_acquire);
+        if (paused != stopped_ && is_open()) {
+            const aaudio_result_t rc = paused ? AAudioStream_requestPause(stream_) : AAudioStream_requestStart(stream_);
+            if (rc != AAUDIO_OK && !paused) needs_reopen_.store(true, std::memory_order_release);
+            stopped_ = paused;
+        }
+        return paused;
+    }
+
 private:
     static aaudio_data_callback_result_t on_data(AAudioStream*, void* user_data, void* audio_data,
                                                  int32_t num_frames) {
@@ -206,10 +218,12 @@ private:
             return false;
         }
         open_ = true;
+        stopped_ = false;
         return true;
     }
 
     bool low_latency_ = true;
+    bool stopped_ = false;
     bool open_ = false;
     AAudioStream* stream_ = nullptr;
     AudioDeviceSpec requested_spec_{};

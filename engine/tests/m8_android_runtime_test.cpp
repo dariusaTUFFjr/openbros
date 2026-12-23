@@ -1,12 +1,14 @@
 // M8 Android Runtime, `CouiAssetArchive` (STORED + DEFLATE), Bidirectional Coherent JS <-> C++
 // `ArgumentsBinder` / `Binder::Read` (+0x44), and `GuestSession` Test Suite.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "obs/audio/stereo_mixer.h"
@@ -183,8 +185,10 @@ void test_coherent_bidirectional_js_call_marshaling() {
     CHECK(args[1].str == "main_menu.html");
     CHECK(args[2].num == 42.0);
     CHECK(args[3].boolean == true);
-    CHECK(args[4].kind == obs::recomp::shim::CoherentUigtShim::ParsedJsonArg::Kind::null_v);
-    CHECK(args[5].str == "{\"k\":1}");
+    CHECK(args[4].type == obs::recomp::shim::CoherentUigtShim::JsonValue::Type::null_v);
+    CHECK(args[5].keys == std::vector<std::string>{"k"} && args[5].items.size() == 1U && args[5].items[0].num == 1.0);
+    const auto odd = obs::recomp::shim::CoherentUigtShim::parse_json_args("[\"\\u00e9\\ud83d\\ude00\\\"\",[[],{}],{\"a\"");
+    CHECK(odd.size() == 3U && odd[0].str == "\xC3\xA9\xF0\x9F\x98\x80\"" && odd[1].items.size() == 2U);
 
     // 2. Verify guest `ArgumentsBinder` (+0x04/+0x08/+0x0C/+0x10/+0x14) + `Binder::Read` (+0x44)
     //    inside a live `UISystem::Advance()` (+0x18) drain!
@@ -253,11 +257,11 @@ void test_coherent_bidirectional_js_call_marshaling() {
         // Check HasError (+0x14)
         g_has_err = call_vt(ab_va, 0x14U, {});
 
-        // Write return value via ResultBegin (+0x0C) -> Binder::Bind(const char*) (+0x14) -> ResultEnd (+0x10)
-        const std::uint32_t res_b = call_vt(ab_va, 0x0CU, {});
+        // Write return value via ResultBegin (+0x08) -> Binder::Bind(const char*) (+0x14) -> ResultEnd (+0x0C)
+        const std::uint32_t res_b = call_vt(ab_va, 0x08U, {});
         call_vt(res_b, 0x14U, {g_heap->alloc_cstr("registered_ok")});
         (void)ab_vtbl;
-        call_vt(ab_va, 0x10U, {});
+        call_vt(ab_va, 0x0CU, {});
 
         g_rt->return_from_import(*s, 4U);  // thiscall 1 arg
     };
@@ -320,6 +324,165 @@ void test_coherent_bidirectional_js_call_marshaling() {
     CHECK(g_has_err == 0U);
     CHECK(resolved_id == 7);
     CHECK(resolved_json == "\"registered_ok\"");
+
+    // 3. `callSQ(screen, function, value)` as the game reads it (0x56ac10, 0x56a7f0): count, int,
+    //    string, then a value of any type, nested ones included. The result is what was read.
+    static const auto call = [](obs::recomp::CpuState* s, std::uint32_t obj, std::uint32_t off,
+                                std::initializer_list<std::uint32_t> a) {
+        const std::uint32_t sp = s->gpr[4];
+        for (auto it = a.end(); it != a.begin();) {
+            s->gpr[4] -= 4U;
+            g_arena->write<std::uint32_t>(s->gpr[4], *--it);
+        }
+        s->gpr[4] -= 4U;
+        g_arena->write<std::uint32_t>(s->gpr[4], 0x0040DEADU);
+        s->gpr[1] = obj;
+        g_rt->hooks()->dispatch(s, g_arena->read<std::uint32_t>(g_arena->read<std::uint32_t>(obj) + off));
+        CHECK(s->gpr[4] == sp);
+        return s->gpr[0];
+    };
+    static std::string g_read;
+    static const auto read_text = [](obs::recomp::CpuState* s, std::uint32_t b) {
+        const std::uint32_t out = g_heap->alloc(8U, true);
+        call(s, b, 0x44U, {out, out + 4U});
+        const std::string text = g_arena->read_cstr(g_arena->read<std::uint32_t>(out));
+        CHECK(g_arena->read<std::uint32_t>(out + 4U) == text.size());
+        return text;
+    };
+    static void (*read_any)(obs::recomp::CpuState*, std::uint32_t) = nullptr;
+    read_any = [](obs::recomp::CpuState* s, std::uint32_t b) {
+        const std::uint32_t out = g_heap->alloc(8U, true);
+        switch (call(s, b, 0xDCU, {})) {
+            case 0U: call(s, b, 0xBCU, {}); g_read += "null"; break;
+            case 1U: call(s, b, 0x70U, {out}); g_read += g_arena->read<std::uint8_t>(out) != 0U ? "yes" : "no"; break;
+            case 2U: call(s, b, 0x48U, {out}); g_read += std::to_string(static_cast<int>(g_arena->read<double>(out))); break;
+            case 3U: g_read += "'" + read_text(s, b) + "'"; break;
+            case 4U: {
+                const std::uint32_t n = call(s, b, 0xD0U, {});
+                g_read += "{";
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    call(s, b, 0xD4U, {});
+                    g_read += read_text(s, b) + "=";
+                    read_any(s, b);
+                    g_read += ";";
+                }
+                call(s, b, 0xD8U, {});
+                g_read += "}";
+                break;
+            }
+            case 5U: {
+                const std::uint32_t n = call(s, b, 0xC4U, {});
+                g_read += "[";
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    call(s, b, 0xC8U, {i});
+                    read_any(s, b);
+                    g_read += ";";
+                }
+                call(s, b, 0xCCU, {});
+                g_read += "]";
+                break;
+            }
+            default: g_read += "?"; break;
+        }
+    };
+    constexpr std::uint32_t kCallSqVa = 0x0056AC10U;
+    const obs::recomp::FnRow call_sq{kCallSqVa, 0U, +[](obs::recomp::CpuState* s) {
+        const std::uint32_t ab = g_rt->stack_arg32(*s, 0U);
+        const std::uint32_t result = call(s, ab, 0x08U, {});
+        CHECK(result != 0U);
+        const std::uint32_t count = call(s, result, 0xE0U, {});
+        const std::uint32_t out = g_heap->alloc(8U, true);
+        call(s, call(s, ab, 0x04U, {0U}), 0x6CU, {out});
+        g_read = std::to_string(count) + ":" + std::to_string(g_arena->read<std::int32_t>(out)) + ":";
+        g_read += read_text(s, call(s, ab, 0x04U, {1U})) + ":";
+        read_any(s, call(s, ab, 0x04U, {2U}));
+        call(s, call(s, ab, 0x08U, {}), 0x3CU, {5U});
+        call(s, ab, 0x0CU, {});
+        call(s, ab, 0x0CU, {});
+        g_rt->return_from_import(*s, 4U);
+    }};
+    rt.add_table(&call_sq, 1U);
+    arena.write<std::uint32_t>(h_vtbl + 0x04U, kCallSqVa);
+    coherent.enqueue_js_call(8, "registerScreen",
+        "[-3,\"onQuery\",{\"a\":[1,{\"b\":\"x\"},[]],\"c\":true,\"d\":null,\"e\":{}}]");
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, adv_fn);
+    CHECK(g_read == "3:-3:onQuery:{a=[1;{b='x';};[];];c=yes;d=null;e={};}");
+    CHECK(resolved_id == 8 && resolved_json == "5");
+
+    // Every method removes its arguments: View KeyEvent/MouseEvent (each input event of the game) and
+    // UISystem +0x14.
+    for (const auto& [obj, off] : {std::pair{view_va, 0x1CU}, std::pair{view_va, 0x20U}, std::pair{sys_va, 0x14U}}) {
+        const std::uint32_t esp = cpu.gpr[4];
+        (void)call(&cpu, obj, off, {1U});
+        CHECK(cpu.gpr[4] == esp);
+        cpu.gpr[4] = esp;
+    }
+
+    // A picture drawn by the game: `ResourceHandler::OnResourceRequest`, called as at 0x54c640.
+    constexpr std::uint32_t kResourceVa = 0x0054C370U;
+    const obs::recomp::FnRow on_request{kResourceVa, 0U, +[](obs::recomp::CpuState* s) {
+        const std::uint32_t request = g_rt->stack_arg32(*s, 0U);
+        const std::uint32_t response = g_rt->stack_arg32(*s, 1U);
+        const std::uint32_t esp = s->gpr[4];
+        const std::string url = g_arena->read_cstr(call(s, request, 0x00U, {}));
+        if (url == "coui://procedural/tacticalentity(7)") {
+            call(s, response, 0x04U, {200U});
+            call(s, response, 0x08U, {4U, 0U});
+            call(s, response, 0x10U, {g_heap->alloc_cstr("image/png")});
+            call(s, response, 0x14U, {g_heap->alloc_cstr("PNG!"), 4U, 0U});
+            call(s, response, 0x1CU, {});
+        } else {
+            call(s, response, 0x20U, {});
+        }
+        call(s, response, 0x24U, {});
+        CHECK(s->gpr[4] == esp);
+        g_rt->return_from_import(*s, 8U);
+    }};
+    rt.add_table(&on_request, 1U);
+    const std::uint32_t r_vtbl = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(r_vtbl + 0x04U, kResourceVa);
+    const std::uint32_t r_obj = heap.alloc(16U, true);
+    arena.write<std::uint32_t>(r_obj, r_vtbl);
+    const std::uint32_t info = heap.alloc(32U, true);
+    arena.write<std::uint32_t>(info + 0x0CU, r_obj);
+    for (std::uint32_t a : {0U, heap.alloc_cstr("coui://ui/main.html"), info}) {
+        cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], a);
+    }
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, create_view_fn);
+    const auto good = coherent.request_resource("coui://procedural/tacticalentity(7)");
+    const auto bad = coherent.request_resource("coui://procedural/other");
+    cpu.gpr[4] -= 4U; arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+    cpu.gpr[1] = sys_va;
+    rt.hooks()->dispatch(&cpu, adv_fn);
+    std::vector<std::uint8_t> picture;
+    CHECK(good->wait(std::chrono::milliseconds(0), picture));
+    CHECK(std::string(picture.begin(), picture.end()) == "PNG!");
+    CHECK(!bad->wait(std::chrono::milliseconds(0), picture));
+}
+
+void test_drawn_cursor_is_hidden() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // no game image: must not touch memory
+    CHECK(arena.commit_range(0x00666000U, 0x1000U));
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // no UI yet
+    const std::uint32_t block = arena.alloc_region(0x1000U);
+    arena.write<std::uint32_t>(0x00666A40U, block);
+    arena.write<std::uint32_t>(block + 0x0CU, block + 0x100U);
+    arena.write<std::uint32_t>(block + 0x108U, block + 0x200U);
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);  // not a `UICursor`
+    CHECK(arena.read<std::uint8_t>(block + 0x218U) == 0U);
+    arena.write<std::uint32_t>(block + 0x200U, 0x0062A400U);
+    obs::recomp::GuestSession::hide_drawn_cursor(arena);
+    CHECK(arena.read<std::uint8_t>(block + 0x218U) == 1U);
+    obs::recomp::GuestSession::set_pointer_over_menu(arena, true);
+    CHECK(arena.read<std::uint8_t>(block + 0x138U) == 1U);
+    obs::recomp::GuestSession::set_pointer_over_menu(arena, false);
+    CHECK(arena.read<std::uint8_t>(block + 0x138U) == 0U);
 }
 
 void test_guest_session_clean_validation() {
@@ -340,6 +503,7 @@ void test_guest_session_clean_validation() {
 int main() {
     test_coui_asset_archive();
     test_coherent_bidirectional_js_call_marshaling();
+    test_drawn_cursor_is_hidden();
     test_guest_session_clean_validation();
     if (g_failures != 0) {
         std::fprintf(stderr, "m8_android_runtime_test: %d failure(s)\n", g_failures);

@@ -22,7 +22,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +33,7 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -82,6 +86,40 @@ inline std::string coherent_json_escape(const std::string& s) {
     return out;
 }
 
+// A picture that the game draws itself (`coui://procedural/...`), requested by the page.
+class ResourceRequest {
+public:
+    explicit ResourceRequest(std::string u) : url(std::move(u)) {}
+
+    void finish(bool ok, std::vector<std::uint8_t> data) {
+        {
+            const std::lock_guard<std::mutex> lock(mu_);
+            if (done_) return;
+            done_ = true;
+            ok_ = ok;
+            data_ = std::move(data);
+        }
+        cv_.notify_all();
+    }
+
+    // Any thread but the game's. False if the game failed, ended or did not answer in time.
+    [[nodiscard]] bool wait(std::chrono::milliseconds timeout, std::vector<std::uint8_t>& out) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!cv_.wait_for(lock, timeout, [this] { return done_; }) || !ok_) return false;
+        out = std::move(data_);
+        return true;
+    }
+
+    const std::string url;
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    bool ok_ = false;
+    std::vector<std::uint8_t> data_;
+};
+
 class CoherentUigtShim {
 public:
     static constexpr std::uint32_t kMaxVtableSlots = 72U;  // Covers up to +0x11C (View+0x100)
@@ -89,8 +127,15 @@ public:
     CoherentUigtShim(Runtime& rt, GuestHeap& heap)
         : rt_(rt), arena_(rt.arena()), heap_(heap) {}
 
+    ~CoherentUigtShim() {
+        for (const auto& r : pending_resources_) r->finish(false, {});
+    }
+    CoherentUigtShim(const CoherentUigtShim&) = delete;
+    CoherentUigtShim& operator=(const CoherentUigtShim&) = delete;
+
     // Host/Android WebView hooks:
     std::function<void(const std::string& url)> on_load_url;
+    std::function<void()> on_advance;  // game thread, once per frame
     std::function<void(const std::string& event_name, const std::string& json_args)> on_trigger_event;
     std::function<void(const std::string& name, GuestAddr handler_va)> on_bind_call;
     std::function<void(std::uint32_t w, std::uint32_t h)> on_resize_view;
@@ -103,96 +148,30 @@ public:
         pending_js_calls_.push_back({call_id, std::move(name), std::move(args_json)});
     }
 
-    // Parses a top-level JSON array string (`["MainMenuScreen", 42, true]`) into element tokens
-    // with unescaped string values so `Binder::Read` (+0x44) can hand exact strings/values to C++.
-    struct ParsedJsonArg {
-        enum class Kind { null_v, bool_v, number_v, string_v, raw_json };
-        Kind kind = Kind::null_v;
-        std::string str;
+    // Any thread. The game answers during its next frame.
+    std::shared_ptr<ResourceRequest> request_resource(std::string url) {
+        auto request = std::make_shared<ResourceRequest>(std::move(url));
+        std::lock_guard<std::mutex> lock(call_queue_mu_);
+        pending_resources_.push_back(request);
+        return request;
+    }
+
+    // One value of the JSON arguments of `engine.call`. The numbers are Coherent's own type codes
+    // (`Binder::GetType`, +0xDC): the game switches on them at 0x56a837.
+    struct JsonValue {
+        enum class Type : std::uint32_t { null_v = 0, bool_v = 1, number_v = 2, string_v = 3, object_v = 4, array_v = 5 };
+        Type type = Type::null_v;
+        std::string str;  // the text of a string, or of a number or boolean as written
         double num = 0.0;
         bool boolean = false;
+        std::vector<JsonValue> items;   // elements of an array, member values of an object
+        std::vector<std::string> keys;  // member names, parallel to `items`
     };
 
-    [[nodiscard]] static std::vector<ParsedJsonArg> parse_json_args(const std::string& json) {
-        std::vector<ParsedJsonArg> out;
+    [[nodiscard]] static std::vector<JsonValue> parse_json_args(const std::string& json) {
         std::size_t i = 0U;
-        const std::size_t n = json.size();
-        auto skip_ws = [&]() {
-            while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
-        };
-        skip_ws();
-        if (i >= n || json[i] != '[') return out;
-        ++i;
-        while (i < n) {
-            skip_ws();
-            if (i >= n || json[i] == ']') break;
-            if (json[i] == ',') { ++i; continue; }
-            ParsedJsonArg arg{};
-            if (json[i] == '"') {
-                arg.kind = ParsedJsonArg::Kind::string_v;
-                ++i;
-                while (i < n && json[i] != '"') {
-                    if (json[i] == '\\' && i + 1U < n) {
-                        ++i;
-                        switch (json[i]) {
-                            case '"':  arg.str.push_back('"'); break;
-                            case '\\': arg.str.push_back('\\'); break;
-                            case '/':  arg.str.push_back('/'); break;
-                            case 'n':  arg.str.push_back('\n'); break;
-                            case 'r':  arg.str.push_back('\r'); break;
-                            case 't':  arg.str.push_back('\t'); break;
-                            default:   arg.str.push_back(json[i]); break;
-                        }
-                    } else {
-                        arg.str.push_back(json[i]);
-                    }
-                    ++i;
-                }
-                if (i < n && json[i] == '"') ++i;
-            } else if (json[i] == '{' || json[i] == '[') {
-                arg.kind = ParsedJsonArg::Kind::raw_json;
-                const std::size_t start = i;
-                int depth = 0;
-                bool in_str = false;
-                while (i < n) {
-                    if (json[i] == '"' && (i == 0U || json[i - 1U] != '\\')) in_str = !in_str;
-                    else if (!in_str) {
-                        if (json[i] == '{' || json[i] == '[') ++depth;
-                        else if (json[i] == '}' || json[i] == ']') {
-                            --depth;
-                            if (depth == 0) { ++i; break; }
-                        }
-                    }
-                    ++i;
-                }
-                arg.str = json.substr(start, i - start);
-            } else if (json.compare(i, 4U, "true") == 0) {
-                arg.kind = ParsedJsonArg::Kind::bool_v;
-                arg.boolean = true;
-                arg.str = "true";
-                i += 4U;
-            } else if (json.compare(i, 5U, "false") == 0) {
-                arg.kind = ParsedJsonArg::Kind::bool_v;
-                arg.boolean = false;
-                arg.str = "false";
-                i += 5U;
-            } else if (json.compare(i, 4U, "null") == 0) {
-                arg.kind = ParsedJsonArg::Kind::null_v;
-                arg.str.clear();
-                i += 4U;
-            } else {
-                const std::size_t start = i;
-                while (i < n && json[i] != ',' && json[i] != ']' &&
-                       json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
-                    ++i;
-                }
-                arg.kind = ParsedJsonArg::Kind::number_v;
-                arg.str = json.substr(start, i - start);
-                arg.num = std::strtod(arg.str.c_str(), nullptr);
-            }
-            out.push_back(std::move(arg));
-        }
-        return out;
+        JsonValue root = parse_json_value(json, i, 0U);
+        return root.type == JsonValue::Type::array_v ? std::move(root.items) : std::vector<JsonValue>{};
     }
 
     // Dispatches a single JS `engine.call(name, args_json)` into the registered guest
@@ -206,8 +185,8 @@ public:
 
         // A handler may trigger events or be called while an event is being built: keep that state.
         struct Saved {
-            std::vector<ParsedJsonArg> args;
-            std::size_t index;
+            std::vector<JsonValue> args;
+            Reader reader;
             bool capturing;
             std::string result;
             decltype(binder_stack_) stack;
@@ -215,12 +194,12 @@ public:
             std::string event;
             std::vector<GuestAddr> temps;
         };
-        Saved saved{std::move(active_call_args_), active_arg_index_,        capturing_call_result_,
+        Saved saved{std::move(active_call_args_), std::move(reader_),       capturing_call_result_,
                     std::move(call_result_json_), std::move(binder_stack_), binder_json_,
                     pending_event_name_,          std::move(temp_arg_allocs_)};
         temp_arg_allocs_.clear();
         active_call_args_ = parse_json_args(args_json);
-        active_arg_index_ = 0U;
+        reader_ = {};
         capturing_call_result_ = true;
         call_result_json_.clear();
         binder_stack_.clear();
@@ -232,7 +211,7 @@ public:
         for (const GuestAddr tmp : temp_arg_allocs_) heap_.free(tmp);
         std::string result = call_result_json_.empty() ? "null" : std::move(call_result_json_);
         active_call_args_ = std::move(saved.args);
-        active_arg_index_ = saved.index;
+        reader_ = std::move(saved.reader);
         capturing_call_result_ = saved.capturing;
         call_result_json_ = std::move(saved.result);
         binder_stack_ = std::move(saved.stack);
@@ -258,34 +237,26 @@ public:
             return true;
         }
         if (name.find("URLParse@UIGT@Coherent") != std::string::npos) {
-            // cdecl: bool URLParse(const char* url, URLComponent* scheme, URLComponent* host, URLComponent* path)
-            // URLComponent layout: { int32 begin; int32 len; }
+            // cdecl: bool URLParse(const char* url, URLComponent* scheme, URLComponent* path, URLComponent* query)
+            // URLComponent layout: { const char* begin; int32 len; }, pointing into `url`. As in the DLL
+            // (0x10091330): "coui://", then host and path up to '?' or '#', then the rest.
             rt_.register_import(slot_va, [this](CpuState& s, GuestArena&) {
-                const std::string url = arena_.read_cstr(rt_.stack_arg32(s, 0U));
-                const GuestAddr scheme_va = rt_.stack_arg32(s, 1U);
-                const GuestAddr host_va = rt_.stack_arg32(s, 2U);
-                const GuestAddr path_va = rt_.stack_arg32(s, 3U);
+                const GuestAddr url_va = rt_.stack_arg32(s, 0U);
+                const std::string url = url_va != 0U ? arena_.read_cstr(url_va) : std::string{};
                 const std::size_t sep = url.find("://");
-                if (sep == std::string::npos) {
-                    s.gpr[0] = 0U;
-                } else {
-                    if (scheme_va != 0U) {
-                        arena_.write<std::int32_t>(scheme_va + 0U, 0);
-                        arena_.write<std::int32_t>(scheme_va + 4U, static_cast<std::int32_t>(sep));
-                    }
-                    const std::size_t host_beg = sep + 3U;
-                    const std::size_t slash = url.find('/', host_beg);
-                    const std::size_t host_end = (slash == std::string::npos) ? url.size() : slash;
-                    if (host_va != 0U) {
-                        arena_.write<std::int32_t>(host_va + 0U, static_cast<std::int32_t>(host_beg));
-                        arena_.write<std::int32_t>(host_va + 4U, static_cast<std::int32_t>(host_end - host_beg));
-                    }
-                    if (path_va != 0U) {
-                        const std::size_t p_beg = (slash == std::string::npos) ? url.size() : slash;
-                        arena_.write<std::int32_t>(path_va + 0U, static_cast<std::int32_t>(p_beg));
-                        arena_.write<std::int32_t>(path_va + 4U, static_cast<std::int32_t>(url.size() - p_beg));
-                    }
-                    s.gpr[0] = 1U;
+                s.gpr[0] = sep != std::string::npos ? 1U : 0U;
+                if (sep != std::string::npos) {
+                    const std::size_t path = sep + 3U;
+                    const std::size_t query = std::min(url.find_first_of("?#", path), url.size());
+                    const auto put = [&](std::uint32_t arg, std::size_t begin, std::size_t end) {
+                        const GuestAddr out = rt_.stack_arg32(s, arg);
+                        if (out == 0U) return;
+                        arena_.write<std::uint32_t>(out + 0U, url_va + static_cast<std::uint32_t>(begin));
+                        arena_.write<std::uint32_t>(out + 4U, static_cast<std::uint32_t>(end - begin));
+                    };
+                    put(1U, 0U, path);
+                    put(2U, path, query);
+                    put(3U, query, url.size());
                 }
                 rt_.return_from_import(s, 0U);
             });
@@ -345,6 +316,140 @@ public:
     [[nodiscard]] GuestAddr binder_va() const noexcept { return binder_va_; }
 
 private:
+    // Where the game is in the arguments it is reading. The pointers go into `active_call_args_`.
+    struct Reader {
+        const JsonValue* value = nullptr;
+        struct Level { const JsonValue* container; std::size_t next_member; };
+        std::vector<Level> levels;
+        bool at_key = false;  // the next string read is a member name; its value follows
+    };
+
+    [[nodiscard]] const JsonValue& read_value() const {
+        static const JsonValue none;
+        return reader_.value != nullptr ? *reader_.value : none;
+    }
+
+    // Enters the array or object at the reader and returns its size.
+    std::uint32_t enter_container(JsonValue::Type type) {
+        const JsonValue& v = read_value();
+        reader_.levels.push_back({&v, 0U});
+        reader_.at_key = false;
+        return v.type == type ? static_cast<std::uint32_t>(v.items.size()) : 0U;
+    }
+
+    void leave_container() {
+        if (reader_.levels.empty()) return;
+        reader_.value = reader_.levels.back().container;
+        reader_.levels.pop_back();
+        reader_.at_key = false;
+    }
+
+    // The text at the reader. After `MapReadKey` that is the member's name, once.
+    std::string read_string() {
+        if (reader_.at_key && !reader_.levels.empty()) {
+            reader_.at_key = false;
+            const auto& level = reader_.levels.back();
+            const std::size_t i = level.next_member - 1U;
+            return i < level.container->keys.size() ? level.container->keys[i] : std::string{};
+        }
+        return read_value().str;
+    }
+
+    static JsonValue parse_json_value(const std::string& j, std::size_t& i, std::uint32_t depth) {
+        using Type = JsonValue::Type;
+        const std::size_t n = j.size();
+        const auto skip = [&](bool commas) {
+            while (i < n && (j[i] == ' ' || j[i] == '\t' || j[i] == '\r' || j[i] == '\n' || (commas && j[i] == ','))) ++i;
+        };
+        JsonValue v;
+        skip(false);
+        if (i >= n || depth > 64U) {
+            i = n;
+            return v;
+        }
+        if (j[i] == '"') {
+            v.type = Type::string_v;
+            v.str = parse_json_string(j, i);
+        } else if (j[i] == '[' || j[i] == '{') {
+            const bool object = j[i] == '{';
+            const char close = object ? '}' : ']';
+            v.type = object ? Type::object_v : Type::array_v;
+            ++i;
+            for (skip(true); i < n && j[i] != close; skip(true)) {
+                if (object) {
+                    if (j[i] != '"') { i = n; break; }
+                    std::string key = parse_json_string(j, i);
+                    skip(false);
+                    if (i >= n || j[i] != ':') { i = n; break; }
+                    ++i;
+                    v.keys.push_back(std::move(key));
+                }
+                v.items.push_back(parse_json_value(j, i, depth + 1U));
+            }
+            if (i < n) ++i;
+        } else {
+            const std::size_t start = i;
+            while (i < n && std::strchr(",]} \t\r\n", j[i]) == nullptr) ++i;
+            if (i == start) ++i;  // a stray character: always make progress
+            v.str = j.substr(start, i - start);
+            if (v.str == "true" || v.str == "false") {
+                v.type = Type::bool_v;
+                v.boolean = v.str == "true";
+                v.num = v.boolean ? 1.0 : 0.0;
+            } else if (v.str == "null") {
+                v.str.clear();
+            } else {
+                v.type = Type::number_v;
+                v.num = std::strtod(v.str.c_str(), nullptr);
+            }
+        }
+        return v;
+    }
+
+    static std::string parse_json_string(const std::string& j, std::size_t& i) {
+        std::string out;
+        const std::size_t n = j.size();
+        const auto hex4 = [&](std::size_t at) -> std::uint32_t {
+            return at + 4U <= n ? static_cast<std::uint32_t>(std::strtoul(j.substr(at, 4U).c_str(), nullptr, 16)) : 0xFFFDU;
+        };
+        for (++i; i < n && j[i] != '"'; ++i) {
+            if (j[i] != '\\' || i + 1U >= n) {
+                out.push_back(j[i]);
+                continue;
+            }
+            switch (j[++i]) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'u': {
+                    std::uint32_t cp = hex4(i + 1U);
+                    i += 4U;
+                    if (cp >= 0xD800U && cp < 0xDC00U && i + 2U < n && j[i + 1U] == '\\' && j[i + 2U] == 'u') {
+                        cp = 0x10000U + ((cp - 0xD800U) << 10U) + ((hex4(i + 3U) - 0xDC00U) & 0x3FFU);
+                        i += 6U;
+                    }
+                    append_utf8(out, cp);
+                    break;
+                }
+                default: out.push_back(j[i]); break;
+            }
+        }
+        if (i < n) ++i;
+        return out;
+    }
+
+    static void append_utf8(std::string& out, std::uint32_t cp) {
+        if (cp < 0x80U) {
+            out.push_back(static_cast<char>(cp));
+            return;
+        }
+        const std::uint32_t tail = cp < 0x800U ? 1U : cp < 0x10000U ? 2U : 3U;
+        out.push_back(static_cast<char>((tail == 1U ? 0xC0U : tail == 2U ? 0xE0U : 0xF0U) | (cp >> (6U * tail))));
+        for (std::uint32_t k = tail; k-- > 0U;) out.push_back(static_cast<char>(0x80U | ((cp >> (6U * k)) & 0x3FU)));
+    }
+
     enum class ContainerKind { event_root, array, object };
     struct ContainerFrame {
         ContainerKind kind = ContainerKind::array;
@@ -387,9 +492,10 @@ private:
     }
 
     // Allocates a guest 32-bit C++ object (`{ vtable_ptr }`) with `kMaxVtableSlots` initialized
-    // to a safe default no-op thiscall stub, then overrides verified active slots.
+    // to a no-op that pops `arg_bytes[slot]` (0 if not given), then overrides verified active slots.
     GuestAddr alloc_vtable_object(const char* class_name,
-                                  const std::unordered_map<std::uint32_t, Runtime::ImportShim>& slot_handlers) {
+                                  const std::unordered_map<std::uint32_t, Runtime::ImportShim>& slot_handlers,
+                                  std::initializer_list<std::uint8_t> arg_bytes = {}) {
         const GuestAddr vtbl_va = heap_.alloc(kMaxVtableSlots * 4U, true);
         const GuestAddr obj_va = heap_.alloc(16U, true);
         if (vtbl_va == 0U || obj_va == 0U) return 0U;
@@ -397,13 +503,14 @@ private:
         const bool trace = (std::getenv("OBS_TRACE_VTABLE") != nullptr);
         for (std::uint32_t i = 0; i < kMaxVtableSlots; ++i) {
             const std::uint32_t off = i * 4U;
-            const std::uint32_t stub = rt_.register_stub([this, class_name, off, trace](CpuState& s, GuestArena&) {
+            const std::uint32_t pops = i < arg_bytes.size() ? *(arg_bytes.begin() + i) : 0U;
+            const std::uint32_t stub = rt_.register_stub([this, class_name, off, trace, pops](CpuState& s, GuestArena&) {
                 if (trace) {
                     const std::uint32_t ret = arena_.read<std::uint32_t>(s.gpr[4]);
                     std::fprintf(stderr, "[vtable] %s+0x%02x ret=0x%08x\n", class_name, off, ret);
                 }
                 s.gpr[0] = 0U;
-                rt_.return_from_import(s, 0U);
+                rt_.return_from_import(s, pops);
             });
             arena_.write<std::uint32_t>(vtbl_va + off, stub);
         }
@@ -455,21 +562,24 @@ private:
         std::unordered_map<std::uint32_t, Runtime::ImportShim> slots;
         // ArgumentsBinder +0x04 (verified at 0x56e96e & 0x56eabe): Binder* GetArgument(unsigned idx) — 1 arg (4B)
         slots[0x04U] = [this](CpuState& s, GuestArena&) {
-            active_arg_index_ = rt_.stack_arg32(s, 0U);
+            const std::uint32_t i = rt_.stack_arg32(s, 0U);
+            reader_ = {};
+            if (i < active_call_args_.size()) reader_.value = &active_call_args_[i];
             s.gpr[0] = ensure_binder();
             rt_.return_from_import(s, 4U);
         };
-        // ArgumentsBinder +0x08: unsigned GetArgumentsCount() (0 args)
+        // ArgumentsBinder +0x08 (0x56a9e1, 0x56ae17): Binder* ResultBegin() (0 args). The game also asks
+        // this binder for the number of arguments (+0xE0). Null would mean that no result is wanted.
         slots[0x08U] = [this](CpuState& s, GuestArena&) {
-            s.gpr[0] = static_cast<std::uint32_t>(active_call_args_.size());
-            rt_.return_from_import(s, 0U);
-        };
-        // ArgumentsBinder +0x0C: Binder* ResultBegin() (0 args)
-        slots[0x0CU] = [this](CpuState& s, GuestArena&) {
             s.gpr[0] = ensure_binder();
             rt_.return_from_import(s, 0U);
         };
-        // ArgumentsBinder +0x10 (verified at 0x56ea07 & 0x56eb09): void ResultEnd() (0 args)
+        // ArgumentsBinder +0x0C (0x56aba3, 0x56ae2b): void ResultEnd() (0 args)
+        slots[0x0CU] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = 0U;
+            rt_.return_from_import(s, 0U);
+        };
+        // ArgumentsBinder +0x10 (verified at 0x56ea07 & 0x56eb09): the call has no result (0 args)
         slots[0x10U] = [this](CpuState& s, GuestArena&) {
             rt_.return_from_import(s, 0U);
         };
@@ -496,6 +606,9 @@ private:
                 listener_va = arena_.read<std::uint32_t>(info_va + 0x10U);
             }
             view_listener_va_ = listener_va;
+            if (info_va != 0U && arena_.is_committed(info_va + 0x0CU, 4U)) {
+                resource_handler_va_ = arena_.read<std::uint32_t>(info_va + 0x0CU);
+            }
             ready_for_bindings_fired_ = false;
             if (url_va != 0U) {
                 current_url_ = arena_.read_cstr(url_va);
@@ -513,6 +626,8 @@ private:
         slots[0x0CU] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
         // UISystem +0x10: Uninitialize()
         slots[0x10U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
+        // UISystem +0x14 (0x570469, at shutdown): 1 arg
+        slots[0x14U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
         // UISystem +0x18 (verified at 0x5705a1): Advance() per-frame tick -> fires ViewListener::OnReadyForBindings (+0x1C)
         // and drains incoming WebView `engine.call` requests on the guest game thread.
         slots[0x18U] = [this](CpuState& s, GuestArena&) {
@@ -528,21 +643,77 @@ private:
                 }
             }
             // Drain any pending JS -> C++ `engine.call` invocations safely on the game thread.
+            if (on_advance) on_advance();
             std::deque<PendingJsCall> batch;
+            std::deque<std::shared_ptr<ResourceRequest>> resources;
             {
                 std::lock_guard<std::mutex> lock(call_queue_mu_);
                 batch.swap(pending_js_calls_);
+                resources.swap(pending_resources_);
             }
             for (const auto& call : batch) {
                 if (s.unwind_esp != 0U) break;
                 const std::string res = dispatch_js_call(s, call.name, call.args_json);
                 if (on_resolve_call) on_resolve_call(call.call_id, res);
             }
+            for (const auto& request : resources) {
+                if (s.unwind_esp == 0U) serve_resource(s, *request);
+                request->finish(false, {});  // no-op if it was answered
+            }
             rt_.return_from_import(s, 0U);
         };
 
         ui_system_va_ = alloc_vtable_object("UISystem", slots);
         return ui_system_va_;
+    }
+
+    // `ResourceHandler::OnResourceRequest(const ResourceRequestUIGT*, ResourceResponseUIGT*)` (+0x04,
+    // 0x54c370). It answers before it returns.
+    void serve_resource(CpuState& s, ResourceRequest& request) {
+        if (resource_handler_va_ == 0U || !arena_.is_committed(resource_handler_va_, 4U)) return;
+        const GuestAddr vtbl = arena_.read<std::uint32_t>(resource_handler_va_);
+        if (!arena_.is_committed(vtbl, 8U)) return;
+        ensure_resource_objects();
+        resource_url_va_ = heap_.alloc_cstr(request.url);
+        resource_data_.clear();
+        resource_ok_ = false;
+        (void)invoke_guest_thiscall(s, resource_handler_va_, arena_.read<std::uint32_t>(vtbl + 4U),
+                                    {resource_request_va_, resource_response_va_});
+        heap_.free(resource_url_va_);
+        resource_url_va_ = 0U;
+        request.finish(resource_ok_ && !resource_data_.empty(), std::move(resource_data_));
+        resource_data_ = {};
+    }
+
+    void ensure_resource_objects() {
+        if (resource_request_va_ != 0U) return;
+        std::unordered_map<std::uint32_t, Runtime::ImportShim> request;
+        // Request +0x00 (0x54c3f3): const char* GetURL()
+        request[0x00U] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = resource_url_va_;
+            rt_.return_from_import(s, 0U);
+        };
+        resource_request_va_ = alloc_vtable_object("ResourceRequest", request);
+
+        std::unordered_map<std::uint32_t, Runtime::ImportShim> response;
+        // Response +0x14 (0x54c678): ReceiveData(const void* data, uint64 size)
+        response[0x14U] = [this](CpuState& s, GuestArena&) {
+            const GuestAddr data = rt_.stack_arg32(s, 0U);
+            const std::uint32_t size = rt_.stack_arg32(s, 1U);
+            if (size != 0U && arena_.is_committed(data, size)) {
+                const auto* bytes = static_cast<const std::uint8_t*>(arena_.guest_ptr(data));
+                resource_data_.insert(resource_data_.end(), bytes, bytes + size);
+            }
+            rt_.return_from_import(s, 12U);
+        };
+        // Response +0x1C (0x54c67f): SignalSuccess()
+        response[0x1CU] = [this](CpuState& s, GuestArena&) {
+            resource_ok_ = true;
+            rt_.return_from_import(s, 0U);
+        };
+        // +0x04 SetStatus(int), +0x08 SetExpectedLength(uint64), +0x10 SetMimeType(const char*),
+        // +0x20 SignalFailure(), +0x24 Release()
+        resource_response_va_ = alloc_vtable_object("ResourceResponse", response, {0, 4, 8, 0, 4, 12, 0, 0, 0, 0});
     }
 
     GuestAddr ensure_system_renderer() {
@@ -563,6 +734,8 @@ private:
         std::unordered_map<std::uint32_t, Runtime::ImportShim> slots;
         // ViewRenderer +0x04 (verified at 0x579575): Paint() (0 args)
         slots[0x04U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
+        // +0x14 (0x5794e7, at shutdown): 5 args
+        slots[0x14U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 20U); };
         view_renderer_va_ = alloc_vtable_object("ViewRenderer", slots);
         return view_renderer_va_;
     }
@@ -580,13 +753,18 @@ private:
             }
             rt_.return_from_import(s, 4U);
         };
-        // View +0x20: Resize(unsigned width, unsigned height)
-        slots[0x20U] = [this](CpuState& s, GuestArena&) {
+        // View +0x18 (verified at 0x5705e7): Resize(unsigned width, unsigned height)
+        slots[0x18U] = [this](CpuState& s, GuestArena&) {
             const std::uint32_t w = rt_.stack_arg32(s, 0U);
             const std::uint32_t h = rt_.stack_arg32(s, 1U);
             if (on_resize_view) on_resize_view(w, h);
             rt_.return_from_import(s, 8U);
         };
+        // View +0x1C (0x56cc4b): KeyEvent(const KeyEventData&), +0x20 (0x56cb95): MouseEvent(const
+        // MouseEventData&). The page gets its input from Android, but the argument must be removed: else
+        // the game's listener returns with shifted registers.
+        slots[0x1CU] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
+        slots[0x20U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 4U); };
         // View +0x30 (verified at 0x5705b4): Layout/Advance() (0 args)
         slots[0x30U] = [this](CpuState& s, GuestArena&) { rt_.return_from_import(s, 0U); };
         // View +0xBC (slot 47 — verified at 0x56c667): BindCall(const char* name, IEventHandler* handler)
@@ -682,15 +860,79 @@ private:
         slots[0x44U] = [this](CpuState& s, GuestArena&) {
             const GuestAddr out_ptr_va = rt_.stack_arg32(s, 0U);
             const GuestAddr out_len_va = rt_.stack_arg32(s, 1U);
-            std::string val;
-            if (active_arg_index_ < active_call_args_.size()) {
-                val = active_call_args_[active_arg_index_].str;
-            }
+            const std::string val = read_string();
             const GuestAddr str_va = heap_.alloc_cstr(val);
             if (str_va != 0U) temp_arg_allocs_.push_back(str_va);
             if (out_ptr_va != 0U) arena_.write<std::uint32_t>(out_ptr_va, str_va);
             if (out_len_va != 0U) arena_.write<std::uint32_t>(out_len_va, static_cast<std::uint32_t>(val.size()));
             rt_.return_from_import(s, 8U);
+        };
+        // Binder +0x48: Read(double*), and the narrower reads that the original builds on it.
+        const auto read_number = [this, &slots](std::uint32_t off, auto store) {
+            slots[off] = [this, store](CpuState& s, GuestArena&) {
+                store(rt_.stack_arg32(s, 0U), read_value().num);
+                rt_.return_from_import(s, 4U);
+            };
+        };
+        const auto to_int = [](double d) {  // `cvttsd2si`, without its undefined cases
+            return d > -9.2e18 && d < 9.2e18 ? static_cast<std::int64_t>(d) : std::int64_t{0};
+        };
+        read_number(0x48U, [this](GuestAddr p, double d) { arena_.write<double>(p, d); });
+        read_number(0x4CU, [this](GuestAddr p, double d) { arena_.write<float>(p, static_cast<float>(d)); });
+        for (const std::uint32_t off : {0x50U, 0x54U}) {
+            read_number(off, [this, to_int](GuestAddr p, double d) { arena_.write<std::uint8_t>(p, static_cast<std::uint8_t>(to_int(d))); });
+        }
+        for (const std::uint32_t off : {0x58U, 0x5CU}) {
+            read_number(off, [this, to_int](GuestAddr p, double d) { arena_.write<std::int64_t>(p, to_int(d)); });
+        }
+        for (const std::uint32_t off : {0x60U, 0x64U, 0x68U, 0x6CU}) {
+            read_number(off, [this, to_int](GuestAddr p, double d) { arena_.write<std::uint32_t>(p, static_cast<std::uint32_t>(to_int(d))); });
+        }
+        // Binder +0x70 (0x56a890): Read(bool*)
+        slots[0x70U] = [this](CpuState& s, GuestArena&) {
+            arena_.write<std::uint8_t>(rt_.stack_arg32(s, 0U), read_value().boolean ? 1U : 0U);
+            rt_.return_from_import(s, 4U);
+        };
+        // Binder +0xC4 / +0xC8 / +0xCC (0x56a617 ..): unsigned ArrayBegin(), ArrayElement(i), ArrayEnd()
+        slots[0xC4U] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = enter_container(JsonValue::Type::array_v);
+            rt_.return_from_import(s, 0U);
+        };
+        slots[0xC8U] = [this](CpuState& s, GuestArena&) {
+            const std::uint32_t i = rt_.stack_arg32(s, 0U);
+            const JsonValue* in = reader_.levels.empty() ? nullptr : reader_.levels.back().container;
+            reader_.value = in != nullptr && i < in->items.size() ? &in->items[i] : nullptr;
+            rt_.return_from_import(s, 4U);
+        };
+        // Binder +0xD0 / +0xD4 / +0xD8 (0x56a327 ..): unsigned MapBegin(), next member, MapEnd(). After
+        // +0xD4 the game reads the member's name as a string and then its value.
+        slots[0xD0U] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = enter_container(JsonValue::Type::object_v);
+            rt_.return_from_import(s, 0U);
+        };
+        slots[0xD4U] = [this](CpuState& s, GuestArena&) {
+            if (!reader_.levels.empty()) {
+                auto& level = reader_.levels.back();
+                const std::size_t i = level.next_member++;
+                reader_.value = i < level.container->items.size() ? &level.container->items[i] : nullptr;
+                reader_.at_key = true;
+            }
+            rt_.return_from_import(s, 0U);
+        };
+        for (const std::uint32_t off : {0xCCU, 0xD8U}) {
+            slots[off] = [this](CpuState& s, GuestArena&) {
+                leave_container();
+                rt_.return_from_import(s, 0U);
+            };
+        }
+        // Binder +0xDC (0x56a82c): type of the next value; +0xE0 (0x56a9f0): number of arguments
+        slots[0xDCU] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = static_cast<std::uint32_t>(read_value().type);
+            rt_.return_from_import(s, 0U);
+        };
+        slots[0xE0U] = [this](CpuState& s, GuestArena&) {
+            s.gpr[0] = static_cast<std::uint32_t>(active_call_args_.size());
+            rt_.return_from_import(s, 0U);
         };
         // Binder +0x74 (slot 29 — verified at 0x56bf4d): BeginEvent(const char* name, unsigned argCount)
         slots[0x74U] = [this](CpuState& s, GuestArena&) {
@@ -783,7 +1025,12 @@ private:
             rt_.return_from_import(s, 0U);
         };
 
-        binder_va_ = alloc_vtable_object("Binder", slots);
+        // Argument bytes of every slot, from the `ret N` of the methods in CoherentUIGT.dll.
+        binder_va_ = alloc_vtable_object("Binder", slots, {
+            4, 0, 0, 4, 4, 4, 8, 4, 4, 4, 8, 8, 4, 4, 4, 4,    // +0x00 .. +0x3C
+            4, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 0, 0,    // +0x40 .. +0x7C
+            8, 4, 8, 4, 4, 0, 16, 4, 0, 4, 0, 0, 0, 0, 0, 0,   // +0x80 .. +0xBC
+            4, 0, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0});              // +0xC0 .. +0xEC
         return binder_va_;
     }
 
@@ -803,6 +1050,12 @@ private:
     GuestAddr binder_va_ = 0U;
     GuestAddr arguments_binder_va_ = 0U;
     GuestAddr view_listener_va_ = 0U;
+    GuestAddr resource_handler_va_ = 0U;
+    GuestAddr resource_request_va_ = 0U;
+    GuestAddr resource_response_va_ = 0U;
+    GuestAddr resource_url_va_ = 0U;
+    std::vector<std::uint8_t> resource_data_;
+    bool resource_ok_ = false;
     bool ready_for_bindings_fired_ = false;
     std::string current_url_;
     std::string pending_event_name_;
@@ -817,11 +1070,12 @@ private:
         std::string name;
     };
     std::vector<OuterEvent> event_outer_;
-    std::vector<ParsedJsonArg> active_call_args_;
-    std::uint32_t active_arg_index_ = 0U;
+    std::vector<JsonValue> active_call_args_;
+    Reader reader_;
     std::vector<GuestAddr> temp_arg_allocs_;
     std::mutex call_queue_mu_;
     std::deque<PendingJsCall> pending_js_calls_;
+    std::deque<std::shared_ptr<ResourceRequest>> pending_resources_;
     std::unordered_map<std::string, CoherentBoundHandler> bound_handlers_;
     std::vector<CoherentTriggeredEvent> triggered_events_;
 };

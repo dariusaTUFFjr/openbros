@@ -3,6 +3,7 @@ package org.openbros.recomp
 import android.annotation.SuppressLint
 import android.graphics.Color
 import android.net.Uri
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -11,6 +12,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Transparent Android WebView host for Battle Brothers' `CoherentUIGT.dll` v1.11.0.0 UI (`ui/main.html`).
@@ -28,10 +30,16 @@ class CoherentWebViewBridge(
     private val webView: WebView,
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
+    private val onTextFocus: (focused: Boolean, fieldY: Float) -> Unit,
+    private val onReady: () -> Unit,
 ) {
     /** Layout width of the page in CSS pixels: the width the game renders at. */
     @Volatile
     var logicalWidth: Int = 1920
+        set(value) {
+            field = value
+            webView.post { applyPageSettings() }
+        }
 
     /** True while an HTML text field has the focus: key presses then belong to the page. */
     @Volatile
@@ -42,13 +50,18 @@ class CoherentWebViewBridge(
     var pageReady: Boolean = false
         private set
     private val waiting = ArrayDeque<String>()
+    @Volatile
     private var uiScale = 1f
-    private var rightClickMode = false
     private var hoverHoldMs = 250
+
+    private var worldPointer = WorldPointer.ON // as the page has it
 
     @SuppressLint("SetJavaScriptEnabled")
     fun attach() {
         webView.setBackgroundColor(Color.TRANSPARENT)
+        webView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) webView.post { applyPageSettings() }
+        }
         webView.setLayerType(WebView.LAYER_TYPE_HARDWARE, null)
 
         val settings = webView.settings
@@ -72,7 +85,9 @@ class CoherentWebViewBridge(
             ): WebResourceResponse? {
                 val uri = request.url ?: return null
                 val virtualPath = extractCouiVirtualPath(uri) ?: return null
-                val bytes = assetLoader(virtualPath) ?: return WebResourceResponse(
+                val bytes = assetLoader(virtualPath)
+                if (bytes == null) Log.w("OpenBros", "No such page file: $virtualPath")
+                if (bytes == null) return WebResourceResponse(
                     "text/plain",
                     "UTF-8",
                     404,
@@ -101,6 +116,7 @@ class CoherentWebViewBridge(
         val cleaned = couiUrl.removePrefix("coui://").trimStart('/')
         webView.post {
             pageReady = false
+            worldPointer = WorldPointer.ON
             textFieldFocused = false
             waiting.clear()
             webView.loadUrl("https://$VIRTUAL_HOST/$cleaned")
@@ -117,16 +133,27 @@ class CoherentWebViewBridge(
         pageReady = true
         applyPageSettings()
         while (waiting.isNotEmpty()) webView.evaluateJavascript(waiting.removeFirst(), null)
+        onReady()
     }
 
     private fun applyPageSettings() {
         if (!pageReady) return // `onPageReady` applies the current values
-        val scale = String.format(Locale.US, "%.3f", uiScale)
         webView.evaluateJavascript(
-            "window.__obsRightClickMode = $rightClickMode; window.__obsHoverMs = $hoverHoldMs;" +
-                "window.__obsTrigger('setUIScale', [$scale]);",
+            "window.__obsHoverMs = $hoverHoldMs;" +
+                "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
             null
         )
+    }
+
+    /**
+     * The page's width in CSS pixels. The tallest menus (character, town) need 784 lines, so the page gets
+     * that height. The game's own way is `zoom`, but its scripts then mix two units: a dragged item was
+     * drawn far from the finger.
+     */
+    private fun pageWidth(): Int {
+        val w = webView.width
+        val h = webView.height
+        return if (w <= 0 || h <= 0) logicalWidth else (784f / uiScale * w / h).roundToInt()
     }
 
     /** Puts the bridge in front of the page's own scripts, which call `engine` while they load. */
@@ -134,7 +161,8 @@ class CoherentWebViewBridge(
         val text = html.toString(Charsets.UTF_8)
         val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(text)
         val at = head?.range?.last?.plus(1) ?: 0
-        val inject = "<meta name=\"viewport\" content=\"width=$logicalWidth\"/>" +
+        val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
+            "<style>$PAGE_CSS</style>" +
             "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script>"
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
@@ -152,10 +180,9 @@ class CoherentWebViewBridge(
         runScript(js)
     }
 
-    /** Main thread. [scale] is the game's own CSS zoom (`ui/screens.js: setUIScale`). */
-    fun setPageSettings(scale: Float, rightClickMode: Boolean, hoverHoldMs: Int) {
-        uiScale = scale.coerceIn(0.75f, 2.0f)
-        this.rightClickMode = rightClickMode
+    /** Main thread. [scale] is the size of the game's menus: 1 is the largest that fits the screen. */
+    fun setPageSettings(scale: Float, hoverHoldMs: Int) {
+        uiScale = scale.coerceIn(0.6f, 1f)
         this.hoverHoldMs = hoverHoldMs
         applyPageSettings()
     }
@@ -174,6 +201,15 @@ class CoherentWebViewBridge(
         if (pageReady) webView.evaluateJavascript("window.__obsPointer('$type', $fx, $fy, $value)", null)
     }
 
+    /** Main thread. Where the finger or the mouse is: the tooltips of the map depend on it. */
+    fun setWorldPointer(state: WorldPointer) {
+        if (!pageReady || state == worldPointer) return
+        worldPointer = state
+        webView.evaluateJavascript("window.__obsWorldPointer('$state')", null)
+    }
+
+    enum class WorldPointer { ON, LIFTED, OFF }
+
     private inner class JsBridge {
         @JavascriptInterface
         fun call(callId: Int, name: String, argsJson: String) {
@@ -186,12 +222,16 @@ class CoherentWebViewBridge(
         }
 
         @JavascriptInterface
-        fun textFocus(focused: Boolean) {
+        fun textFocus(focused: Boolean, fieldY: Float) { // middle of the field, 0 to 1 of the page's height
             textFieldFocused = focused
+            webView.post { onTextFocus(focused, fieldY) }
         }
     }
 
     companion object {
+        // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
+        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
+            ".ui-control.button-4>.label{margin-top:0.8rem!important}"
         const val VIRTUAL_HOST = "coui.openbros.local"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
@@ -213,6 +253,7 @@ class CoherentWebViewBridge(
         }
 
         fun guessMimeType(path: String): String {
+            if (path.startsWith("procedural/")) return "image/png" // drawn by the game
             return when (path.substringAfterLast('.', "").lowercase(Locale.US)) {
                 "html", "htm" -> "text/html"
                 "js" -> "application/javascript"
@@ -257,7 +298,6 @@ class CoherentWebViewBridge(
             (function() {
                 if (window.__obsBridgeInstalled) return;
                 window.__obsBridgeInstalled = true;
-                window.__obsRightClickMode = false;
                 window.__obsHoverMs = 250;
                 var nextCallId = 1;
                 var pendingCalls = {};
@@ -291,8 +331,59 @@ class CoherentWebViewBridge(
                 };
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
+                    if (name === 'setUIScale') return; // the page's width sets the size
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
+                // The game sends positions in its own pixels, `gameWidth` to a screen.
+                var gameWidth = 0;
+                window.__obsSetWidth = function(width, game) {
+                    gameWidth = game;
+                    var meta = document.querySelector('meta[name=viewport]');
+                    if (meta && meta.content !== 'width=' + width) meta.content = 'width=' + width;
+                };
+                function toPage(owner, method, index, keys) {
+                    var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
+                    if (!original) return;
+                    proto[method] = function() {
+                        var args = Array.prototype.slice.call(arguments), from = args[index];
+                        if (from && typeof from === 'object' && gameWidth > 0) {
+                            var copy = Object.assign({}, from);
+                            keys.forEach(function(k) {
+                                if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
+                            });
+                            args[index] = copy;
+                        }
+                        return original.apply(this, args);
+                    };
+                }
+                document.addEventListener('DOMContentLoaded', function() {
+                    toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
+                    toPage('TooltipModule', 'mouseHoverTile', 0, ['X', 'Y']);
+                    toPage('TacticalScreenOrientationOverlayModule', 'updatePosition', 1, ['x', 'y', 'yOffset']);
+                    ['mouseEnterTile', 'mouseHoverTile'].forEach(function(method) {
+                        var proto = window.TooltipModule && window.TooltipModule.prototype;
+                        var original = proto && proto[method];
+                        if (original) proto[method] = function() {
+                            tooltips = this;
+                            if (pointerOnWorld) original.apply(this, arguments);
+                        };
+                    });
+                });
+                // The page opens a tile's tooltip some time after the pointer got there, and the game does
+                // not close it when a finger lifts. One that a finger was held for stays until the next touch.
+                var pointerOnWorld = true, tooltips = null;
+                window.__obsWorldPointer = function(state) {
+                    pointerOnWorld = state === 'ON';
+                    if (tooltips && !(state === 'LIFTED' && tooltips.mIsVisible)) tooltips.hideTileTooltip();
+                };
+
+                // The game clears a picture with an empty address, for which Chromium draws a frame.
+                ['error', 'load'].forEach(function(type) {
+                    document.addEventListener(type, function(e) {
+                        if (e.target.tagName === 'IMG') e.target.classList.toggle('obs-no-picture', type === 'error');
+                    }, true);
+                });
+
                 // Installed before jQuery's own handler: the page's scripts have run, `ready` has not.
                 document.addEventListener('DOMContentLoaded', function() { window.OpenBrosNative.pageReady(); });
 
@@ -300,15 +391,38 @@ class CoherentWebViewBridge(
                     return !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable ||
                         (el.tagName === 'INPUT' && !/^(checkbox|radio|button|submit|range)$/i.test(el.type)));
                 }
-                document.addEventListener('focusin', function(e) { window.OpenBrosNative.textFocus(isTextField(e.target)); });
-                document.addEventListener('focusout', function() { window.OpenBrosNative.textFocus(false); });
+                function reportFocus(el) {
+                    var text = isTextField(el), box = text ? el.getBoundingClientRect() : null;
+                    window.OpenBrosNative.textFocus(text, text ? (box.top + box.bottom) / 2 / window.innerHeight : 0);
+                }
+                document.addEventListener('focusin', function(e) { reportFocus(e.target); });
+                document.addEventListener('focusout', function() { reportFocus(null); });
 
-                // 2. `elementFromPoint` skips `pointer-events: none`, which the game's CSS sets on its
-                // see-through containers.
+                // 2. The battle and the world map lie under see-through elements that fill the screen, so
+                // only an element that shows something counts.
+                function isDrawn(el) {
+                    if (/^(IMG|INPUT|TEXTAREA|BUTTON|CANVAS|VIDEO)$/.test(el.tagName)) return true;
+                    var style = getComputedStyle(el);
+                    if (style.backgroundImage !== 'none' || style.borderImageSource !== 'none') return true;
+                    if (!/^(transparent|rgba\(.*, 0\))$/.test(style.backgroundColor)) return true;
+                    for (var n = el.firstChild; n; n = n.nextSibling) {
+                        if (n.nodeType === 3 && n.nodeValue.trim()) return true;
+                    }
+                    return false;
+                }
+                function isFaded(el) {
+                    for (; el && el !== document.body; el = el.parentElement) {
+                        if (getComputedStyle(el).opacity === '0') return true;
+                    }
+                    return false;
+                }
                 window.__obsHitTest = function(fx, fy) {
-                    var el = document.elementFromPoint(fx * window.innerWidth, fy * window.innerHeight);
-                    return !!el && el !== document.body && el !== document.documentElement &&
-                        !el.classList.contains('root-screen');
+                    var x = fx * window.innerWidth, y = fy * window.innerHeight;
+                    var isUi = document.elementsFromPoint(x, y).some(function(el) {
+                        return el !== document.body && el !== document.documentElement && isDrawn(el) && !isFaded(el);
+                    });
+                    if (!isUi) hover(null, x, y); // a touch on the map closes a menu's tooltip
+                    return isUi;
                 };
 
                 // 3. Mouse events
@@ -348,8 +462,10 @@ class CoherentWebViewBridge(
                     fireMouse(el, 'mousedown', x, y, button);
                     if (button !== 2) {
                         // Synthetic events do not move the focus.
-                        if (isTextField(el)) el.focus();
-                        else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+                        if (isTextField(el)) {
+                            el.focus();
+                            reportFocus(el); // it may have had the focus, with the keyboard closed
+                        } else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
                     }
                 }
                 function release(el, x, y, button, click) {
@@ -376,7 +492,7 @@ class CoherentWebViewBridge(
                 // 5. Touch: tap = click, hold = tooltip, two fingers = right click, swipe on a list = scroll.
                 // `preventDefault` stops the browser from sending its own second set of mouse events.
                 var timer = null, held = false, moved = false, active = false, button = 0;
-                var startX = 0, startY = 0, lastY = 0, scroller = null, scrollRest = 0;
+                var startX = 0, startY = 0, scroller = null, scrollTop = 0;
 
                 function end(x, y, click) {
                     clearTimeout(timer);
@@ -386,7 +502,24 @@ class CoherentWebViewBridge(
                     if (pressed) release(document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
                 }
+                // The page's checkboxes stop `touchend` on its way up, so it is taken on the way down and
+                // acted on once the page's own handlers, such as the one that drops an item, have run.
+                var finish = null;
+                function finishTouch() {
+                    var f = finish;
+                    finish = null;
+                    if (f) f();
+                }
+                document.addEventListener('touchend', function(e) {
+                    e.preventDefault();
+                    if (e.touches.length !== 0 || !e.isTrusted) return;
+                    var t = e.changedTouches[0], click = !held && !moved;
+                    finish = function() { end(t.clientX, t.clientY, click); };
+                    setTimeout(finishTouch, 0);
+                }, { passive: false, capture: true });
+
                 document.addEventListener('touchstart', function(e) {
+                    finishTouch();
                     e.preventDefault();
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
                     if (e.touches.length === 2 && active && !moved) {
@@ -398,8 +531,8 @@ class CoherentWebViewBridge(
                     }
                     if (e.touches.length !== 1) return;
                     active = true; held = false; moved = false;
-                    startX = x; startY = lastY = y; scrollRest = 0;
-                    button = window.__obsRightClickMode ? 2 : 0;
+                    startX = x; startY = y;
+                    button = 0;
                     var target = document.elementFromPoint(x, y);
                     hover(target, x, y);
                     fireMouse(target, 'mousemove', x, y, 0);
@@ -409,38 +542,46 @@ class CoherentWebViewBridge(
 
                 document.addEventListener('touchmove', function(e) {
                     e.preventDefault();
-                    if (!active || e.touches.length !== 1) return;
+                    if (!active || e.touches.length !== 1 || !e.isTrusted) return;
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
                     if (!moved && Math.hypot(x - startX, y - startY) > 8) {
                         moved = true;
                         clearTimeout(timer);
                         // A vertical swipe scrolls a list, unless it starts on something to drag.
                         if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
-                            !pressTarget.closest('[draggable], .ui-control.item, .aciScrollBar') ) {
-                            scroller = pressTarget.closest('.scroll-container, .list-container, .ui-control.list');
-                            if (scroller) release(pressTarget, x, y, button, false);
+                            !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h')) {
+                            scroller = pressTarget.closest('.aciScrollBar'); // every list of the game
+                            if (scroller) {
+                                scrollTop = scroller.querySelector('.aciSb_cnt').scrollTop;
+                                release(pressTarget, x, y, button, false);
+                            }
                         }
                     }
                     if (scroller) {
-                        scrollRest += (y - lastY) / 30;
-                        lastY = y;
-                        var notches = scrollRest > 0 ? Math.floor(scrollRest) : Math.ceil(scrollRest);
-                        scrollRest -= notches;
-                        if (notches) wheel(scroller, x, y, notches);
+                        window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
                         return;
                     }
-                    lastY = y;
                     var el = document.elementFromPoint(x, y);
                     hover(el, x, y);
                     fireMouse(el || pressTarget, 'mousemove', x, y, button);
                 }, { passive: false });
 
-                document.addEventListener('touchend', function(e) {
-                    e.preventDefault();
-                    var t = e.changedTouches[0];
-                    if (e.touches.length === 0) end(t.clientX, t.clientY, !held && !moved);
-                }, { passive: false });
-                document.addEventListener('touchcancel', function() { end(startX, startY, false); });
+                // Android takes a touch away for a gesture, a call or a touch elsewhere. The game's drag code
+                // knows only `touchend`: without one the item stays in the air and nothing can be dragged again.
+                document.addEventListener('touchcancel', function(e) {
+                    end(startX, startY, false);
+                    var t = e.changedTouches[0], x = startX, y = startY;
+                    function send(type) {
+                        var at = new Touch({ identifier: t.identifier, target: t.target,
+                            clientX: x, clientY: y, pageX: x, pageY: y });
+                        var on = type === 'touchend' ? [] : [at];
+                        t.target.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true,
+                            touches: on, targetTouches: on, changedTouches: [at] }));
+                    }
+                    if (!t) return;
+                    send('touchmove'); // back to where it came from
+                    setTimeout(function() { send('touchend'); }, 50); // the page looks for drop targets every 20 ms
+                });
             })();
         """
     }

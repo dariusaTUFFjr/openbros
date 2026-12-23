@@ -20,12 +20,15 @@ class GameInputRouter(
     private val bridge: CoherentWebViewBridge,
     private val toGame: (MotionEvent) -> Unit,
     private val onCursorMoved: (x: Float, y: Float) -> Unit,
+    private val onPointerOverPage: (x: Float, y: Float) -> Unit,
 ) : View(context) {
     private enum class Target { NONE, ASKING, PAGE, GAME }
 
     private var target = Target.NONE
     private var gesture = 0
     private val waiting = ArrayDeque<MotionEvent>()
+    private var hover: MotionEvent? = null
+    private var askingHover = false
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -43,7 +46,7 @@ class GameInputRouter(
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_EXIT -> {
                 onCursorMoved(event.x, event.y)
                 sendToPage(event)
-                toGame(event)
+                hoverGame(event)
             }
             MotionEvent.ACTION_SCROLL -> {
                 val copy = MotionEvent.obtain(event)
@@ -55,6 +58,23 @@ class GameInputRouter(
             else -> route(event) // ACTION_BUTTON_PRESS and ACTION_BUTTON_RELEASE
         }
         return true
+    }
+
+    /** The world under a menu must not react to a mouse on the menu. */
+    private fun hoverGame(event: MotionEvent) {
+        hover?.recycle()
+        hover = MotionEvent.obtain(event)
+        if (askingHover) return // the answer below takes the newest position
+        askingHover = true
+        bridge.hitTestUi(event.x / width.coerceAtLeast(1), event.y / height.coerceAtLeast(1)) { onPage ->
+            askingHover = false
+            val latest = hover
+            hover = null
+            if (latest != null) {
+                if (onPage) onPointerOverPage(latest.x, latest.y) else toGame(latest)
+                latest.recycle()
+            }
+        }
     }
 
     private fun ask(x: Float, y: Float) {
@@ -85,7 +105,11 @@ class GameInputRouter(
 
     private fun deliver(event: MotionEvent) {
         when (target) {
-            Target.PAGE -> sendToPage(event)
+            Target.PAGE -> {
+                // The game places its tooltips at its own cursor.
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) onPointerOverPage(event.x, event.y)
+                sendToPage(event)
+            }
             Target.GAME -> toGame(event)
             else -> Unit
         }

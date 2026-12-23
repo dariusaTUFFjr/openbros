@@ -22,6 +22,7 @@
 #include "obs/audio/aaudio_device.h"
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
+#include "obs/platform/big_stack_thread.h"
 #include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
@@ -187,7 +188,7 @@ struct AndroidRuntimeState {
     std::unique_ptr<obs::recomp::GuestSession> session;
     std::atomic<bool> audio_running{false};
     std::thread audio_thread;
-    std::thread game_thread;
+    obs::platform::BigStackThread game_thread;
 };
 
 AndroidRuntimeState& state() {
@@ -294,6 +295,10 @@ void audio_loop(AndroidRuntimeState& st) {
     std::vector<float> buf;
     auto next_retry = std::chrono::steady_clock::now();
     while (st.audio_running.load(std::memory_order_acquire)) {
+        if (st.audio_dev.follow_pause()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
         const std::size_t frames = st.audio_dev.frames_wanted(kQueued);
         if (frames > 0U) {
             buf.resize(frames * 2U);
@@ -312,7 +317,12 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     std::string err;
     bool gl_ok = false;
     {
-        std::lock_guard<std::mutex> lock(st.mu);
+        // The user may have left already: start when the window is back.
+        std::unique_lock<std::mutex> lock(st.mu);
+        st.window_changed = false;
+        st.window_cv.notify_all();
+        st.window_cv.wait(lock, [&st] { return st.window != nullptr || st.stop.load(std::memory_order_acquire); });
+        if (st.stop.load(std::memory_order_acquire)) return;
         st.window_changed = false;
         gl_ok = st.window != nullptr && st.gles.init(st.width, st.height, 1.0f, st.window, &err);
     }
@@ -351,6 +361,15 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
         last_frame_tp = std::chrono::steady_clock::now();
     };
     cbs.on_stop = [](const std::string& reason) { notify_game_stopped(reason); };
+    // The main thread waits for the workers' part of each frame, so they need the fast cores as well.
+    cbs.on_guest_thread = [&adpf](bool running) {
+        if (running) (void)obs::platform::android_perf::keep_current_thread_on_fast_cores();
+        if (adpf && !running) {
+            adpf->remove_current_thread();
+        } else if (running && !(adpf && adpf->add_current_thread())) {
+            (void)obs::platform::android_perf::raise_current_thread_priority();
+        }
+    };
 
     auto sess = std::make_unique<obs::recomp::GuestSession>();
     std::string prep_err;
@@ -421,13 +440,13 @@ Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     st.audio_running.store(true, std::memory_order_release);
     (void)st.audio_dev.open(obs::audio::AudioDeviceSpec{48000U, 2U, 512U});
     st.audio_thread = std::thread([&st]() { audio_loop(st); });
-    st.game_thread = std::thread([&st, scfg]() {
+    st.game_thread = obs::platform::BigStackThread([&st, scfg]() {
         // Attached once for its whole life: `with_jni_env` would otherwise do it on every call.
         JNIEnv* thread_env = nullptr;
         const bool attached = jni_refs().vm->AttachCurrentThread(&thread_env, nullptr) == JNI_OK;
         game_loop(st, scfg);
         if (attached) jni_refs().vm->DetachCurrentThread();
-    });
+    }, 64U * 1024U * 1024U);
     return st.session_token.fetch_add(1) + 1;
 }
 
@@ -489,7 +508,18 @@ Java_org_openbros_android_OpenBrosNative_nativeReadCouiAsset(
     JNIEnv* env, jclass, jstring j_virtual_path) {
     const std::string vpath = jstr_to_utf8(env, j_virtual_path);
     std::vector<std::uint8_t> bytes;
-    if (!state().coui_archive.read_asset(vpath, bytes)) {
+    if (vpath.rfind("procedural/", 0U) == 0U) {
+        std::shared_ptr<obs::recomp::shim::ResourceRequest> request;
+        {
+            auto& st = state();
+            std::lock_guard<std::mutex> lock(st.mu);
+            if (st.session) request = st.session->request_resource("coui://" + vpath);
+        }
+        if (!request || !request->wait(std::chrono::seconds(10), bytes)) {
+            __android_log_print(ANDROID_LOG_WARN, "OpenBros", "No picture for %s", vpath.c_str());
+            return nullptr;
+        }
+    } else if (!state().coui_archive.read_asset(vpath, bytes)) {
         return nullptr;
     }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
@@ -520,8 +550,7 @@ Java_org_openbros_android_OpenBrosNative_nativeSetAudioPaused(
 
 JNIEXPORT void JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeUpdateRuntimeSettings(
-    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jboolean right_click_mode,
-    jfloat master_volume) {
+    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jfloat master_volume) {
     auto& st = state();
     {
         std::lock_guard<std::mutex> lock(st.mu);
@@ -531,7 +560,6 @@ Java_org_openbros_android_OpenBrosNative_nativeUpdateRuntimeSettings(
     }
     auto hcfg = st.input.hex_config();
     hcfg.hover_hold_ms = static_cast<std::uint32_t>(hover_hold_ms > 0 ? hover_hold_ms : 250);
-    hcfg.right_click_mode = (right_click_mode == JNI_TRUE);
     st.input.set_hex_config(hcfg);
     st.mixer.set_output_gain(master_volume);
 }
@@ -576,6 +604,19 @@ Java_org_openbros_android_OpenBrosNative_nativeOnMouseMove(
         st.gles.scaler().physical_to_guest(phys_x, phys_y, gx, gy);
     }
     st.input.push_mouse_move(static_cast<std::int32_t>(gx), static_cast<std::int32_t>(gy));
+}
+
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativeOnPointerOverPage(
+    JNIEnv*, jclass, jfloat phys_x, jfloat phys_y) {
+    auto& st = state();
+    float gx = phys_x;
+    float gy = phys_y;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.gles.scaler().physical_to_guest(phys_x, phys_y, gx, gy);
+    }
+    st.input.push_pointer_off_world(static_cast<std::int32_t>(gx), static_cast<std::int32_t>(gy));
 }
 
 JNIEXPORT void JNICALL

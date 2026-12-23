@@ -43,13 +43,15 @@ struct Win32Msg {
     std::uint32_t time_ms = 0U;
     std::int32_t pt_x = 0;
     std::int32_t pt_y = 0;
+    bool over_page = false;  // the pointer is on a menu, or gone, and not on the game's world
+    std::uint8_t after_frames = 0U;  // frames that must end between the message before and this one
 };
 
 struct HexGestureConfig {
     std::uint32_t hover_hold_ms = 250U;     // 150..400 ms press-and-hold hover tooltip delay
     float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
-    float pinch_wheel_sensitivity = 1.0f;   // Pinch distance -> WM_MOUSEWHEEL delta multiplier
-    bool right_click_mode = false;          // HUD toggle: single tap acts as right-click
+    std::uint32_t drag_delay_ms = 60U;      // Time for a second finger to land: a pinch must not start as a drag
+    float pinch_step = 1.25f;               // Finger distance ratio per wheel step: the game's own zoom per step
 };
 
 // Issue #16 (OpenWSE2): UTF-8 <-> `\uXXXX` JSON string escaping so Cyrillic, CJK, and Arabic
@@ -230,6 +232,14 @@ public:
         queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(x, y), time_ms, x, y});
     }
 
+    // The pointer is on a menu, or the finger is gone: the game takes its marker and tooltip off the map.
+    void push_pointer_off_world(std::int32_t x, std::int32_t y, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cursor_x_ = x;
+        cursor_y_ = y;
+        push_off_world_locked(time_ms);
+    }
+
     void push_mouse_button(int button /*0=L, 1=R, 2=M*/, bool down, std::int32_t x, std::int32_t y,
                            std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -277,14 +287,15 @@ public:
             cursor_x_ = static_cast<std::int32_t>(std::lround(gx));
             cursor_y_ = static_cast<std::int32_t>(std::lround(gy));
         } else if (active_pointers_ == 1 && pointer_id != p0_id_) {
-            // Cancel any pending middle-drag and enter 2-finger pinch / 2-finger tap right-click.
+            // Release a drag and enter 2-finger pinch / 2-finger tap right-click.
             if (gesture_ == GestureState::panning) {
-                emit_mouse_btn_locked(2, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
             }
             p1_id_ = pointer_id;
             p1_x_ = gx;
             p1_y_ = gy;
-            pinch_last_dist_ = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
+            pinch_start_dist_ = pinch_distance_locked();
+            pinch_steps_ = 0;
             pinch_moved_ = false;
             gesture_ = GestureState::two_finger;
             active_pointers_ = 2;
@@ -307,9 +318,10 @@ public:
             const float dist = std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_);
             const std::int32_t ix = static_cast<std::int32_t>(std::lround(p0_x_));
             const std::int32_t iy = static_cast<std::int32_t>(std::lround(p0_y_));
-            if (gesture_ == GestureState::pending_tap && dist >= hex_cfg_.drag_threshold_px) {
+            if (gesture_ == GestureState::pending_tap && dist >= hex_cfg_.drag_threshold_px &&
+                now_ms >= p0_down_ms_ + hex_cfg_.drag_delay_ms) {
                 gesture_ = GestureState::panning;
-                emit_mouse_btn_locked(2, true, static_cast<std::int32_t>(std::lround(p0_start_x_)),
+                emit_mouse_btn_locked(kDragButton, true, static_cast<std::int32_t>(std::lround(p0_start_x_)),
                                       static_cast<std::int32_t>(std::lround(p0_start_y_)),
                                       static_cast<std::uint32_t>(now_ms));
             }
@@ -318,16 +330,17 @@ public:
             queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(ix, iy),
                               static_cast<std::uint32_t>(now_ms), ix, iy});
         } else if (active_pointers_ == 2) {
-            const float dist = std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_);
-            const float delta = dist - pinch_last_dist_;
-            if (std::fabs(delta) >= 12.0f) {
-                pinch_moved_ = true;
-                pinch_last_dist_ = dist;
+            const float dist = pinch_distance_locked();
+            if (std::fabs(dist - pinch_start_dist_) >= 12.0f) pinch_moved_ = true;
+            // The game takes whole wheel steps only. The map's size follows the distance between the fingers,
+            // however many events that takes; more than half a step, so that a trembling finger does nothing.
+            const float level = std::log(dist / pinch_start_dist_) / std::log(hex_cfg_.pinch_step);
+            while (std::fabs(level - static_cast<float>(pinch_steps_)) >= 0.6f) {
+                const int step = level > static_cast<float>(pinch_steps_) ? 1 : -1;
+                pinch_steps_ += step;
                 const std::int32_t mx = static_cast<std::int32_t>(std::lround((p0_x_ + p1_x_) * 0.5f));
                 const std::int32_t my = static_cast<std::int32_t>(std::lround((p0_y_ + p1_y_) * 0.5f));
-                const std::int32_t wheel = static_cast<std::int32_t>(
-                    std::lround((delta > 0.0f ? 120.0f : -120.0f) * hex_cfg_.pinch_wheel_sensitivity));
-                const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(wheel)) << 16U) |
+                const std::uint32_t wp = (static_cast<std::uint32_t>(static_cast<std::int16_t>(120 * step)) << 16U) |
                                          current_mouse_wparam_locked();
                 queue_.push_back({hwnd_, wm::kMouseWheel, wp, pack_xy(mx, my),
                                   static_cast<std::uint32_t>(now_ms), mx, my});
@@ -354,14 +367,13 @@ public:
         const std::int32_t ix = static_cast<std::int32_t>(std::lround(gx));
         const std::int32_t iy = static_cast<std::int32_t>(std::lround(gy));
 
+        if (pointer_id != p0_id_ && pointer_id != p1_id_) return;  // a third finger
         if (active_pointers_ == 2) {
             if (!pinch_moved_) {
                 // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
                 const std::int32_t rx = static_cast<std::int32_t>(std::lround(p0_x_));
                 const std::int32_t ry = static_cast<std::int32_t>(std::lround(p0_y_));
-                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(rx, ry), static_cast<std::uint32_t>(now_ms), rx, ry});
-                emit_mouse_btn_locked(1, true, rx, ry, static_cast<std::uint32_t>(now_ms));
-                emit_mouse_btn_locked(1, false, rx, ry, static_cast<std::uint32_t>(now_ms));
+                emit_tap_locked(1, rx, ry, static_cast<std::uint32_t>(now_ms));
                 pinch_moved_ = true;  // Prevent duplicate right-click when 2nd finger lifts.
             }
             active_pointers_ = 1;
@@ -376,15 +388,16 @@ public:
         }
 
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
-            if (gesture_ == GestureState::pending_tap) {
-                const int btn = hex_cfg_.right_click_mode ? 1 : 0;
-                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
-                emit_mouse_btn_locked(btn, true, ix, iy, static_cast<std::uint32_t>(now_ms));
-                emit_mouse_btn_locked(btn, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+            const float dist = std::hypot(gx - p0_start_x_, gy - p0_start_y_);
+            if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px) {
+                emit_tap_locked(0, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
-                emit_mouse_btn_locked(2, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+                emit_mouse_btn_locked(kDragButton, false, ix, iy, static_cast<std::uint32_t>(now_ms));
             }
             // Note: `GestureState::hovering` intentionally emits NO click on release!
+            cursor_x_ = ix;
+            cursor_y_ = iy;
+            push_off_world_locked(static_cast<std::uint32_t>(now_ms));
             active_pointers_ = 0;
             p0_id_ = -1;
             gesture_ = GestureState::idle;
@@ -395,8 +408,9 @@ public:
     void on_touch_cancel(std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mu_);
         if (gesture_ == GestureState::panning) {
-            emit_mouse_btn_locked(2, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
+            emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
         }
+        push_off_world_locked(static_cast<std::uint32_t>(now_ms));
         reset_gesture_locked();
     }
 
@@ -412,9 +426,26 @@ public:
     [[nodiscard]] bool peek_message(Win32Msg& out, bool remove) {
         std::lock_guard<std::mutex> lock(mu_);
         if (queue_.empty()) return false;
-        out = queue_.front();
-        if (remove) queue_.pop_front();
+        // The game takes all messages at once and then asks where the pointer is: see `begin_frame`.
+        const Win32Msg& next = queue_.front();
+        if (is_mouse(next) && (next.over_page != over_page_ || frames_since_mouse_ < next.after_frames)) return false;
+        out = next;
+        if (remove) {
+            if (is_mouse(next)) frames_since_mouse_ = 0U;
+            queue_.pop_front();
+        }
         return true;
+    }
+
+    // Once per frame, after the game took its messages and before it acts on them. Returns whether the
+    // pointer is off the game's world for the rest of this frame and for the messages of the next one.
+    bool begin_frame() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (frames_since_mouse_ < 255U) ++frames_since_mouse_;
+        if (!queue_.empty() && is_mouse(queue_.front()) && frames_since_mouse_ >= queue_.front().after_frames) {
+            over_page_ = queue_.front().over_page;
+        }
+        return over_page_;
     }
 
     [[nodiscard]] std::size_t pending_count() const {
@@ -436,6 +467,26 @@ public:
 private:
     enum class GestureState { idle, pending_tap, hovering, panning, two_finger, consumed };
 
+    static constexpr int kDragButton = 0;  // the game's "Drag with Mouse" (its default) holds the left button
+
+    // The game acts on a click after it asked where the pointer is, so the pointer must stay for that
+    // whole frame: with fewer than two, every tap on the map was ignored.
+    static constexpr std::uint8_t kFramesToLeave = 3U;
+
+    static bool is_mouse(const Win32Msg& m) noexcept {
+        return m.message >= wm::kMouseMove && m.message <= wm::kMouseWheel;
+    }
+
+    void push_off_world_locked(std::uint32_t t) {
+        queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(cursor_x_, cursor_y_), t,
+                          cursor_x_, cursor_y_, true, kFramesToLeave});
+    }
+
+    // Not below 40: the ratio of two tiny distances says nothing.
+    float pinch_distance_locked() const noexcept {
+        return std::max(40.0f, std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_));
+    }
+
     void reset_gesture_locked() noexcept {
         active_pointers_ = 0;
         p0_id_ = p1_id_ = -1;
@@ -450,6 +501,15 @@ private:
         if (vk_down_[0x11]) wp |= 0x0008U;  // MK_CONTROL
         if (vk_down_[0x04]) wp |= 0x0010U;  // MK_MBUTTON
         return wp;
+    }
+
+    // A finger has no pointer before it lands: the game finds the tile in one frame and is clicked in the next.
+    void emit_tap_locked(int btn, std::int32_t x, std::int32_t y, std::uint32_t t) {
+        queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(x, y), t, x, y});
+        for (const bool down : {true, false}) {
+            emit_mouse_btn_locked(btn, down, x, y, t);
+            queue_.back().after_frames = 1U;
+        }
     }
 
     void emit_mouse_btn_locked(int btn, bool down, std::int32_t x, std::int32_t y, std::uint32_t t) {
@@ -469,6 +529,8 @@ private:
     std::int32_t cursor_x_ = 0;
     std::int32_t cursor_y_ = 0;
     std::deque<Win32Msg> queue_;
+    bool over_page_ = false;
+    std::uint8_t frames_since_mouse_ = 255U;
 
     int active_pointers_ = 0;
     int p0_id_ = -1;
@@ -477,7 +539,8 @@ private:
     float p0_x_ = 0.0f, p0_y_ = 0.0f;
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
-    float pinch_last_dist_ = 0.0f;
+    float pinch_start_dist_ = 40.0f;
+    int pinch_steps_ = 0;  // wheel steps sent since the second finger landed
     bool pinch_moved_ = false;
     GestureState gesture_ = GestureState::idle;
 };

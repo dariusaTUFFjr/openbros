@@ -3,6 +3,8 @@
 // (real filesystem CreateFileA/ReadFile/FindFirstFileA, SHGetFolderPathA, EnumDisplaySettingsW,
 // CreateWindowExW, wglCreateContext).
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10,10 +12,14 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 
+#include "obs/platform/big_stack_thread.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/native_crt.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/seh32.h"
 #include "obs/recomp/shim_ucrt32.h"
@@ -74,6 +80,20 @@ void test_heap_and_ucrt_and_seh() {
     const auto p2 = heap.realloc(p1, 512U);
     CHECK(p2 != 0U && arena.read<std::uint32_t>(p2) == 0xCAFEBABEU);
     heap.free(p2);
+
+    // A freed list node keeps its contents for a while, and is reused in the end.
+    const auto node = heap.alloc(16U);
+    arena.write<std::uint32_t>(node, 0x1234U);
+    heap.free(node);
+    for (int i = 0; i < 1000; ++i) heap.free(heap.alloc(16U));
+    CHECK(arena.read<std::uint32_t>(node) == 0x1234U);
+    bool reused = false;
+    for (int i = 0; i < 10000 && !reused; ++i) {
+        const auto p = heap.alloc(16U);
+        reused = p == node;
+        heap.free(p);
+    }
+    CHECK(reused && arena.read<std::uint32_t>(node) == 0U);
 
     // UCRT SSE2 libm (`_libm_sse2_sin_precise`) + x87 `_CIatan2` + `__stdio_common_vsprintf`.
     CHECK(ucrt.bind(0x00600000U, "_libm_sse2_sin_precise"));
@@ -164,6 +184,55 @@ void fake_wnd_proc(obs::recomp::CpuState* s) {
     rt->return_from_import(*s, 16U);  // stdcall, 4 arguments
 }
 
+void test_native_crt() {
+    obs::recomp::GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    obs::recomp::Runtime rt(arena);
+    const std::uint32_t mem = arena.alloc_region(65536U, &err);
+    const std::uint32_t top = mem + 60000U;
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    const std::unordered_map<std::string, std::uint32_t> names = {
+        {"memcpy", 0x10101000U}, {"memmove", 0x10101010U}, {"memset", 0x10101020U}, {"memchr", 0x10101030U},
+        {"strchr", 0x10101040U}, {"strrchr", 0x10101050U}, {"strstr", 0x10101060U}, {"memcmp", 0x10101070U},
+        {"_purecall", 0x10101080U}};
+    obs::recomp::native_crt::install(rt, names);
+    CHECK(rt.function_count() == 8U);
+    const obs::recomp::FnRow later{0x10101000U, 0U, &fake_guest_seh_handler};
+    rt.add_table(&later, 1U);  // the translated version must not replace the native one
+    const auto call = [&](const char* name, std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        cpu.gpr[4] = top;
+        arena.write<std::uint32_t>(top, 0x00401234U);
+        arena.write<std::uint32_t>(top + 4U, a);
+        arena.write<std::uint32_t>(top + 8U, b);
+        arena.write<std::uint32_t>(top + 12U, c);
+        cpu.hooks->dispatch(&cpu, names.at(name));
+        CHECK(cpu.eip == 0x00401234U && cpu.gpr[4] == top + 4U);
+        return cpu.gpr[0];
+    };
+    const char text[] = "banner, brother, battle";
+    std::memcpy(arena.guest_ptr(mem), text, sizeof(text));
+    CHECK(call("memcpy", mem + 100U, mem, sizeof(text)) == mem + 100U);
+    CHECK(arena.read_cstr(mem + 100U) == text);
+    CHECK(call("memmove", mem + 102U, mem + 100U, 6U) == mem + 102U);
+    CHECK(arena.read_cstr(mem + 100U, 8U) == "babanner");
+    CHECK(call("memcpy", 0U, 0U, 0U) == 0U);
+    CHECK(call("memset", mem + 200U, 0x1FFU, 5U) == mem + 200U);
+    CHECK(arena.read<std::uint32_t>(mem + 201U) == 0xFFFFFFFFU && arena.read<std::uint8_t>(mem + 205U) == 0U);
+    CHECK(call("memchr", mem, 'r', 10U) == mem + 5U);
+    CHECK(call("memchr", mem, 'z', 10U) == 0U);
+    CHECK(call("strchr", mem, ',', 0U) == mem + 6U);
+    CHECK(call("strchr", mem, 0U, 0U) == mem + sizeof(text) - 1U);
+    CHECK(call("strrchr", mem, 'b', 0U) == mem + 17U);
+    CHECK(call("strrchr", mem, 'z', 0U) == 0U);
+    arena.write<std::uint32_t>(mem + 300U, 0x00746162U);  // "bat"
+    CHECK(call("strstr", mem, mem + 300U, 0U) == mem + 17U);
+    CHECK(call("memcmp", mem, mem + 8U, 3U) == 0xFFFFFFFFU);
+    CHECK(call("memcmp", mem, mem, 9U) == 0U);
+}
+
 void test_window_procedure() {
     obs::recomp::GuestArena arena;
     CHECK(arena.init());
@@ -202,6 +271,124 @@ void test_window_procedure() {
     // The 64-bit distance takes two stack slots: 5 slots leave the stack.
     call_import(rt, cpu, 0x0060200CU, {0x9999U, 0U, 0U, 0U, 0U});
     CHECK(cpu.gpr[4] == esp);
+}
+
+// The game's achievement and statistics calls, with the arguments it pushes (0x5065e0..0x50670b, 0x49c140).
+void test_offline_galaxy_stats() {
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, {});
+    CHECK(win32.bind(0x00603000U, "Galaxy.dll", "?GetInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ"));
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+    const std::uint32_t esp = cpu.gpr[4];
+    const auto call = [&](std::uint32_t object, std::uint32_t slot, std::uint32_t args) {
+        CHECK(object != 0U);
+        cpu.gpr[4] = esp - 4U * args - 4U;
+        arena.write<std::uint32_t>(cpu.gpr[4], 0x00401234U);
+        rt.hooks()->dispatch(&cpu, arena.read<std::uint32_t>(arena.read<std::uint32_t>(object) + slot));
+        CHECK(cpu.eip == 0x00401234U && cpu.gpr[4] == esp);
+        return cpu.gpr[0];
+    };
+    call_import(rt, cpu, 0x00603000U, {});
+    const std::uint32_t galaxy = cpu.gpr[0];
+    const std::uint32_t stats = call(galaxy, 0x28U, 0U);
+    CHECK(call(stats, 0x04U, 2U) == 0U);  // RequestUserStatsAndAchievements
+    CHECK(call(stats, 0x08U, 3U) == 0U);  // GetStatInt
+    CHECK(call(stats, 0x10U, 2U) == 0U);  // SetStatInt
+    CHECK(call(stats, 0x1CU, 5U) == 0U);  // GetAchievement
+    CHECK(call(stats, 0x20U, 1U) == 0U);  // SetAchievement
+    CHECK(call(stats, 0x28U, 0U) == 0U);  // StoreStatsAndAchievements
+}
+
+int g_worker_arg = 0;
+
+void fake_worker(obs::recomp::CpuState* s) {
+    auto* rt = static_cast<obs::recomp::Runtime*>(s->hooks->context);
+    g_worker_arg = static_cast<int>(rt->stack_arg32(*s, 0U));
+    rt->return_from_import(*s, 4U);  // stdcall, 1 argument
+}
+
+// Worker threads: start and end are reported, and a wait for several events ends with the signal itself.
+void test_guest_threads_and_waits() {
+    using Clock = std::chrono::steady_clock;
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, {});
+    CHECK(win32.bind(0x00604000U, "KERNEL32.dll", "CreateEventA"));
+    CHECK(win32.bind(0x00604004U, "KERNEL32.dll", "SetEvent"));
+    CHECK(win32.bind(0x00604008U, "KERNEL32.dll", "WaitForMultipleObjects"));
+    CHECK(win32.bind(0x0060400CU, "KERNEL32.dll", "Sleep"));
+    static const obs::recomp::FnRow row{0x00407777U, 0U, &fake_worker};
+    rt.add_table(&row, 1U);
+
+    const auto make_cpu = [&] {
+        obs::recomp::CpuState cpu{};
+        cpu.arena_base = arena.base_address();
+        cpu.hooks = rt.hooks();
+        cpu.teb = thread.teb_va;
+        cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+        return cpu;
+    };
+    auto cpu = make_cpu();
+    auto other = make_cpu();
+    const std::uint32_t handles = heap.alloc(8U, true);
+    call_import(rt, cpu, 0x00604000U, {0U, 0U, 0U, 0U});  // auto-reset
+    const std::uint32_t first = cpu.gpr[0];
+    call_import(rt, cpu, 0x00604000U, {0U, 1U, 0U, 0U});  // manual reset
+    const std::uint32_t second = cpu.gpr[0];
+    arena.write<std::uint32_t>(handles, first);
+    arena.write<std::uint32_t>(handles + 4U, second);
+
+    // Nothing signalled: the time runs out.
+    auto start = Clock::now();
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 20U});
+    CHECK(cpu.gpr[0] == 0x102U && Clock::now() - start >= std::chrono::milliseconds(20));
+    // A signal from another thread ends an endless wait; the auto-reset event is used up by it.
+    std::thread setter([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        call_import(rt, other, 0x00604004U, {first});
+    });
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0xFFFFFFFFU});
+    CHECK(cpu.gpr[0] == 0U);
+    setter.join();
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0U});
+    CHECK(cpu.gpr[0] == 0x102U);
+    // A manual-reset event stays signalled.
+    call_import(rt, cpu, 0x00604004U, {second});
+    for (int i = 0; i < 2; ++i) {
+        call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0xFFFFFFFFU});
+        CHECK(cpu.gpr[0] == 1U);
+    }
+    for (int i = 0; i < 5; ++i) call_import(rt, cpu, 0x0060400CU, {0U});  // the game's `while (busy) Sleep(0)`
+
+    std::atomic<int> started{0};
+    std::atomic<int> ended{0};
+    win32.on_guest_thread = [&](bool running) { (running ? started : ended).fetch_add(1); };
+    const std::uint32_t worker = win32.spawn_guest_thread(0x00407777U, 42U);
+    CHECK(worker != 0U);
+    arena.write<std::uint32_t>(handles, worker);
+    call_import(rt, cpu, 0x00604008U, {1U, handles, 0U, 0xFFFFFFFFU});
+    CHECK(cpu.gpr[0] == 0U && g_worker_arg == 42 && started == 1 && ended == 1);
+
+    // The end of the session ends a wait that nothing would signal.
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        win32.wake_all();
+    });
+    arena.write<std::uint32_t>(handles, first);
+    call_import(rt, cpu, 0x00604008U, {1U, handles, 0U, 0xFFFFFFFFU});
+    stopper.join();
 }
 
 void test_win32_fs_and_window_wgl() {
@@ -335,11 +522,33 @@ void test_pe_tls_and_indirect_iat_stub() {
     CHECK(arena.read<std::int32_t>(major_va) == 3);
 }
 
+// More host stack than `std::thread` gets on Linux (8 MiB) or Android (1 MiB).
+void test_big_stack_thread() {
+    int touched = 0;
+    obs::platform::BigStackThread t([&touched] {
+        volatile char deep[12U * 1024U * 1024U];
+        for (std::size_t i = sizeof(deep); i > 0U; i -= 4096U) {
+            deep[i - 1U] = 1;
+            touched += deep[i - 1U];
+        }
+    });
+    obs::platform::BigStackThread moved = std::move(t);
+    CHECK(!t.joinable());
+    CHECK(moved.joinable());
+    moved.join();
+    CHECK(!moved.joinable());
+    CHECK(touched == 3072);
+}
+
 }  // namespace
 
 int main() {
+    test_big_stack_thread();
     test_heap_and_ucrt_and_seh();
+    test_native_crt();
     test_window_procedure();
+    test_offline_galaxy_stats();
+    test_guest_threads_and_waits();
     test_win32_fs_and_window_wgl();
     test_pe_tls_and_indirect_iat_stub();
     if (g_failures != 0) {

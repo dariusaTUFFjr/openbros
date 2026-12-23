@@ -33,6 +33,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-m7"
+        manifestPlaceholders["appLabel"] = "OpenBros"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -42,6 +43,8 @@ android {
             cmake {
                 targets += listOf("openbros_jni")
                 arguments += listOf(
+                    // Also for debug builds: unoptimised, the engine is several times slower.
+                    "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
                     "-DANDROID_STL=c++_static",
                     "-DANDROID_PLATFORM=android-29",
                     "-DOPENBROS_BUILD_ANDROID_JNI=ON",
@@ -53,6 +56,15 @@ android {
     }
 
     signingConfigs {
+        // Not a secret, on purpose. With the key each machine makes up for itself, a test build could
+        // not be installed over an earlier one from somewhere else. Release builds never use it.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storeType = "pkcs12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             val ksPath = System.getenv("OPENBROS_KEYSTORE_PATH")
             if (!ksPath.isNullOrBlank() && File(ksPath).isFile) {
@@ -67,6 +79,9 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // Installs next to a release build instead of clashing with its signature.
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "OpenBros Test"
         }
         release {
             isMinifyEnabled = false

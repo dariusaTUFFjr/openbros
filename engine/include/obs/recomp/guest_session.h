@@ -35,6 +35,7 @@
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
+#include "obs/recomp/native_crt.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
@@ -62,6 +63,7 @@ struct GuestSessionCallbacks {
     std::function<void(const shim::CombatHapticPulse& pulse)> on_haptic_pulse;
     std::function<void(std::size_t frame_index)> on_after_swap_buffers;
     std::function<void(const std::string& reason)> on_stop;
+    std::function<void(bool running)> on_guest_thread;  // on each worker thread, as it starts and ends
 };
 
 class GuestSession {
@@ -189,6 +191,10 @@ public:
         coherent_ = std::make_unique<shim::CoherentUigtShim>(*rt_, *heap_);
         coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
         coherent_->on_load_url = cbs_.on_load_url;
+        coherent_->on_advance = [this, &input_hub] {
+            hide_drawn_cursor(rt_->arena());
+            set_pointer_over_menu(rt_->arena(), input_hub.begin_frame());
+        };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
         coherent_->on_resolve_call = cbs_.on_resolve_call;
 
@@ -207,12 +213,14 @@ public:
         win32_->module_bases["msvcp140.dll"] = pes_[1].base;
         win32_->module_bases["vcruntime140.dll"] = pes_[2].base;
         win32_->on_gl_get_proc = [this](const std::string& fn) { return gl_shim_->resolve_proc(fn); };
+        win32_->on_guest_thread = cbs_.on_guest_thread;
         win32_->on_swap_buffers = [this, &gles]() {
             const bool ok = gles.swap_buffers();
             const std::size_t frame = presented_frames_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
             if (cbs_.on_after_swap_buffers) cbs_.on_after_swap_buffers(frame);
             return ok;
         };
+        win32_->on_frame = [this](const CpuState& s) { irrklang_->notify_finished(s); };
 
         ucrt_ = std::make_unique<shim::Ucrt32Shim>(*rt_, *heap_);
         ucrt_->map_path = [this](const std::string& p) { return win32_->map_win32_path(p); };
@@ -274,6 +282,10 @@ public:
         if (unbound != 0U) {
             if (error) *error = "Unbound PE32 IAT imports: " + std::to_string(unbound);
             return false;
+        }
+
+        for (const auto& lp : pes_) {
+            if (lp.base == 0x10100000U) native_crt::install(*rt_, lp.exports_by_name);
         }
 
         // 7. Load pre-compiled `.so` batches from `cfg.recomp_cache_dir` (if directory exists).
@@ -427,6 +439,11 @@ public:
         if (coherent_) coherent_->enqueue_js_call(call_id, std::move(name), std::move(args_json));
     }
 
+    // Null before `prepare`. See `CoherentUigtShim::request_resource`.
+    std::shared_ptr<shim::ResourceRequest> request_resource(std::string url) {
+        return coherent_ ? coherent_->request_resource(std::move(url)) : nullptr;
+    }
+
     [[nodiscard]] std::size_t function_count() const noexcept { return rt_ ? rt_->function_count() : 0U; }
     [[nodiscard]] std::size_t presented_frames() const noexcept { return presented_frames_.load(std::memory_order_acquire); }
     [[nodiscard]] CouiAssetArchive& coui_archive() noexcept { return coui_archive_; }
@@ -434,6 +451,35 @@ public:
     [[nodiscard]] shim::IrrKlangShim* irrklang() noexcept { return irrklang_.get(); }
     [[nodiscard]] shim::OpenGl32Shim* gl_shim() noexcept { return gl_shim_.get(); }
     [[nodiscard]] shim::Win32Shim* win32() noexcept { return win32_.get(); }
+
+    // The game draws a cursor itself (0x51ebe9) unless its `UICursor` says that the system does (+0x18). Its
+    // scripts turn that off, so it is set again every frame: a touch screen has no cursor, and Android
+    // shows the pointer of a mouse.
+    static void hide_drawn_cursor(GuestArena& arena) {
+        constexpr GuestAddr kUiManager = 0x00666A40U;
+        constexpr GuestAddr kUiCursorVtable = 0x0062A400U;
+        GuestAddr p = kUiManager;
+        for (const std::uint32_t next : {0x0CU, 0x08U, 0x00U}) {
+            if (!arena.is_committed(p, 4U)) return;
+            p = arena.read<std::uint32_t>(p);
+            if (p == 0U) return;
+            p += next;
+        }
+        if (!arena.is_committed(p, 0x1CU) || arena.read<std::uint32_t>(p) != kUiCursorVtable) return;
+        arena.write<std::uint8_t>(p + 0x18U, 1U);
+    }
+
+    // Before this frame's `UISystem::Advance` the game reads the menu picture under the pointer and notes
+    // whether it is on a menu (0x570599); it then ignores the map (0x56cb98). The menus are not in that
+    // picture here, so the answer comes from the touches.
+    static void set_pointer_over_menu(GuestArena& arena, bool over_menu) {
+        constexpr GuestAddr kUiManager = 0x00666A40U;
+        if (!arena.is_committed(kUiManager, 4U)) return;
+        const GuestAddr manager = arena.read<std::uint32_t>(kUiManager);
+        if (manager == 0U || !arena.is_committed(manager + 0x0CU, 4U)) return;
+        const GuestAddr ui = arena.read<std::uint32_t>(manager + 0x0CU);
+        if (ui != 0U && arena.is_committed(ui + 0x38U)) arena.write<std::uint8_t>(ui + 0x38U, over_menu ? 1U : 0U);
+    }
 
 private:
     struct LoadedPe {

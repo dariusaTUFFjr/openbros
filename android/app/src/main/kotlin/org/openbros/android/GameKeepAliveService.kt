@@ -3,6 +3,7 @@ package org.openbros.android
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -28,15 +29,18 @@ class GameKeepAliveService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
-                "Battle Brothers session",
+                "Running game",
                 NotificationManager.IMPORTANCE_LOW
             )
         )
         val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_shield)
             .setContentTitle("OpenBros is running")
-            .setContentText("Keeping Battle Brothers active in memory")
+            .setContentText("Keeping your game in memory")
             .setOngoing(true)
+            .setContentIntent(packageManager.getLaunchIntentForPackage(packageName)?.let {
+                PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
+            })
             .build()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -45,6 +49,11 @@ class GameKeepAliveService : Service() {
                 startForeground(ID, notification)
             }
         } catch (_: Exception) {
+            stopSelf()
+        }
+        // Android may restart the service alone after a crash: there is no game to keep then.
+        if (RecompGameActivity.openScreens.get() == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
         return START_NOT_STICKY

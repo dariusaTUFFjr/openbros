@@ -140,14 +140,19 @@ void test_coherent_uigt_abi_and_binder() {
     const auto sp_base = arena.alloc_region(0x10000U);
     cpu.gpr[4] = sp_base + 0x8000U;
 
-    // 1. Test `URLParse("coui://ui/main.html", &scheme, &host, &path)`.
+    // 1. Test `URLParse("coui://ui/main.html", &scheme, &path, &query)`.
     const std::uint32_t url_va = heap.alloc_cstr("coui://ui/main.html");
     const std::uint32_t comp_va = heap.alloc(24U, true);
     call_cdecl_iat(rt, cpu, iat_page + 4U, {url_va, comp_va, comp_va + 8U, comp_va + 16U});
     CHECK(cpu.gpr[0] == 1U);
-    CHECK(arena.read<std::int32_t>(comp_va + 0U) == 0 && arena.read<std::int32_t>(comp_va + 4U) == 4);   // "coui"
-    CHECK(arena.read<std::int32_t>(comp_va + 8U) == 7 && arena.read<std::int32_t>(comp_va + 12U) == 2);  // "ui"
-    CHECK(arena.read<std::int32_t>(comp_va + 16U) == 9 && arena.read<std::int32_t>(comp_va + 20U) == 10); // "/main.html"
+    const auto component = [&](std::uint32_t off) {
+        const std::string rest = arena.read_cstr(arena.read<std::uint32_t>(comp_va + off));
+        return rest.substr(0U, arena.read<std::uint32_t>(comp_va + off + 4U));
+    };
+    CHECK(component(0U) == "coui://");
+    CHECK(component(8U) == "ui/main.html");
+    CHECK(component(16U).empty());
+    CHECK(arena.read<std::uint32_t>(comp_va + 8U) == url_va + 7U);  // the game copies from this pointer
 
     // 2. Test `InitializeUIGTSystem` -> `UISystem::CreateView(+0x04)` -> `View::BindCall(+0xBC)`.
     call_cdecl_iat(rt, cpu, iat_page + 0U, {0U, 0U, 5U, 0U, 0U});

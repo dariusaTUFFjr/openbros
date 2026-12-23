@@ -6,14 +6,19 @@
 #ifdef __ANDROID__
 
 #include <dlfcn.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace obs::platform::android_perf {
 
@@ -122,6 +127,7 @@ PerformanceHintSession::~PerformanceHintSession() {
 }
 
 void PerformanceHintSession::report_actual(std::int64_t work_ns) noexcept {
+    const std::lock_guard<std::mutex> lock(mu_);
     if (session_ == nullptr || work_ns <= 0) return;
     const PerfHintApi& api = get_perf_hint_api();
     if (api.available && api.report_actual != nullptr) {
@@ -131,6 +137,7 @@ void PerformanceHintSession::report_actual(std::int64_t work_ns) noexcept {
 }
 
 void PerformanceHintSession::update_target(std::int64_t target_frame_ns) noexcept {
+    const std::lock_guard<std::mutex> lock(mu_);
     if (session_ == nullptr || target_frame_ns <= 0) return;
     const PerfHintApi& api = get_perf_hint_api();
     if (api.available && api.update_target != nullptr) {
@@ -140,37 +147,78 @@ void PerformanceHintSession::update_target(std::int64_t target_frame_ns) noexcep
 }
 
 bool PerformanceHintSession::add_current_thread() {
-    if (session_ == nullptr) return false;
-    const pid_t raw_tid = ::gettid();
-    if (raw_tid <= 0) return false;
-    const auto tid = static_cast<std::int32_t>(raw_tid);
-    for (std::int32_t existing : tids_) {
-        if (existing == tid) return false;
-    }
-    const PerfHintApi& api = get_perf_hint_api();
-    if (!api.available) return false;
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto tid = static_cast<std::int32_t>(::gettid());
+    if (std::find(tids_.begin(), tids_.end(), tid) != tids_.end()) return true;
     tids_.push_back(tid);
+    if (apply_threads()) return true;
+    tids_.pop_back();
+    return false;
+}
+
+// Android refuses a list that names a thread that has ended.
+void PerformanceHintSession::remove_current_thread() {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (std::erase(tids_, static_cast<std::int32_t>(::gettid())) != 0U) (void)apply_threads();
+}
+
+bool PerformanceHintSession::apply_threads() {
+    const PerfHintApi& api = get_perf_hint_api();
+    if (session_ == nullptr || !api.available) return false;
     if (api.set_threads != nullptr &&
         api.set_threads(static_cast<APerformanceHintSession*>(session_), tids_.data(), tids_.size()) == 0) {
         return true;
     }
     APerformanceHintManager* mgr = api.get_manager();
-    if (mgr != nullptr) {
-        APerformanceHintSession* next = api.create_session(mgr, tids_.data(), tids_.size(), target_ns_);
-        if (next != nullptr) {
-            api.close_session(static_cast<APerformanceHintSession*>(session_));
-            session_ = next;
-            return true;
-        }
-    }
-    tids_.pop_back();
-    return false;
+    if (mgr == nullptr) return false;
+    APerformanceHintSession* next = api.create_session(mgr, tids_.data(), tids_.size(), target_ns_);
+    if (next == nullptr) return false;
+    api.close_session(static_cast<APerformanceHintSession*>(session_));
+    session_ = next;
+    return true;
 }
 
-bool raise_current_thread_priority() noexcept {
-    const pid_t tid = ::gettid();
-    if (tid <= 0) return false;
-    return ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -4) == 0;
+namespace {
+bool set_current_thread_nice(int nice) noexcept {
+    return ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), nice) == 0;
+}
+
+[[nodiscard]] long read_cpu_number(int cpu, const char* file) noexcept {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
+    long value = 0;
+    if (std::FILE* f = std::fopen(path, "re")) {
+        if (std::fscanf(f, "%ld", &value) != 1) value = 0;
+        std::fclose(f);
+    }
+    return value;
+}
+
+// The cores with at least half the speed of the fastest one; none if that is all of them or just one.
+[[nodiscard]] cpu_set_t find_fast_cores() noexcept {
+    cpu_set_t fast;
+    CPU_ZERO(&fast);
+    const int count = static_cast<int>(std::min<long>(::sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE));
+    for (const char* file : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
+        long best = 0;
+        for (int i = 0; i < count; ++i) best = std::max(best, read_cpu_number(i, file));
+        if (best == 0) continue;
+        for (int i = 0; i < count; ++i) {
+            if (read_cpu_number(i, file) * 2 >= best) CPU_SET(i, &fast);
+        }
+        break;
+    }
+    if (CPU_COUNT(&fast) < 2 || CPU_COUNT(&fast) == count) CPU_ZERO(&fast);
+    return fast;
+}
+}  // namespace
+
+bool raise_current_thread_priority() noexcept { return set_current_thread_nice(-4); }
+bool lower_current_thread_priority() noexcept { return set_current_thread_nice(10); }
+
+bool keep_current_thread_on_fast_cores() noexcept {
+    static const cpu_set_t fast = find_fast_cores();
+    return CPU_COUNT(&fast) != 0 && ::sched_setaffinity(0, sizeof(fast), &fast) == 0;
 }
 
 }  // namespace obs::platform::android_perf

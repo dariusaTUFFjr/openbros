@@ -53,7 +53,9 @@ inline std::string format_guest_printf(const GuestArena& arena, const std::strin
 
     for (std::size_t i = 0; i < fmt.size();) {
         if (fmt[i] != '%') {
-            out.push_back(fmt[i++]);
+            const std::size_t end = std::min(fmt.find('%', i), fmt.size());
+            out.append(fmt, i, end - i);
+            i = end;
             continue;
         }
         if (i + 1U < fmt.size() && fmt[i + 1U] == '%') {
@@ -110,8 +112,13 @@ inline std::string format_guest_printf(const GuestArena& arena, const std::strin
         if (i >= fmt.size()) break;
         const char conv = fmt[i++];
         auto emit_fmt = [&](const std::string& host_spec, auto val) {
-            const int n = std::snprintf(nullptr, 0, host_spec.c_str(), val);
+            char small[64];
+            const int n = std::snprintf(small, sizeof(small), host_spec.c_str(), val);
             if (n <= 0) return;
+            if (static_cast<std::size_t>(n) < sizeof(small)) {
+                out.append(small, static_cast<std::size_t>(n));
+                return;
+            }
             std::string buf(static_cast<std::size_t>(n) + 1U, '\0');
             (void)std::snprintf(buf.data(), buf.size(), host_spec.c_str(), val);
             out.append(buf, 0U, static_cast<std::size_t>(n));
@@ -600,11 +607,11 @@ public:
         // --- Stdio / Printf ---
         if (name == "__stdio_common_vsprintf" || name == "__stdio_common_vsprintf_s" ||
             name == "__stdio_common_vsnprintf_s") {
-            return reg([this, name](CpuState& s, GuestArena& a) {
+            const std::uint32_t fmt_idx = name == "__stdio_common_vsnprintf_s" ? 5U : 4U;
+            return reg([this, fmt_idx](CpuState& s, GuestArena& a) {
                 // (uint64 options, char* buf, size_t buf_cnt, [size_t max_cnt for vsnprintf_s], const char* fmt, locale, va_list)
                 const GuestAddr buf = rt_.stack_arg32(s, 2U);
                 const std::uint32_t buf_cnt = rt_.stack_arg32(s, 3U);
-                const std::uint32_t fmt_idx = (name == "__stdio_common_vsnprintf_s") ? 5U : 4U;
                 const GuestAddr fmt_va = rt_.stack_arg32(s, fmt_idx);
                 const GuestAddr ap = rt_.stack_arg32(s, fmt_idx + 2U);
                 const std::string text = format_guest_printf(a, a.read_cstr(fmt_va), ap);

@@ -19,7 +19,10 @@ param(
     # The m2_headless_boot program inside WSL (built with -DOPENBROS_ENABLE_LLVM=ON).
     [string]$WslTranslator = "/root/openbros/build-recomp/m2_headless_boot",
     [ValidateRange(0, 2)]
-    [int]$OptLevel = 1
+    [int]$OptLevel = 1,
+    # Parts translated at the same time. 0 = one per CPU core, as far as WSL's free memory allows.
+    [ValidateRange(0, 32)]
+    [int]$Jobs = 0
 )
 
 Set-StrictMode -Version Latest
@@ -82,8 +85,13 @@ try {
         New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
         $wslGameDir = (& wsl -e wslpath -a $GameDir).Trim()
         $wslCacheDir = (& wsl -e wslpath -a $CacheDir).Trim()
-        Write-Host "== Running WSL ARM64 cross-compiler (opt=O$OptLevel) =="
-        & wsl -e $WslTranslator $wslGameDir --cache $wslCacheDir --opt $OptLevel --target arm64
+        if ($Jobs -eq 0) {
+            $cores = [int]((& wsl -e nproc) | Select-Object -First 1)
+            $freeMb = [int]((& wsl -e awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo) | Select-Object -First 1)
+            $Jobs = [Math]::Max(1, [Math]::Min($cores, [Math]::Floor($freeMb / 800)))
+        }
+        Write-Host "== Running WSL ARM64 cross-compiler (opt=O$OptLevel, $Jobs at a time) =="
+        & wsl -e $WslTranslator $wslGameDir --cache $wslCacheDir --opt $OptLevel --jobs $Jobs --target arm64
         if ($LASTEXITCODE -ne 0) {
             throw "WSL ARM64 cross-compilation failed (exit code $LASTEXITCODE)."
         }

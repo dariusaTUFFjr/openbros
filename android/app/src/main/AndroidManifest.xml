@@ -12,14 +12,17 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:label="OpenBros"
+        android:icon="@mipmap/ic_launcher"
+        android:label="${appLabel}"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
+        <!-- Not `singleTask`: a tap on the app's icon would then close the running game above it. -->
         <activity
             android:name=".OpenBrosLauncherActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:screenOrientation="sensorLandscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -30,10 +33,11 @@
              stay cleanly separated from the Jetpack Compose launcher process. -->
         <activity
             android:name=".RecompGameActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|touchscreen"
             android:exported="false"
             android:process=":recomp"
-            android:screenOrientation="sensorLandscape" />
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustNothing" />
 
         <!-- Keeps the :recomp process alive across brief app switches so Android does not
              immediately evict the 4 GiB GuestArena. -->

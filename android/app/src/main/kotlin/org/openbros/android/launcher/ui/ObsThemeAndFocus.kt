@@ -38,7 +38,6 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 /** Text and panel colours of Battle Brothers' own menus. */
@@ -175,12 +174,12 @@ fun ProgressiveDisclosureCard(
                 .fillMaxWidth()
                 .obsFocusRing(shape)
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                Text(title, color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 Text(summary, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
             }
             val turn by animateFloatAsState(if (expanded) 180f else 0f, tween(220), label = "arrow")
@@ -190,7 +189,7 @@ fun ProgressiveDisclosureCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 content = content
             )

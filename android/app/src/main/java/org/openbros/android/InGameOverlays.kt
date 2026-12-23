@@ -7,12 +7,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,44 +43,13 @@ import kotlin.math.roundToInt
  * Battle Brothers live in-game Quick Options state (adapted from OpenWSE2 `InGameOverlays.kt`).
  */
 data class QuickOptionsState(
-    val uiScale: Float = 1.0f,                  // 0.75f .. 1.75f (Coherent `setUIScale`)
+    val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
     val fpsCap: Int = 60,                       // 30 or 60 FPS
     val hoverHoldMs: Int = 250,                 // 150 .. 400 ms long-press hover tooltip delay
-    val showHotkeyDock: Boolean = true,
-    val rightClickMode: Boolean = false,
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
 )
-
-/**
- * Custom hotkey dock button (supports Issue #16 arbitrary Unicode/non-ASCII labels natively via Compose).
- */
-data class HotkeyDockButton(
-    val id: String,
-    val label: String,
-    val vkCode: Int,
-    val scene: String = "tactical",  // "tactical" or "world"
-) {
-    companion object {
-        val DEFAULT_TACTICAL = listOf(
-            HotkeyDockButton("end_turn", "End", 0x20, "tactical"),
-            HotkeyDockButton("wait", "Wait", 0x0D, "tactical"),
-            HotkeyDockButton("bags", "Bags", 0x49, "tactical"),
-            HotkeyDockButton("center", "Cam", 0x43, "tactical"),
-            HotkeyDockButton("elev", "Elev", 0x54, "tactical"),
-            HotkeyDockButton("block", "Tile", 0x42, "tactical"),
-        )
-        val DEFAULT_WORLD = listOf(
-            HotkeyDockButton("pause", "Pause", 0x20, "world"),
-            HotkeyDockButton("spd1", "1x", 0x31, "world"),
-            HotkeyDockButton("spd2", "2x", 0x32, "world"),
-            HotkeyDockButton("camp", "Camp", 0x54, "world"),
-            HotkeyDockButton("roster", "Bros", 0x43, "world"),
-            HotkeyDockButton("qsave", "F5", 0x74, "world"),
-        )
-    }
-}
 
 private val IronBg = Color(0xEC14110E)
 private val GoldAccent = Color(0xFFD99B38)
@@ -90,7 +64,6 @@ private val MutedText = Color(0xFFA69B8D)
 fun QuickOptionsOverlay(
     state: QuickOptionsState,
     onUpdate: (QuickOptionsState) -> Unit,
-    onOpenSoftKeyboard: () -> Unit,
     onDismiss: () -> Unit,
     onExitToLauncher: () -> Unit,
 ) {
@@ -109,10 +82,14 @@ fun QuickOptionsOverlay(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .width(360.dp)
                 .clickable(enabled = false) {},
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(
+                modifier = Modifier
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
+                    .width(360.dp)
+                    .padding(16.dp),
+            ) {
                 Text("OpenBros Quick Options", color = GoldAccent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(10.dp))
 
@@ -139,7 +116,7 @@ fun QuickOptionsOverlay(
                         Slider(
                             value = state.uiScale,
                             onValueChange = { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
-                            valueRange = 0.75f..1.75f,
+                            valueRange = 0.6f..1f,
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -157,24 +134,6 @@ fun QuickOptionsOverlay(
                             onValueChange = { onUpdate(state.copy(hoverHoldMs = it.roundToInt())) },
                             valueRange = 150f..400f,
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("Combat/World Hotkey Dock", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.showHotkeyDock,
-                                onCheckedChange = { onUpdate(state.copy(showHotkeyDock = it)) },
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("Right-Click Tap Mode", color = BoneText, modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = state.rightClickMode,
-                                onCheckedChange = { onUpdate(state.copy(rightClickMode = it)) },
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = onOpenSoftKeyboard, modifier = Modifier.fillMaxWidth()) {
-                            Text("Open In-Game Keyboard", color = GoldAccent)
-                        }
                     }
                     2 -> { // Audio & Combat Haptics
                         Text("Master Volume: ${(state.masterVolume * 100).roundToInt()}%", color = BoneText)
@@ -219,6 +178,43 @@ fun QuickOptionsOverlay(
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
                     Text("Resume Battle", color = GoldAccent)
+                }
+            }
+        }
+    }
+}
+
+/** Until the game's first page is there, which takes several seconds. */
+@Composable
+fun GameLoadingOverlay() {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text("Loading the game...", color = GoldAccent, fontSize = 18.sp)
+    }
+}
+
+/** The game ended by itself. [details] is for a bug report. */
+@Composable
+fun GameStoppedOverlay(details: String, onLeave: () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color(0xCC000000)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(color = IronBg) {
+            Column(
+                modifier = Modifier.padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("The game has stopped", color = GoldAccent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("Your last save is safe.", color = BoneText)
+                Spacer(Modifier.height(8.dp))
+                Text(details, color = MutedText, fontSize = 11.sp)
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = onLeave,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF992222)),
+                ) {
+                    Text("Back to the main menu", color = Color.White)
                 }
             }
         }

@@ -245,12 +245,7 @@ public:
         const std::uint64_t avail = static_cast<std::uint64_t>(kMaxUsableAddr) - addr;
         const std::size_t limit = static_cast<std::size_t>(std::min<std::uint64_t>(avail, max_len));
         const auto* p = guest_ptr<const char>(addr);
-        for (std::size_t i = 0; i < limit; ++i) {
-            if (p[i] == '\0') {
-                break;
-            }
-            out.push_back(p[i]);
-        }
+        out.assign(p, ::strnlen(p, limit));
         return out;
     }
 

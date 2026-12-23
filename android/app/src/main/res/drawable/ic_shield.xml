@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One-colour shield for notifications and themed icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path android:pathData="M2.40,12.00a9.60,9.60 0 1,0 19.20,0a9.60,9.60 0 1,0 -19.20,0z" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.2" />
+    <path android:pathData="M9.00,12.00a3.00,3.00 0 1,0 6.00,0a3.00,3.00 0 1,0 -6.00,0z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M8.2,5.6v12.8" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.1" />
+    <path android:pathData="M15.8,5.6v12.8" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.1" />
+</vector>

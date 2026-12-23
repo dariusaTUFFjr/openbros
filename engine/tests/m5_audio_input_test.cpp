@@ -9,7 +9,7 @@
 //      `play2D` -> `StereoMixer` playback + `ISound` vtable `setVolume`/`stop`/`isFinished` +
 //      haptic pulse emission).
 //   4. `InputHub` Hex Touch Gestures (1-finger tap -> LMB, 250 ms hold -> hover-only tooltip,
-//      1-finger drag -> middle-button camera pan, 2-finger tap -> RMB, 2-finger pinch -> wheel),
+//      1-finger drag -> left-button camera pan, 2-finger tap -> RMB, 2-finger pinch -> wheel),
 //      `Win32Shim` `PeekMessageW` / `GetAsyncKeyState` bridge, and Issue #16 Unicode JSON codec.
 
 #include <cmath>
@@ -66,6 +66,20 @@ std::vector<std::uint8_t> make_sine_wav(std::uint32_t sample_rate, std::uint32_t
         const auto pcm = static_cast<std::int16_t>(s * 24000.0);
         std::memcpy(out.data() + 44U + i * 2U, &pcm, 2U);
     }
+    return out;
+}
+
+// The parts of an Ogg Vorbis file that carry its format and length: first and last page.
+std::vector<std::uint8_t> make_ogg_header(std::uint32_t rate, std::uint32_t frames) {
+    std::vector<std::uint8_t> out(58U + 28U, 0U);
+    std::memcpy(out.data(), "OggS", 4U);
+    out[26] = 1U;   // one segment
+    out[27] = 30U;  // of 30 bytes: the identification packet
+    std::memcpy(out.data() + 28U, "\x01vorbis", 7U);
+    out[28U + 11U] = 2U;
+    std::memcpy(out.data() + 28U + 12U, &rate, 4U);
+    std::memcpy(out.data() + 58U, "OggS", 4U);
+    std::memcpy(out.data() + 58U + 6U, &frames, 4U);
     return out;
 }
 
@@ -143,8 +157,9 @@ void test_wav_mixer_haptics_and_irrklang() {
     CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
 
     obs::recomp::shim::IrrKlangShim irr(rt, heap, mixer);
-    irr.load_audio_file = [&](const std::string&, std::vector<std::uint8_t>& out) {
-        out = wav;
+    irr.load_audio_file = [&](const std::string& name, std::vector<std::uint8_t>& out) {
+        if (name.find("missing") != std::string::npos) return false;
+        out = name.find(".ogg") != std::string::npos ? make_ogg_header(44100U, 44100U * 90U) : wav;
         return true;
     };
     std::vector<obs::recomp::shim::CombatHapticPulse> pulses;
@@ -180,10 +195,128 @@ void test_wav_mixer_haptics_and_irrklang() {
     const std::uint32_t snd = cpu.gpr[0];
     CHECK(snd != 0U && mixer.active_voice_count() == 1U && pulses.size() == 1U && pulses[0].kind == K::heavy_blow);
 
-    // ISound::stop (+0x0C) + ISound::isFinished (+0x28)
-    call_vtable(rt, cpu, snd, 0x0CU, {});
-    call_vtable(rt, cpu, snd, 0x28U, {});
+    // Not paused, then ISound::stop (+0x18) + ISound::isFinished (+0x34)
+    call_vtable(rt, cpu, snd, 0x14U, {});
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, snd, 0x34U, {});
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, snd, 0x18U, {});
+    call_vtable(rt, cpu, snd, 0x34U, {});
     CHECK(cpu.gpr[0] == 1U && mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, snd, 0x08U, {});  // drop
+    CHECK(irr.live_sound_count() == 0U);
+
+    // 4. How the game loads a sound (0x577da0): look it up, add it, check its format and length.
+    const auto fbits = [](float f) { std::uint32_t u = 0U; std::memcpy(&u, &f, 4U); return u; };
+    const std::uint32_t title = heap.alloc_cstr("music/title.ogg");
+    call_vtable(rt, cpu, eng, 0x20U, {title, 0U});  // getSoundSource, do not add
+    CHECK(cpu.gpr[0] == 0U);
+    call_vtable(rt, cpu, eng, 0x28U, {title, 0U, 1U});  // addSoundSourceFromFile
+    const std::uint32_t music = cpu.gpr[0];
+    CHECK(music != 0U);
+    call_vtable(rt, cpu, eng, 0x20U, {title, 0U});
+    CHECK(cpu.gpr[0] == music);
+    const std::uint32_t fmt = heap.alloc(16U);
+    call_vtable(rt, cpu, music, 0x1CU, {fmt});  // getAudioFormat
+    CHECK(cpu.gpr[0] == fmt && arena.read<std::uint32_t>(fmt) == 2U && arena.read<std::uint32_t>(fmt + 8U) == 44100U);
+    call_vtable(rt, cpu, music, 0x18U, {});  // getPlayLength
+    CHECK(cpu.gpr[0] == 90000U);
+    call_vtable(rt, cpu, music, 0x0CU, {});  // getName
+    CHECK(arena.read_cstr(cpu.gpr[0]) == "music/title.ogg");
+    call_vtable(rt, cpu, eng, 0x28U, {heap.alloc_cstr("sounds/missing.wav"), 0U, 1U});
+    CHECK(cpu.gpr[0] == 0U);
+    // A long track is started paused once and dropped again: nothing may keep playing.
+    call_vtable(rt, cpu, eng, 0x04U, {music, 0U, 1U, 1U, 0U});
+    CHECK(cpu.gpr[0] != 0U && mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, cpu.gpr[0], 0x08U, {});
+    CHECK(irr.live_sound_count() == 0U);
+
+    // 5. How the game plays one (0x540410): start paused, set a stop receiver, unpause when audible.
+    call_vtable(rt, cpu, eng, 0x20U, {sname, 0U});
+    const std::uint32_t source = cpu.gpr[0];
+    CHECK(source != 0U);
+    call_vtable(rt, cpu, eng, 0x04U, {source, 0U, 1U, 1U, 0U});
+    const std::uint32_t s2 = cpu.gpr[0];
+    CHECK(s2 != 0U);
+    std::vector<std::uint32_t> events;
+    const std::uint32_t receiver = heap.alloc(8U, true);
+    const std::uint32_t receiver_vtbl = heap.alloc(8U, true);
+    arena.write<std::uint32_t>(receiver, receiver_vtbl);
+    arena.write<std::uint32_t>(receiver_vtbl + 4U, rt.register_stub([&](obs::recomp::CpuState& s, obs::recomp::GuestArena&) {
+        events = {s.gpr[1], rt.stack_arg32(s, 0U), rt.stack_arg32(s, 1U), rt.stack_arg32(s, 2U)};
+        rt.return_from_import(s, 12U);
+    }));
+    call_vtable(rt, cpu, s2, 0x70U, {receiver, 77U});
+    call_vtable(rt, cpu, s2, 0x20U, {fbits(0.5f)});
+    call_vtable(rt, cpu, s2, 0x1CU, {});
+    CHECK(cpu.fpu_st[cpu.fpu_top] == 0.5);
+    call_vtable(rt, cpu, s2, 0x14U, {});
+    CHECK(cpu.gpr[0] == 1U && mixer.active_voice_count() == 0U);
+    irr.notify_finished(cpu);
+    CHECK(events.empty());  // paused is not finished
+    call_vtable(rt, cpu, s2, 0x10U, {0U});
+    CHECK(mixer.active_voice_count() == 1U);
+    call_vtable(rt, cpu, s2, 0x60U, {fbits(2.0f)});  // twice as fast: 2048 frames of 22050 Hz take 2230 output frames
+    std::vector<float> chunk(1000U * 2U);
+    mixer.render(chunk.data(), 1000U);
+    call_vtable(rt, cpu, s2, 0x58U, {});
+    CHECK(cpu.gpr[0] >= 40U && cpu.gpr[0] <= 42U);
+    irr.notify_finished(cpu);
+    CHECK(events.empty());
+    mixer.render(chunk.data(), 1000U);
+    mixer.render(chunk.data(), 1000U);
+    const std::uint32_t sp = cpu.gpr[4];
+    irr.notify_finished(cpu);
+    CHECK(events == (std::vector<std::uint32_t>{receiver, s2, 0U, 77U}) && cpu.gpr[4] == sp);
+    events.clear();
+    irr.notify_finished(cpu);
+    CHECK(events.empty());  // told once
+    call_vtable(rt, cpu, s2, 0x70U, {0U, 0U});
+    call_vtable(rt, cpu, s2, 0x08U, {});
+
+    // 6. A sound on the map right of the listener is louder on the right.
+    const std::uint32_t vec = heap.alloc(12U, true);
+    call_vtable(rt, cpu, eng, 0x4CU, {vec, vec, vec, vec});
+    call_vtable(rt, cpu, eng, 0x0CU, {source, fbits(500.0f), 0U, 0U, 0U, 0U, 1U, 0U});
+    mixer.render(chunk.data(), 1000U);
+    float left = 0.0f, right = 0.0f;
+    for (std::size_t i = 0; i < 1000U; ++i) {
+        left = std::max(left, std::fabs(chunk[i * 2U]));
+        right = std::max(right, std::fabs(chunk[i * 2U + 1U]));
+    }
+    CHECK(left > 0.05f && right > left * 1.5f);
+
+    // 7. Every slot leaves the stack as the original does (`call_vtable` checks it for each call),
+    // and the inlined release of the engine finds its reference count.
+    const std::uint32_t base = eng + 4U + arena.read<std::uint32_t>(arena.read<std::uint32_t>(eng + 4U) + 4U);
+    CHECK(arena.read<std::uint32_t>(base + 4U) == 1U);
+    call_vtable(rt, cpu, base, 0x00U, {1U});
+    CHECK(mixer.active_voice_count() == 0U);
+    call_vtable(rt, cpu, eng, 0x3CU, {source});  // removeSoundSource
+    call_vtable(rt, cpu, eng, 0x20U, {sname, 0U});
+    CHECK(cpu.gpr[0] == 0U);
+}
+
+// The pointer stays on the map for the whole frame that took the last message, then leaves it.
+void check_pointer_leaves(obs::recomp::shim::InputHub& hub) {
+    obs::recomp::shim::Win32Msg m{};
+    CHECK(!hub.peek_message(m, true));
+    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
+    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
+    CHECK(hub.begin_frame());
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
+    CHECK(!hub.peek_message(m, true));
+}
+
+// The game sees the pointer in one frame, the press in the next and the release in the one after that.
+void check_click(obs::recomp::shim::InputHub& hub, std::uint32_t down, std::uint32_t up) {
+    obs::recomp::shim::Win32Msg m{};
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && !m.over_page);
+    for (const std::uint32_t expected : {down, up}) {
+        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        CHECK(hub.peek_message(m, true) && m.message == expected);
+    }
+    check_pointer_leaves(hub);
 }
 
 void test_input_hub_hex_gestures_and_unicode_labels() {
@@ -193,36 +326,44 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     hub.on_touch_down(0, 400.0f, 300.0f, 100U);
     hub.on_touch_up(0, 402.0f, 301.0f, 160U);
     obs::recomp::shim::Win32Msg m{};
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonDown);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonUp);
-    CHECK(!hub.peek_message(m, true));
+    check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
+
+    // Two quick taps are two clicks: the first selects a tile, the second confirms it.
+    for (const std::uint64_t at : {200U, 300U}) {
+        hub.on_touch_down(0, 400.0f, 300.0f, at);
+        hub.on_touch_up(0, 400.0f, 300.0f, at + 40U);
+    }
+    for (int tap = 0; tap < 2; ++tap) {
+        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
+    }
 
     // 2. 250 ms press-and-hold -> hover tooltip ONLY (NO LMB click on release!)
     hub.on_touch_down(0, 600.0f, 350.0f, 500U);
     hub.tick_hover(760U);
     hub.on_touch_up(0, 600.0f, 350.0f, 900U);
+    CHECK(!hub.peek_message(m, true) && !hub.begin_frame());  // back on the map from this frame on
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(!hub.peek_message(m, true));  // Confirmed: zero click!
+    check_pointer_leaves(hub);  // no click
 
     // 3. 2-finger tap -> instant right-click (WM_RBUTTONDOWN + WM_RBUTTONUP)
     hub.on_touch_down(0, 500.0f, 400.0f, 1000U);
     hub.on_touch_down(1, 560.0f, 400.0f, 1010U);
     hub.on_touch_up(1, 560.0f, 400.0f, 1060U);
     hub.on_touch_up(0, 500.0f, 400.0f, 1070U);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonDown);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonUp);
-    CHECK(!hub.peek_message(m, true));
+    CHECK(!hub.begin_frame());
+    check_click(hub, obs::recomp::shim::wm::kRButtonDown, obs::recomp::shim::wm::kRButtonUp);
 
     // 4. 2-finger pinch -> WM_MOUSEWHEEL zoom
     hub.on_touch_down(0, 400.0f, 400.0f, 2000U);
     hub.on_touch_down(1, 500.0f, 400.0f, 2010U);
-    hub.on_touch_move(1, 560.0f, 400.0f, 2040U);  // Spread apart -> zoom in (+120)
-    hub.on_touch_up(1, 560.0f, 400.0f, 2060U);
+    hub.on_touch_move(1, 530.0f, 400.0f, 2040U);  // Spread apart -> zoom in (+120)
+    hub.on_touch_up(1, 530.0f, 400.0f, 2060U);
     hub.on_touch_up(0, 400.0f, 400.0f, 2070U);
+    CHECK(!hub.begin_frame());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseWheel);
     CHECK(static_cast<std::int16_t>(m.wparam >> 16U) > 0);
+    check_pointer_leaves(hub);
 
     // 5. Issue #16 Non-ASCII / Unicode custom hotkey label round-trip (Cyrillic + CJK + Arabic).
     const std::string cyr = "\xD0\x91\xD0\xBE\xD0\xB9";           // "Бой"
@@ -232,6 +373,33 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(cjk)) == cjk);
     CHECK(obs::recomp::shim::decode_json_unicode(obs::recomp::shim::encode_json_unicode(ara)) == ara);
 
+    // The zoom depends on the distance between the fingers, not on the number of events, and pinching back undoes it.
+    for (const int parts : {1, 8, 200}) {
+        obs::recomp::shim::InputHub h;
+        const auto steps = [&h] {
+            obs::recomp::shim::Win32Msg w{};
+            int sum = 0;
+            for (int frame = 0; frame < 8; ++frame) {
+                (void)h.begin_frame();
+                while (h.peek_message(w, true)) {
+                    if (w.message == obs::recomp::shim::wm::kMouseWheel) sum += static_cast<std::int16_t>(w.wparam >> 16U) / 120;
+                }
+            }
+            return sum;
+        };
+        h.on_touch_down(0, 400.0f, 400.0f, 0U);
+        h.on_touch_down(1, 600.0f, 400.0f, 10U);
+        const auto part = [parts](int i) { return static_cast<float>(i) / static_cast<float>(parts); };
+        for (int i = 1; i <= parts; ++i) h.on_touch_move(1, 600.0f + 200.0f * part(i), 400.0f, 20U);
+        CHECK(steps() == 3);  // twice the distance: 1.25 * 1.25 * 1.25
+        for (int i = 1; i <= parts; ++i) h.on_touch_move(1, 800.0f - 200.0f * part(i), 400.0f, 30U);
+        CHECK(steps() == -3);
+        h.on_touch_move(1, 604.0f, 400.0f, 40U);
+        CHECK(steps() == 0);
+        h.on_touch_up(1, 604.0f, 400.0f, 50U);
+        h.on_touch_up(0, 400.0f, 400.0f, 60U);
+    }
+
     // A gesture that the system cancels must not click, and must release a drag. Characters beyond
     // U+FFFF arrive as two WM_CHAR messages.
     {
@@ -239,16 +407,38 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         h.on_touch_down(0, 100.0f, 100.0f, 0U);
         h.on_touch_cancel(20U);
         obs::recomp::shim::Win32Msg m{};
+        CHECK(h.begin_frame());
         while (h.peek_message(m, true)) CHECK(m.message == obs::recomp::shim::wm::kMouseMove);
         h.on_touch_down(0, 100.0f, 100.0f, 30U);
-        h.on_touch_move(0, 160.0f, 100.0f, 40U);
-        h.on_touch_cancel(50U);
+        h.on_touch_move(0, 160.0f, 100.0f, 95U);
+        h.on_touch_cancel(99U);
         int down = 0, up = 0;
+        CHECK(!h.begin_frame());
         while (h.peek_message(m, true)) {
-            down += m.message == obs::recomp::shim::wm::kMButtonDown ? 1 : 0;
-            up += m.message == obs::recomp::shim::wm::kMButtonUp ? 1 : 0;
+            down += m.message == obs::recomp::shim::wm::kLButtonDown ? 1 : 0;
+            up += m.message == obs::recomp::shim::wm::kLButtonUp ? 1 : 0;
         }
         CHECK(down == 1 && up == 1);
+        check_pointer_leaves(h);
+        // The first finger of a pinch moves before the second one lands, and a quick flick: no click.
+        h.on_touch_down(0, 100.0f, 100.0f, 200U);
+        h.on_touch_move(0, 130.0f, 100.0f, 220U);
+        h.on_touch_down(1, 300.0f, 100.0f, 240U);
+        h.on_touch_move(1, 360.0f, 100.0f, 260U);
+        h.on_touch_up(2, 0.0f, 0.0f, 265U);  // a finger that is not part of it
+        h.on_touch_up(1, 360.0f, 100.0f, 280U);
+        h.on_touch_up(0, 130.0f, 100.0f, 290U);
+        h.on_touch_down(0, 100.0f, 100.0f, 400U);
+        h.on_touch_up(0, 180.0f, 100.0f, 430U);
+        int wheel = 0;
+        for (int frame = 0; frame < 24; ++frame) {
+            (void)h.begin_frame();
+            while (h.peek_message(m, true)) {
+                CHECK(m.message == obs::recomp::shim::wm::kMouseMove || m.message == obs::recomp::shim::wm::kMouseWheel);
+                wheel += m.message == obs::recomp::shim::wm::kMouseWheel ? 1 : 0;
+            }
+        }
+        CHECK(wheel == 1 && h.pending_count() == 0U);
         h.push_char(0x1F43AU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xD83DU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xDC3AU);
