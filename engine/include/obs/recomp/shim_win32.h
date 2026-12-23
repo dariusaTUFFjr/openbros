@@ -1452,6 +1452,8 @@ private:
             for (const auto& entry : std::filesystem::directory_iterator(host_dir, ec)) {
                 const std::string fname = entry.path().filename().string();
                 if (!wildcard_match(mask, fname)) continue;
+                // Our copies of overwritten saves: the game lists every file here, and showed each save twice.
+                if (fname.find(".sav.bak") != std::string::npos) continue;
                 if (mod_hide_list != nullptr &&
                     (mod_hide_list->is_hidden_path(fname) ||
                      mod_hide_list->is_hidden_path(entry.path().string()))) {

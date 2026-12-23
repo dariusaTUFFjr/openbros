@@ -455,14 +455,13 @@ public:
         if (!queue_.empty() && is_mouse(queue_.front()) && frames_since_mouse_ >= queue_.front().after_frames) {
             over_page_ = queue_.front().over_page;
         }
-        return over_page_ || map_drag_;
+        return over_page_;
     }
 
-    // Whether the menus take the mouse messages of this frame. They must not take those that move the map,
-    // although `begin_frame` keeps the pointer off its tiles meanwhile.
-    [[nodiscard]] bool menus_take_mouse() const {
+    // Whether a finger moves the map in this frame: no tile under it is marked then.
+    [[nodiscard]] bool map_drag() const {
         std::lock_guard<std::mutex> lock(mu_);
-        return over_page_;
+        return map_drag_ && !over_page_;
     }
 
     [[nodiscard]] std::size_t pending_count() const {
@@ -527,15 +526,12 @@ private:
         return wp;
     }
 
-    // A finger has no pointer before it lands. The game finds the tile under it in one frame, but takes longer
-    // to notice a town or a party there: clicked too soon, the player walks to the place and does not enter.
-    static constexpr std::uint8_t kFramesToAim = 3U;
-
+    // A finger has no pointer before it lands: the game finds the tile in one frame and is clicked in the next.
     void emit_tap_locked(int btn, std::int32_t x, std::int32_t y, std::uint32_t t) {
         queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(x, y), t, x, y});
         for (const bool down : {true, false}) {
             emit_mouse_btn_locked(btn, down, x, y, t);
-            queue_.back().after_frames = down ? kFramesToAim : 1U;
+            queue_.back().after_frames = 1U;
         }
     }
 

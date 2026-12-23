@@ -179,7 +179,7 @@ class CoherentWebViewBridge(
         val at = head?.range?.last?.plus(1) ?: 0
         val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
             "<style>$PAGE_CSS</style>" +
-            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script>"
+            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>"
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
 
@@ -380,6 +380,136 @@ class CoherentWebViewBridge(
 
         // Runs before every script of `ui/main.html`. Connects `window.engine` to `OpenBrosNative` and
         // turns touches into the mouse events that the game's jQuery UI listens for.
+        /** Fits all windows, also those of mods, to the page. Runs in the page. */
+        private const val WINDOW_FITTER_JS = """
+(function () {
+    // Fits every window to the page when it opens or changes, so that the windows of mods need no rules of
+    // their own. A window is the outermost large box with a picture behind it. Only what is certainly wrong is
+    // touched, and only once the window stands still.
+    var seen = new WeakMap(), timer = 0, pause = 120;
+    function rem() { return parseFloat(getComputedStyle(document.documentElement).fontSize) || 10; }
+    function near(a, b) { return Math.abs(a - b) < 1; }
+    function set(e, name, value) { e.style.setProperty(name, value, 'important'); }
+
+    function windows() {
+        var W = innerWidth, H = innerHeight, found = [];
+        (function walk(e, depth) {
+            for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
+                if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE') continue;
+                var b = c.getBoundingClientRect(), s;
+                if (b.width >= W * 0.25 && b.height >= H * 0.4 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
+                    s = getComputedStyle(c);
+                    if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
+                    var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
+                        b.width < W + 3 && b.height < H + 3;
+                    if (!fills && s.backgroundImage !== 'none') { found.push(c); continue; }
+                }
+                if (depth < 9 && (b.width || b.height || c.firstElementChild) && c.offsetWidth + c.offsetHeight + c.childElementCount) walk(c, depth + 1);
+            }
+        })(document.body, 0);
+        return found;
+    }
+
+    // Larger than the page, or a little beside its middle.
+    function place(w, r) {
+        var mine = w.getAttribute('data-obs-fit') === 'placed';
+        if (mine) w.style.removeProperty('transform'); // it has moved since, or its content has changed
+        else if (getComputedStyle(w).transform !== 'none' || w.closest('.character-screen')) return;
+        var W = innerWidth, H = innerHeight, b = w.getBoundingClientRect(), rim = 0.7 * r;
+        var k = Math.min(1, (W - 2 * rim) / b.width, (H - 2 * rim) / b.height);
+        function shift(start, end, size, page) {
+            var before = start, after = page - end, off = (after - before) / 2;
+            var cut = before < -1 || after < -1;
+            return k < 1 || cut || Math.abs(off) <= 2 * r && Math.abs(off) > 0.25 * r && size > page * 0.6 ? off : 0;
+        }
+        var x = shift(b.left, b.right, b.width, W), y = shift(b.top, b.bottom, b.height, H);
+        if (k > 0.995 && !x && !y) return;
+        set(w, 'transform-origin', '50% 50%');
+        set(w, 'transform', 'translate(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px) scale(' + k.toFixed(4) + ')');
+        w.setAttribute('data-obs-fit', 'placed');
+    }
+
+    // The game's lists scroll up and down. A row that is slightly too wide gave them a second bar.
+    function lists(w) {
+        [].forEach.call(w.querySelectorAll('.scroll-container,.jspPane'), function (c) {
+            var room = c.parentNode.clientWidth, over = c.scrollWidth - room;
+            if (!room || over < 1 || over > room * 0.15) return;
+            [].forEach.call(c.children, function (e) {
+                if (e.offsetLeft + e.offsetWidth > room) { set(e, 'max-width', '100%'); set(e, 'box-sizing', 'border-box'); }
+            });
+            c.setAttribute('data-obs-fit', 'narrowed');
+        });
+    }
+
+    // Text that touches the window's frame, which is part of its picture, or that its own box cuts off.
+    function texts(w, r) {
+        var walker = document.createTreeWalker(w, NodeFilter.SHOW_TEXT), range = document.createRange(), n, jobs = [];
+        var b = w.getBoundingClientRect(), count = 0;
+        while ((n = walker.nextNode()) && count < 1500) {
+            if (!/\S/.test(n.nodeValue)) continue;
+            var e = n.parentElement;
+            if (!e || !e.offsetWidth) continue;
+            ++count;
+            range.selectNodeContents(n);
+            var t = range.getBoundingClientRect(), s = getComputedStyle(e);
+            if (!t.width || t.right < b.left || t.left > b.right) continue;
+            var block = e;
+            while (block !== w && getComputedStyle(block).display === 'inline') block = block.parentElement;
+            if (block === w) continue;
+            if (s.whiteSpace === 'nowrap' || range.getClientRects().length === 1) {
+                var over = block.scrollWidth - block.clientWidth;
+                if (over > 1 && block.childElementCount === 0 && getComputedStyle(block).overflowX === 'hidden' && !block.closest('input,textarea')) {
+                    jobs.push([block, 'font-size', Math.max(0.7, block.clientWidth / block.scrollWidth) * parseFloat(s.fontSize) + 'px']);
+                }
+            } else {
+                var edge = 2.6 * r, right = b.right - t.right, left = t.left - b.left;
+                if (right < 1.7 * r && right > -r) jobs.push([block, 'padding-right', parseFloat(getComputedStyle(block).paddingRight) + edge - right + 'px']);
+                if (left < 1.7 * r && left > -r) jobs.push([block, 'padding-left', parseFloat(getComputedStyle(block).paddingLeft) + edge - left + 'px']);
+            }
+        }
+        jobs.forEach(function (j) {
+            var done = j[0].getAttribute('data-obs-fit') || '';
+            if (done.indexOf(j[1]) >= 0) return;
+            set(j[0], j[1], j[2]);
+            if (j[1] !== 'font-size') set(j[0], 'box-sizing', 'border-box');
+            j[0].setAttribute('data-obs-fit', (done + ' ' + j[1]).trim());
+        });
+    }
+
+    function pass() {
+        timer = 0;
+        if (!document.body) return;
+        var started = performance.now(), r = rem(), again = false;
+        windows().forEach(function (w) {
+            var b = w.getBoundingClientRect(), at = [b.left, b.top, b.width, b.height], old = seen.get(w);
+            var size = w.getElementsByTagName('*').length + ':' + w.textContent.length;
+            if (!old || !old.at.every(function (v, i) { return near(v, at[i]); })) { // still moving
+                seen.set(w, { at: at, size: '' });
+                again = true;
+                return;
+            }
+            if (old.size === size) return;
+            old.size = size;
+            place(w, r);
+            lists(w);
+            texts(w, r);
+            b = w.getBoundingClientRect();
+            old.at = [b.left, b.top, b.width, b.height];
+        });
+        pause = Math.max(120, 40 * (performance.now() - started)); // the map changes something all the time
+        if (again) plan(60);
+    }
+
+    function plan(ms) {
+        if (!timer) timer = setTimeout(pass, ms);
+    }
+
+    new MutationObserver(function () { plan(pause); }).observe(document.documentElement,
+        { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+    addEventListener('resize', function () { seen = new WeakMap(); plan(120); });
+})();
+"""
+
         private const val COHERENT_AND_TOUCH_BRIDGE_JS = """
             (function() {
                 if (window.__obsBridgeInstalled) return;

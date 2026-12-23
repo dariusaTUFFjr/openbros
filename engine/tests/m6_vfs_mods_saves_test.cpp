@@ -7,12 +7,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "obs/platform/caching_vfs.h"
 #include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/save_inspector.h"
+#include "obs/platform/saved_resolution.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/cpu_state.h"
@@ -346,6 +348,33 @@ void test_save_inspector_and_ironman_backups(const std::filesystem::path& tmp_ro
 
 }  // namespace
 
+// The size in the game's settings file follows the size the app gives the game; anything else stays.
+void test_saved_resolution(const std::filesystem::path& tmp_root) {
+    const auto path = tmp_root / "config.cfg";
+    std::string file(209U, '\x7F');
+    const auto put = [&file](std::size_t at, std::uint32_t v) { std::memcpy(file.data() + at, &v, sizeof(v)); };
+    const auto write = [&] { std::ofstream(path, std::ios::binary) << file; };
+    const auto read = [&path] {
+        std::ifstream f(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    CHECK(!obs::platform::update_saved_resolution(path, 2090U, 936U));  // no file: none is made
+    CHECK(!std::filesystem::exists(path));
+    put(10U, 2412U);
+    put(14U, 1080U);
+    put(18U, 32U);
+    write();
+    CHECK(obs::platform::update_saved_resolution(path, 2090U, 936U));
+    put(10U, 2090U);
+    put(14U, 936U);
+    CHECK(read() == file);
+    CHECK(!obs::platform::update_saved_resolution(path, 2090U, 936U));  // already so
+    put(18U, 7U);                                                       // not the layout we know
+    write();
+    CHECK(!obs::platform::update_saved_resolution(path, 2412U, 1080U));
+    CHECK(read() == file);
+}
+
 int main() {
     const auto tmp = std::filesystem::temp_directory_path() / "openbros_m6_test";
     std::error_code ec;
@@ -356,6 +385,7 @@ int main() {
     test_win32_shim_non_destructive_mod_hiding(tmp);
     test_mod_controls_detector();
     test_save_inspector_and_ironman_backups(tmp);
+    test_saved_resolution(tmp);
 
     std::filesystem::remove_all(tmp, ec);
     if (g_failures != 0) {

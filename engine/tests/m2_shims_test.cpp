@@ -460,6 +460,16 @@ void test_win32_fs_and_window_wgl() {
     CHECK(cpu.gpr[0] != 0xFFFFFFFFU);
     CHECK(arena.read_cstr(fd_va + 44U) == "data_001.dat");
 
+    // The copies that are kept of overwritten saves are not in the game's list.
+    const auto backup_mask_va = heap.alloc_cstr("C:\\BattleBrothers\\data\\one.sav*");
+    std::ofstream(tmp / "install" / "data" / "one.sav.bak1") << "old";
+    call_import(rt, cpu, 0x0060100CU, {backup_mask_va, fd_va});
+    CHECK(cpu.gpr[0] == 0xFFFFFFFFU);
+    std::ofstream(tmp / "install" / "data" / "one.sav") << "new";
+    call_import(rt, cpu, 0x0060100CU, {backup_mask_va, fd_va});
+    CHECK(cpu.gpr[0] != 0xFFFFFFFFU);
+    CHECK(arena.read_cstr(fd_va + 44U) == "one.sav");
+
     // SHGetFolderPathA + widescreen GetClientRect (2412x1080) + wglCreateContext.
     const auto docs_va = heap.alloc(260U, true);
     call_import(rt, cpu, 0x00601010U, {0U, 5U, 0U, 0U, docs_va});

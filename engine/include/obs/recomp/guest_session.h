@@ -46,6 +46,7 @@
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
 #include "obs/platform/save_inspector.h"
+#include "obs/platform/saved_resolution.h"
 
 namespace obs::recomp {
 
@@ -205,6 +206,10 @@ public:
         wcfg.display_height = gles.metrics().logical_height;
         wcfg.main_image_base = pes_[0].base;
 
+        (void)obs::platform::update_saved_resolution(
+            std::filesystem::path(cfg.user_docs_dir) / "Battle Brothers" / "config.cfg",
+            wcfg.display_width, wcfg.display_height);
+
         win32_ = std::make_unique<shim::Win32Shim>(*rt_, *heap_, *proc_, wcfg);
         win32_->input_hub = &input_hub;
         win32_->mod_hide_list = &hide_list;
@@ -299,7 +304,7 @@ public:
             (void)native_image::install(*rt_, arena_, *heap_);
             hide_cursor_before_drawing();
             nap_while_loading();
-            let_map_drags_through(input_hub);
+            mark_no_tile_while_dragging(input_hub);
             rt_->link();
         }
         return true;
@@ -512,30 +517,28 @@ private:
         rt_->replace(kBeforeCursor, kHook);
     }
 
-    // 0x56ca50 passes a mouse message to the menus and says whether they took it, which is the note of
-    // `set_pointer_over_menu`. While the map is dragged that note only keeps the marker off its tiles: the
-    // game must still get the messages, or the map stands still.
-    void let_map_drags_through(shim::InputHub& input_hub) {
-        constexpr GuestAddr kMenusTakeMouse = 0x0056CA50U;  // GOG 1.5.1.8 and 1.5.2.3
-        static constexpr std::uint8_t kEnd[7] = {0x8A, 0x46, 0x38, 0x5B, 0x5F, 0x5E, 0x8B};  // mov al,[esi+0x38]
+    // 0x5182c0 marks the tile under the pointer, unless the pointer is on a menu (`set_pointer_over_menu`). It is
+    // told so while a finger moves the map. Only this function: scripts read the same note and would not move it.
+    void mark_no_tile_while_dragging(shim::InputHub& input_hub) {
+        constexpr GuestAddr kMarkTile = 0x005182C0U;  // GOG 1.5.1.8 and 1.5.2.3
+        static constexpr std::uint8_t kCheck[11] = {0xA1, 0x40, 0x6A, 0x66, 0x00, 0x8B, 0x40, 0x0C, 0x8A, 0x40, 0x38};
         static std::atomic<GuestFn> original{nullptr};
         static std::atomic<GuestArena*> arena{nullptr};
         static std::atomic<shim::InputHub*> hub{nullptr};
         static constexpr GuestFn kHook = [](CpuState* s) {
             GuestArena& a = *arena.load(std::memory_order_acquire);
-            const GuestAddr note = s->gpr[1] + 0x38U;
-            const std::uint8_t before = a.read<std::uint8_t>(note);
-            a.write<std::uint8_t>(note, hub.load(std::memory_order_acquire)->menus_take_mouse() ? 1U : 0U);
+            const bool drag = hub.load(std::memory_order_acquire)->map_drag();
+            if (drag) set_pointer_over_menu(a, true);
             original.load(std::memory_order_acquire)(s);
-            a.write<std::uint8_t>(note, before);
+            if (drag) set_pointer_over_menu(a, false);
         };
         arena.store(&arena_, std::memory_order_release);
         hub.store(&input_hub, std::memory_order_release);
-        const GuestFn translated = rt_->find(kMenusTakeMouse);
+        const GuestFn translated = rt_->find(kMarkTile);
         if (translated == nullptr || translated == kHook) return;
-        if (std::memcmp(arena_.guest_ptr(kMenusTakeMouse + 0x148U), kEnd, sizeof(kEnd)) != 0) return;
+        if (std::memcmp(arena_.guest_ptr(kMarkTile + 0x8CU), kCheck, sizeof(kCheck)) != 0) return;
         original.store(translated, std::memory_order_release);
-        rt_->replace(kMenusTakeMouse, kHook);
+        rt_->replace(kMarkTile, kHook);
     }
 
     // 0x5261b0 runs what the thread that loads pictures wants done on the main thread. Loading a save calls it
