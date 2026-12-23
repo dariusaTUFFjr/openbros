@@ -295,6 +295,10 @@ void audio_loop(AndroidRuntimeState& st) {
     std::vector<float> buf;
     auto next_retry = std::chrono::steady_clock::now();
     while (st.audio_running.load(std::memory_order_acquire)) {
+        if (st.audio_dev.follow_pause()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
         const std::size_t frames = st.audio_dev.frames_wanted(kQueued);
         if (frames > 0U) {
             buf.resize(frames * 2U);

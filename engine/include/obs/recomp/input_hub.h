@@ -44,6 +44,7 @@ struct Win32Msg {
     std::int32_t pt_x = 0;
     std::int32_t pt_y = 0;
     bool over_page = false;  // the pointer is on a menu, or gone, and not on the game's world
+    std::uint8_t after_frames = 0U;  // frames that must end between the message before and this one
 };
 
 struct HexGestureConfig {
@@ -370,9 +371,7 @@ public:
                 // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
                 const std::int32_t rx = static_cast<std::int32_t>(std::lround(p0_x_));
                 const std::int32_t ry = static_cast<std::int32_t>(std::lround(p0_y_));
-                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(rx, ry), static_cast<std::uint32_t>(now_ms), rx, ry});
-                emit_mouse_btn_locked(1, true, rx, ry, static_cast<std::uint32_t>(now_ms));
-                emit_mouse_btn_locked(1, false, rx, ry, static_cast<std::uint32_t>(now_ms));
+                emit_tap_locked(1, rx, ry, static_cast<std::uint32_t>(now_ms));
                 pinch_moved_ = true;  // Prevent duplicate right-click when 2nd finger lifts.
             }
             active_pointers_ = 1;
@@ -389,9 +388,7 @@ public:
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
             const float dist = std::hypot(gx - p0_start_x_, gy - p0_start_y_);
             if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px) {
-                queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(ix, iy), static_cast<std::uint32_t>(now_ms), ix, iy});
-                emit_mouse_btn_locked(0, true, ix, iy, static_cast<std::uint32_t>(now_ms));
-                emit_mouse_btn_locked(0, false, ix, iy, static_cast<std::uint32_t>(now_ms));
+                emit_tap_locked(0, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
                 emit_mouse_btn_locked(kDragButton, false, ix, iy, static_cast<std::uint32_t>(now_ms));
             }
@@ -428,16 +425,24 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (queue_.empty()) return false;
         // The game takes all messages at once and then asks where the pointer is: see `begin_frame`.
-        if (is_mouse(queue_.front()) && queue_.front().over_page != over_page_) return false;
-        out = queue_.front();
-        if (remove) queue_.pop_front();
+        const Win32Msg& next = queue_.front();
+        if (is_mouse(next) && (next.over_page != over_page_ || frames_since_mouse_ < next.after_frames)) return false;
+        out = next;
+        if (remove) {
+            if (is_mouse(next)) frames_since_mouse_ = 0U;
+            queue_.pop_front();
+        }
         return true;
     }
 
-    // Once per frame. Returns whether the pointer is off the game's world for the messages of this frame.
+    // Once per frame, after the game took its messages and before it acts on them. Returns whether the
+    // pointer is off the game's world for the rest of this frame and for the messages of the next one.
     bool begin_frame() {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!queue_.empty() && is_mouse(queue_.front())) over_page_ = queue_.front().over_page;
+        if (frames_since_mouse_ < 255U) ++frames_since_mouse_;
+        if (!queue_.empty() && is_mouse(queue_.front()) && frames_since_mouse_ >= queue_.front().after_frames) {
+            over_page_ = queue_.front().over_page;
+        }
         return over_page_;
     }
 
@@ -462,13 +467,17 @@ private:
 
     static constexpr int kDragButton = 0;  // the game's "Drag with Mouse" (its default) holds the left button
 
+    // The game acts on a click after it asked where the pointer is, so the pointer must stay for that
+    // whole frame: with fewer than two, every tap on the map was ignored.
+    static constexpr std::uint8_t kFramesToLeave = 3U;
+
     static bool is_mouse(const Win32Msg& m) noexcept {
         return m.message >= wm::kMouseMove && m.message <= wm::kMouseWheel;
     }
 
     void push_off_world_locked(std::uint32_t t) {
         queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(cursor_x_, cursor_y_), t,
-                          cursor_x_, cursor_y_, true});
+                          cursor_x_, cursor_y_, true, kFramesToLeave});
     }
 
     void reset_gesture_locked() noexcept {
@@ -485,6 +494,15 @@ private:
         if (vk_down_[0x11]) wp |= 0x0008U;  // MK_CONTROL
         if (vk_down_[0x04]) wp |= 0x0010U;  // MK_MBUTTON
         return wp;
+    }
+
+    // A finger has no pointer before it lands: the game finds the tile in one frame and is clicked in the next.
+    void emit_tap_locked(int btn, std::int32_t x, std::int32_t y, std::uint32_t t) {
+        queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(x, y), t, x, y});
+        for (const bool down : {true, false}) {
+            emit_mouse_btn_locked(btn, down, x, y, t);
+            queue_.back().after_frames = 1U;
+        }
     }
 
     void emit_mouse_btn_locked(int btn, bool down, std::int32_t x, std::int32_t y, std::uint32_t t) {
@@ -505,6 +523,7 @@ private:
     std::int32_t cursor_y_ = 0;
     std::deque<Win32Msg> queue_;
     bool over_page_ = false;
+    std::uint8_t frames_since_mouse_ = 255U;
 
     int active_pointers_ = 0;
     int p0_id_ = -1;

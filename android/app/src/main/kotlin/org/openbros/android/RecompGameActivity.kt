@@ -36,6 +36,7 @@ import org.openbros.android.launcher.GamepadBindings
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
 import org.openbros.recomp.CoherentWebViewBridge
+import org.openbros.recomp.CoherentWebViewBridge.WorldPointer
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -183,7 +184,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 virtualCursorY = y
                 padCursor.visibility = View.GONE
             },
-            onPointerOverPage = { x, y -> if (OpenBrosNative.loaded) OpenBrosNative.nativeOnPointerOverPage(x, y) }
+            onPointerOverPage = { x, y ->
+                coherentBridge.setWorldPointer(WorldPointer.OFF)
+                if (OpenBrosNative.loaded) OpenBrosNative.nativeOnPointerOverPage(x, y)
+            }
         )
         rootContainer.addView(
             inputRouter,
@@ -457,6 +461,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 val speed = 18f * gamepadBindings.cursorSpeed
                 virtualCursorX = (virtualCursorX + rawX * speed).coerceIn(0f, currentSurfaceWidth.toFloat())
                 virtualCursorY = (virtualCursorY + rawY * speed).coerceIn(0f, currentSurfaceHeight.toFloat())
+                coherentBridge.setWorldPointer(WorldPointer.ON)
                 OpenBrosNative.nativeOnMouseMove(virtualCursorX, virtualCursorY)
                 coherentBridge.pointer(
                     "move", virtualCursorX / currentSurfaceWidth, virtualCursorY / currentSurfaceHeight, 0
@@ -486,7 +491,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     /** Pointer events that [GameInputRouter] found to be meant for the game world. */
     private fun sendPointerToGame(ev: MotionEvent) {
-        if (!ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        val mouse = ev.isFromSource(InputDevice.SOURCE_MOUSE)
+        val lifted = ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL
+        coherentBridge.setWorldPointer(if (mouse || !lifted) WorldPointer.ON else WorldPointer.LIFTED)
+        if (!mouse) {
             handleSurfaceTouch(ev)
         } else if (ev.actionMasked == MotionEvent.ACTION_MOVE) { // dragging with a button held
             if (OpenBrosNative.loaded) OpenBrosNative.nativeOnMouseMove(ev.x, ev.y)

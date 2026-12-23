@@ -54,6 +54,8 @@ class CoherentWebViewBridge(
     private var uiScale = 1f
     private var hoverHoldMs = 250
 
+    private var worldPointer = WorldPointer.ON // as the page has it
+
     @SuppressLint("SetJavaScriptEnabled")
     fun attach() {
         webView.setBackgroundColor(Color.TRANSPARENT)
@@ -114,6 +116,7 @@ class CoherentWebViewBridge(
         val cleaned = couiUrl.removePrefix("coui://").trimStart('/')
         webView.post {
             pageReady = false
+            worldPointer = WorldPointer.ON
             textFieldFocused = false
             waiting.clear()
             webView.loadUrl("https://$VIRTUAL_HOST/$cleaned")
@@ -197,6 +200,15 @@ class CoherentWebViewBridge(
     fun pointer(type: String, fx: Float, fy: Float, value: Int) {
         if (pageReady) webView.evaluateJavascript("window.__obsPointer('$type', $fx, $fy, $value)", null)
     }
+
+    /** Main thread. Where the finger or the mouse is: the tooltips of the map depend on it. */
+    fun setWorldPointer(state: WorldPointer) {
+        if (!pageReady || state == worldPointer) return
+        worldPointer = state
+        webView.evaluateJavascript("window.__obsWorldPointer('$state')", null)
+    }
+
+    enum class WorldPointer { ON, LIFTED, OFF }
 
     private inner class JsBridge {
         @JavascriptInterface
@@ -348,7 +360,22 @@ class CoherentWebViewBridge(
                     toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
                     toPage('TooltipModule', 'mouseHoverTile', 0, ['X', 'Y']);
                     toPage('TacticalScreenOrientationOverlayModule', 'updatePosition', 1, ['x', 'y', 'yOffset']);
+                    ['mouseEnterTile', 'mouseHoverTile'].forEach(function(method) {
+                        var proto = window.TooltipModule && window.TooltipModule.prototype;
+                        var original = proto && proto[method];
+                        if (original) proto[method] = function() {
+                            tooltips = this;
+                            if (pointerOnWorld) original.apply(this, arguments);
+                        };
+                    });
                 });
+                // The page opens a tile's tooltip some time after the pointer got there, and the game does
+                // not close it when a finger lifts. One that a finger was held for stays until the next touch.
+                var pointerOnWorld = true, tooltips = null;
+                window.__obsWorldPointer = function(state) {
+                    pointerOnWorld = state === 'ON';
+                    if (tooltips && !(state === 'LIFTED' && tooltips.mIsVisible)) tooltips.hideTileTooltip();
+                };
 
                 // The game clears a picture with an empty address, for which Chromium draws a frame.
                 ['error', 'load'].forEach(function(type) {
@@ -492,7 +519,7 @@ class CoherentWebViewBridge(
 
                 document.addEventListener('touchmove', function(e) {
                     e.preventDefault();
-                    if (!active || e.touches.length !== 1) return;
+                    if (!active || e.touches.length !== 1 || !e.isTrusted) return;
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
                     if (!moved && Math.hypot(x - startX, y - startY) > 8) {
                         moved = true;
@@ -521,9 +548,24 @@ class CoherentWebViewBridge(
                 document.addEventListener('touchend', function(e) {
                     e.preventDefault();
                     var t = e.changedTouches[0];
-                    if (e.touches.length === 0) end(t.clientX, t.clientY, !held && !moved);
+                    if (e.touches.length === 0 && e.isTrusted) end(t.clientX, t.clientY, !held && !moved);
                 }, { passive: false });
-                document.addEventListener('touchcancel', function() { end(startX, startY, false); });
+                // Android takes a touch away for a gesture, a call or a touch elsewhere. The game's drag code
+                // knows only `touchend`: without one the item stays in the air and nothing can be dragged again.
+                document.addEventListener('touchcancel', function(e) {
+                    end(startX, startY, false);
+                    var t = e.changedTouches[0], x = startX, y = startY;
+                    function send(type) {
+                        var at = new Touch({ identifier: t.identifier, target: t.target,
+                            clientX: x, clientY: y, pageX: x, pageY: y });
+                        var on = type === 'touchend' ? [] : [at];
+                        t.target.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true,
+                            touches: on, targetTouches: on, changedTouches: [at] }));
+                    }
+                    if (!t) return;
+                    send('touchmove'); // back to where it came from
+                    setTimeout(function() { send('touchend'); }, 50); // the page looks for drop targets every 20 ms
+                });
             })();
         """
     }

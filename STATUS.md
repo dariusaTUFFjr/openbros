@@ -8,10 +8,12 @@ which automated checks it passed; they do not mean that everything works well in
 | :--- | :--- |
 | Start, main menu, options | Works on the phone. |
 | Scenario battle | Played and won on the phone, with portraits and icons shown. |
-| New campaign | Works, but creating the world took about 8 minutes. Several speed-ups since; not timed again yet. |
-| Touch: camera drag, item drag, map marker, pinch | Reworked; not tested on the phone yet. |
-| Leaving and returning | Reworked after a black screen; not tested on the phone yet. |
-| Sound | Implemented; not confirmed by ear yet. |
+| New campaign | Works. Creating a world took 2 min 8 s (8 rejected maps, then one accepted); it was about 8 minutes before. |
+| Touch: camera drag, item drag | Work on the phone: the map and the item follow the finger. |
+| Touch: tap to move, tooltips of the map | Every tap on the map was ignored; fixed, not tested on the phone yet. |
+| Touch: pinch | Not tested on the phone yet. |
+| Leaving and returning | Home and back by the icon works in a battle. |
+| Sound | The phone plays the game's stream; not confirmed by ear yet. |
 | Automatic keyboard for text fields | Implemented; not tested on the phone yet. |
 
 ### Speed

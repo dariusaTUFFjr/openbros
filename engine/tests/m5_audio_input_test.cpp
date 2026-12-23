@@ -297,6 +297,28 @@ void test_wav_mixer_haptics_and_irrklang() {
     CHECK(cpu.gpr[0] == 0U);
 }
 
+// The pointer stays on the map for the whole frame that took the last message, then leaves it.
+void check_pointer_leaves(obs::recomp::shim::InputHub& hub) {
+    obs::recomp::shim::Win32Msg m{};
+    CHECK(!hub.peek_message(m, true));
+    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
+    CHECK(!hub.begin_frame() && !hub.peek_message(m, true));
+    CHECK(hub.begin_frame());
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
+    CHECK(!hub.peek_message(m, true));
+}
+
+// The game sees the pointer in one frame, the press in the next and the release in the one after that.
+void check_click(obs::recomp::shim::InputHub& hub, std::uint32_t down, std::uint32_t up) {
+    obs::recomp::shim::Win32Msg m{};
+    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && !m.over_page);
+    for (const std::uint32_t expected : {down, up}) {
+        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        CHECK(hub.peek_message(m, true) && m.message == expected);
+    }
+    check_pointer_leaves(hub);
+}
+
 void test_input_hub_hex_gestures_and_unicode_labels() {
     obs::recomp::shim::InputHub hub;
 
@@ -304,13 +326,17 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     hub.on_touch_down(0, 400.0f, 300.0f, 100U);
     hub.on_touch_up(0, 402.0f, 301.0f, 160U);
     obs::recomp::shim::Win32Msg m{};
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonDown);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kLButtonUp);
-    CHECK(!hub.peek_message(m, true));  // the pointer leaves the map in the next frame
-    CHECK(hub.begin_frame());
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
-    CHECK(!hub.peek_message(m, true));
+    check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
+
+    // Two quick taps are two clicks: the first selects a tile, the second confirms it.
+    for (const std::uint64_t at : {200U, 300U}) {
+        hub.on_touch_down(0, 400.0f, 300.0f, at);
+        hub.on_touch_up(0, 400.0f, 300.0f, at + 40U);
+    }
+    for (int tap = 0; tap < 2; ++tap) {
+        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
+    }
 
     // 2. 250 ms press-and-hold -> hover tooltip ONLY (NO LMB click on release!)
     hub.on_touch_down(0, 600.0f, 350.0f, 500U);
@@ -318,10 +344,7 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     hub.on_touch_up(0, 600.0f, 350.0f, 900U);
     CHECK(!hub.peek_message(m, true) && !hub.begin_frame());  // back on the map from this frame on
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(!hub.peek_message(m, true));  // no click; the pointer leaves the map in the next frame
-    CHECK(hub.begin_frame());
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
-    CHECK(!hub.peek_message(m, true));
+    check_pointer_leaves(hub);  // no click
 
     // 3. 2-finger tap -> instant right-click (WM_RBUTTONDOWN + WM_RBUTTONUP)
     hub.on_touch_down(0, 500.0f, 400.0f, 1000U);
@@ -329,13 +352,7 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     hub.on_touch_up(1, 560.0f, 400.0f, 1060U);
     hub.on_touch_up(0, 500.0f, 400.0f, 1070U);
     CHECK(!hub.begin_frame());
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonDown);
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kRButtonUp);
-    CHECK(!hub.peek_message(m, true));  // the pointer leaves the map in the next frame
-    CHECK(hub.begin_frame());
-    CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && m.over_page);
-    CHECK(!hub.peek_message(m, true));
+    check_click(hub, obs::recomp::shim::wm::kRButtonDown, obs::recomp::shim::wm::kRButtonUp);
 
     // 4. 2-finger pinch -> WM_MOUSEWHEEL zoom
     hub.on_touch_down(0, 400.0f, 400.0f, 2000U);
@@ -346,8 +363,7 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(!hub.begin_frame());
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseWheel);
     CHECK(static_cast<std::int16_t>(m.wparam >> 16U) > 0);
-    CHECK(hub.begin_frame() && hub.peek_message(m, true) && m.over_page);
-    CHECK(!hub.peek_message(m, true));
+    check_pointer_leaves(hub);
 
     // 5. Issue #16 Non-ASCII / Unicode custom hotkey label round-trip (Cyrillic + CJK + Arabic).
     const std::string cyr = "\xD0\x91\xD0\xBE\xD0\xB9";           // "Бой"
@@ -376,7 +392,7 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
             up += m.message == obs::recomp::shim::wm::kLButtonUp ? 1 : 0;
         }
         CHECK(down == 1 && up == 1);
-        CHECK(h.begin_frame() && h.peek_message(m, true) && m.over_page);
+        check_pointer_leaves(h);
         // The first finger of a pinch moves before the second one lands, and a quick flick: no click.
         h.on_touch_down(0, 100.0f, 100.0f, 200U);
         h.on_touch_move(0, 130.0f, 100.0f, 220U);
@@ -388,7 +404,7 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         h.on_touch_down(0, 100.0f, 100.0f, 400U);
         h.on_touch_up(0, 180.0f, 100.0f, 430U);
         int wheel = 0;
-        for (int frame = 0; frame < 8; ++frame) {
+        for (int frame = 0; frame < 24; ++frame) {
             (void)h.begin_frame();
             while (h.peek_message(m, true)) {
                 CHECK(m.message == obs::recomp::shim::wm::kMouseMove || m.message == obs::recomp::shim::wm::kMouseWheel);
