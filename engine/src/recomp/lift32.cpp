@@ -60,6 +60,9 @@ Ctx::Ctx(llvm::Module& m, llvm::Function* f, const DFunction32& fn_in, const Ima
     : C(m.getContext()), M(m), B(m.getContext()), F(f), fn(fn_in), image(image_in) {
     state = F->getArg(0);
     uses_x87 = fn_uses_x87(fn_in);
+    for (const auto& [begin, end] : image_in.single_thread) {
+        single_thread = single_thread || (fn_in.entry >= begin && fn_in.entry < end);
+    }
     // `push ebp; mov ebp, esp` at the entry: ebp addresses this function's own frame.
     if (const DInsn32* p = fn_in.at(fn_in.entry); p != nullptr && p->ins.mnemonic == ZYDIS_MNEMONIC_PUSH &&
         p->ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && p->ops[0].reg.value == ZYDIS_REGISTER_EBP) {
@@ -316,7 +319,7 @@ llvm::Value* Ctx::host_ptr(llvm::Value* guest_addr) {
 // plain with a barrier after the load / before the store. On x86 hosts these are plain moves. They
 // also stop LLVM from hoisting a flag polled by a spin loop out of that loop.
 llvm::Value* Ctx::load(llvm::Value* guest_addr, unsigned bits_in, Mem kind) {
-    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && (last_address_stack || single_thread));
     last_address_stack = false;
     llvm::Type* t = ity(bits_in);
     llvm::Value* p = host_ptr(guest_addr);
@@ -358,7 +361,7 @@ llvm::Value* Ctx::load(llvm::Value* guest_addr, unsigned bits_in, Mem kind) {
 }
 
 llvm::Value* Ctx::load_vec128(llvm::Value* guest_addr, Mem kind) {
-    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && (last_address_stack || single_thread));
     last_address_stack = false;
     llvm::LoadInst* l = B.CreateLoad(v2i64(), host_ptr(guest_addr));
     l->setAlignment(llvm::Align(1));
@@ -367,7 +370,7 @@ llvm::Value* Ctx::load_vec128(llvm::Value* guest_addr, Mem kind) {
 }
 
 void Ctx::store(llvm::Value* guest_addr, llvm::Value* v, Mem kind) {
-    const bool stack = kind == Mem::stack || (kind == Mem::automatic && last_address_stack);
+    const bool stack = kind == Mem::stack || (kind == Mem::automatic && (last_address_stack || single_thread));
     last_address_stack = false;
     llvm::Value* p = host_ptr(guest_addr);
     auto plain = [&]() { B.CreateStore(v, p)->setAlignment(llvm::Align(1)); };

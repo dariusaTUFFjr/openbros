@@ -90,6 +90,7 @@ public:
     // ebp frame) and consumed by the next access: private stack accesses need no ordering.
     bool last_address_stack = false;
     bool ebp_is_frame = false;
+    bool single_thread = false;  // see `ImageInfo32::single_thread`
 
     llvm::Value* read(const DInsn32& d, int i);
     void write(const DInsn32& d, int i, llvm::Value* v);

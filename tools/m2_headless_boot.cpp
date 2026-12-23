@@ -508,6 +508,11 @@ int main(int argc, char** argv) {
         info.iat_end = info.iat_begin + lp.img.dirs[12].size;
         info.fast_nan = true;
         info.private_flags = private_flags();
+        if (lp.content_hash == 7527730520132145982ULL ||       // BattleBrothers.exe 1.5.1.8
+            lp.content_hash == 10080614720492504614ULL) {  // and 1.5.2.3
+            // The Squirrel script engine. The game runs its scripts on the main thread only.
+            info.single_thread.emplace_back(0x005857D0U, 0x005AC440U);
+        }
 
         obs::recomp::Discoverer32 disc(view);
 #if !defined(_WIN32)

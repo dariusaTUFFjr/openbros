@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -172,6 +173,9 @@ int main() {
     // GuestArena and dispatches through `Runtime::hook_dispatch` into the translated DLL!
     obs::recomp::ImageInfo32 img_info{};
     img_info.base = exe_base;
+    // Half of the code without memory ordering, half with it.
+    img_info.single_thread = {{*std::next(exe_entries.begin(), static_cast<std::ptrdiff_t>(exe_entries.size() / 2U)),
+                               exe_base + static_cast<std::uint32_t>(exe_mapped.size())}};
     obs::recomp::Pe32Translator tr(img_info);
     CHECK(tr.init_error().empty());
 
