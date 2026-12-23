@@ -388,6 +388,7 @@ class CoherentWebViewBridge(
     // touched, and only once the window stands still.
     var seen = new WeakMap(), timer = 0, pause = 120;
     function rem() { return parseFloat(getComputedStyle(document.documentElement).fontSize) || 10; }
+    function pictured(s) { return s.content !== 'none' && s.backgroundImage !== 'none'; }
     function near(a, b) { return Math.abs(a - b) < 1; }
     function set(e, name, value) { e.style.setProperty(name, value, 'important'); }
 
@@ -402,7 +403,7 @@ class CoherentWebViewBridge(
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
                     var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
                         b.width < W + 3 && b.height < H + 3;
-                    if (!fills && s.backgroundImage !== 'none') { found.push(c); continue; }
+                    if (!fills && (pictured(s) || pictured(getComputedStyle(c, '::before')))) { found.push(c); continue; }
                 }
                 if (depth < 9 && (b.width || b.height || c.firstElementChild) && c.offsetWidth + c.offsetHeight + c.childElementCount) walk(c, depth + 1);
             }
