@@ -327,7 +327,33 @@ class CoherentWebViewBridge(
                     if (fn) {
                         delete pendingCalls[id];
                         fn(value);
+                        if (heldScripts.length) setTimeout(releaseScripts, 0); // after what waits for the answer
                     }
+                };
+
+                // Mods add their scripts to the page while it runs. Coherent runs them one after the other, and
+                // only after the calls made before them have reached the game. Chromium would run each one as
+                // soon as it is there, before the scripts and the screens that it needs.
+                var heldScripts = [];
+                var createElement = Document.prototype.createElement, appendChild = Node.prototype.appendChild;
+                function releaseScripts() {
+                    while (heldScripts.length) {
+                        var first = heldScripts[0];
+                        if (Object.keys(pendingCalls).some(function(id) { return Number(id) < first.nextCall; })) return;
+                        heldScripts.shift();
+                        appendChild.call(first.parent, first.script);
+                    }
+                }
+                Document.prototype.createElement = function() {
+                    var el = createElement.apply(this, arguments);
+                    if (el.tagName === 'SCRIPT') el.async = false;
+                    return el;
+                };
+                Node.prototype.appendChild = function(node) {
+                    if (!node || node.tagName !== 'SCRIPT' || !node.src) return appendChild.call(this, node);
+                    heldScripts.push({ parent: this, script: node, nextCall: nextCallId });
+                    releaseScripts();
+                    return node;
                 };
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
