@@ -63,6 +63,7 @@ struct GuestSessionCallbacks {
     std::function<void(const shim::CombatHapticPulse& pulse)> on_haptic_pulse;
     std::function<void(std::size_t frame_index)> on_after_swap_buffers;
     std::function<void(const std::string& reason)> on_stop;
+    std::function<void(bool running)> on_guest_thread;  // on each worker thread, as it starts and ends
 };
 
 class GuestSession {
@@ -212,6 +213,7 @@ public:
         win32_->module_bases["msvcp140.dll"] = pes_[1].base;
         win32_->module_bases["vcruntime140.dll"] = pes_[2].base;
         win32_->on_gl_get_proc = [this](const std::string& fn) { return gl_shim_->resolve_proc(fn); };
+        win32_->on_guest_thread = cbs_.on_guest_thread;
         win32_->on_swap_buffers = [this, &gles]() {
             const bool ok = gles.swap_buffers();
             const std::size_t frame = presented_frames_.fetch_add(1U, std::memory_order_acq_rel) + 1U;

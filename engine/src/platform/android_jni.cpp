@@ -361,6 +361,14 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
         last_frame_tp = std::chrono::steady_clock::now();
     };
     cbs.on_stop = [](const std::string& reason) { notify_game_stopped(reason); };
+    // The main thread waits for the workers' part of each frame, so they need the fast cores as well.
+    cbs.on_guest_thread = [&adpf](bool running) {
+        if (adpf && !running) {
+            adpf->remove_current_thread();
+        } else if (running && !(adpf && adpf->add_current_thread())) {
+            (void)obs::platform::android_perf::raise_current_thread_priority();
+        }
+    };
 
     auto sess = std::make_unique<obs::recomp::GuestSession>();
     std::string prep_err;

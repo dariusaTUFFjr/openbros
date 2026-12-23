@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "obs/audio/stereo_mixer.h"
+#include "obs/platform/perf_hint.h"
 #include "obs/recomp/combat_haptics.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
@@ -306,6 +307,8 @@ private:
             std::lock_guard<std::mutex> lock(cache_mu_);
             music_cache_[path] = pcm;
             decode_threads_.emplace_back([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
+                // A whole track takes seconds of processor time: the game goes first.
+                (void)obs::platform::android_perf::lower_current_thread_priority();
                 if (!decode(raw.data(), raw.size(), *pcm)) {
                     pcm->samples.clear();
                     pcm->samples16.clear();

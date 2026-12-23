@@ -70,11 +70,14 @@ public:
     // Wakes every guest thread blocked in a wait, so that it notices `Runtime::stopping()`.
     void wake_all() {
         shutting_down_.store(true);
-        std::lock_guard<std::mutex> lock(sync_mu_);
-        for (auto& [_, ev] : events_) {
-            std::lock_guard<std::mutex> el(ev->mu);
-            ev->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            for (auto& [_, ev] : events_) {
+                std::lock_guard<std::mutex> el(ev->mu);
+                ev->cv.notify_all();
+            }
         }
+        wake_multi_waits();
     }
 
     // Ends all guest worker threads. They run translated code on arena memory, so this must finish
@@ -119,15 +122,17 @@ public:
                 tcpu.gpr[4] = stack_top;
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], arg_va);
                 tcpu.gpr[4] -= 4U; arena_.write<std::uint32_t>(tcpu.gpr[4], 0x0040DEADU);
+                if (on_guest_thread) on_guest_thread(true);
                 (void)rt_.run_guest(tcpu, start_va, 0x0040DEADU);
-                std::lock_guard<std::mutex> el(done_ev->mu);
-                done_ev->signaled = true;
-                done_ev->cv.notify_all();
+                if (on_guest_thread) on_guest_thread(false);
+                signal(*done_ev);
             });
         }
         return h;
     }
 
+    // Called on each guest worker thread as it starts (true) and ends (false).
+    std::function<void(bool running)> on_guest_thread;
     // Optional milestone callback fired when `wglCreateContext` is reached (M2 headless exit gate).
     std::function<void()> on_wgl_create_context;
     // Optional SwapBuffers hook wired to `obs::graphics::Gles32Backend::swap_buffers()` in M3+.
@@ -356,7 +361,18 @@ public:
             if (name == "Sleep") return reg_void_std(1, [this](CpuState& s) {
                 const std::uint32_t ms = rt_.stack_arg32(s, 0U);
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-                if (ms == 0U) std::this_thread::yield();
+                if (ms == 0U) {
+                    // The game's main loop waits for its worker thread with `while (busy) Sleep(0)`. Back-to-back
+                    // calls nap instead, which leaves the fast core to that worker.
+                    static thread_local std::chrono::steady_clock::time_point last{};
+                    if (until - last < std::chrono::microseconds(20)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    } else {
+                        std::this_thread::yield();
+                    }
+                    last = std::chrono::steady_clock::now();
+                    return;
+                }
                 // In slices, so that a long sleep does not hold up the end of the session.
                 for (auto now = std::chrono::steady_clock::now(); now < until && !rt_.stopping();
                      now = std::chrono::steady_clock::now()) {
@@ -410,11 +426,7 @@ public:
             if (name == "CreateMutexA") return reg_std(3, [this](CpuState&) { return next_handle_.fetch_add(1U); });
             if (name == "SetEvent") {
                 return reg_std(1, [this](CpuState& s) {
-                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) {
-                        std::lock_guard<std::mutex> el(ev->mu);
-                        ev->signaled = true;
-                        ev->cv.notify_all();
-                    }
+                    if (auto ev = find_event(rt_.stack_arg32(s, 0U))) signal(*ev);
                     return 1U;
                 });
             }
@@ -457,10 +469,14 @@ public:
                     for (std::uint32_t i = 0; i < count && handles_va != 0U; ++i) {
                         evs.push_back(find_event(arena_.read<std::uint32_t>(handles_va + i * 4U)));
                     }
-                    const auto deadline = (ms == 0xFFFFFFFFU)
-                                              ? std::chrono::steady_clock::time_point::max()
-                                              : std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
                     while (!shutting_down_.load()) {
+                        // Read before the events: a signal that comes after this ends the wait below.
+                        std::uint64_t seen = 0U;
+                        {
+                            std::lock_guard<std::mutex> lock(multi_mu_);
+                            seen = multi_signals_;
+                        }
                         for (std::uint32_t i = 0; i < count; ++i) {
                             if (!evs[i]) continue;
                             std::lock_guard<std::mutex> el(evs[i]->mu);
@@ -469,8 +485,13 @@ public:
                                 return i;  // WAIT_OBJECT_0 + i
                             }
                         }
-                        if (std::chrono::steady_clock::now() >= deadline) return 0x00000102U;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        std::unique_lock<std::mutex> lock(multi_mu_);
+                        const auto signalled = [&] { return multi_signals_ != seen || shutting_down_.load(); };
+                        if (ms == 0xFFFFFFFFU) {
+                            multi_cv_.wait(lock, signalled);
+                        } else if (!multi_cv_.wait_until(lock, deadline, signalled)) {
+                            return 0x00000102U;  // WAIT_TIMEOUT
+                        }
                     }
                     return 0U;
                 });
@@ -1488,6 +1509,24 @@ private:
         bool signaled = false;
     };
 
+    void signal(EventObj& ev) {
+        {
+            std::lock_guard<std::mutex> el(ev.mu);
+            ev.signaled = true;
+            ev.cv.notify_all();
+        }
+        wake_multi_waits();
+    }
+
+    // Has every `WaitForMultipleObjects` look at its events again.
+    void wake_multi_waits() {
+        {
+            std::lock_guard<std::mutex> lock(multi_mu_);
+            ++multi_signals_;
+        }
+        multi_cv_.notify_all();
+    }
+
     std::shared_ptr<std::recursive_timed_mutex> get_cs(GuestAddr va) {
         std::lock_guard<std::mutex> lock(sync_mu_);
         auto& ptr = crit_sections_[va];
@@ -1539,6 +1578,9 @@ private:
     std::chrono::steady_clock::time_point start_time_;
     std::atomic<std::uint32_t> next_handle_{0x100U};
     std::atomic<bool> shutting_down_{false};
+    std::mutex multi_mu_;
+    std::condition_variable multi_cv_;
+    std::uint64_t multi_signals_ = 0U;
     std::recursive_mutex files_mu_;
     std::uint32_t wnd_proc_ = 0U;  // guest WNDPROC of the single game window
     std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;

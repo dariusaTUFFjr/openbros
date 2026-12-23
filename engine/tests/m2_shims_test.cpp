@@ -3,6 +3,8 @@
 // (real filesystem CreateFileA/ReadFile/FindFirstFileA, SHGetFolderPathA, EnumDisplaySettingsW,
 // CreateWindowExW, wglCreateContext).
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "obs/platform/big_stack_thread.h"
@@ -303,6 +306,91 @@ void test_offline_galaxy_stats() {
     CHECK(call(stats, 0x28U, 0U) == 0U);  // StoreStatsAndAchievements
 }
 
+int g_worker_arg = 0;
+
+void fake_worker(obs::recomp::CpuState* s) {
+    auto* rt = static_cast<obs::recomp::Runtime*>(s->hooks->context);
+    g_worker_arg = static_cast<int>(rt->stack_arg32(*s, 0U));
+    rt->return_from_import(*s, 4U);  // stdcall, 1 argument
+}
+
+// Worker threads: start and end are reported, and a wait for several events ends with the signal itself.
+void test_guest_threads_and_waits() {
+    using Clock = std::chrono::steady_clock;
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+    obs::recomp::shim::Win32Shim win32(rt, heap, proc, {});
+    CHECK(win32.bind(0x00604000U, "KERNEL32.dll", "CreateEventA"));
+    CHECK(win32.bind(0x00604004U, "KERNEL32.dll", "SetEvent"));
+    CHECK(win32.bind(0x00604008U, "KERNEL32.dll", "WaitForMultipleObjects"));
+    CHECK(win32.bind(0x0060400CU, "KERNEL32.dll", "Sleep"));
+    static const obs::recomp::FnRow row{0x00407777U, 0U, &fake_worker};
+    rt.add_table(&row, 1U);
+
+    const auto make_cpu = [&] {
+        obs::recomp::CpuState cpu{};
+        cpu.arena_base = arena.base_address();
+        cpu.hooks = rt.hooks();
+        cpu.teb = thread.teb_va;
+        cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+        return cpu;
+    };
+    auto cpu = make_cpu();
+    auto other = make_cpu();
+    const std::uint32_t handles = heap.alloc(8U, true);
+    call_import(rt, cpu, 0x00604000U, {0U, 0U, 0U, 0U});  // auto-reset
+    const std::uint32_t first = cpu.gpr[0];
+    call_import(rt, cpu, 0x00604000U, {0U, 1U, 0U, 0U});  // manual reset
+    const std::uint32_t second = cpu.gpr[0];
+    arena.write<std::uint32_t>(handles, first);
+    arena.write<std::uint32_t>(handles + 4U, second);
+
+    // Nothing signalled: the time runs out.
+    auto start = Clock::now();
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 20U});
+    CHECK(cpu.gpr[0] == 0x102U && Clock::now() - start >= std::chrono::milliseconds(20));
+    // A signal from another thread ends an endless wait; the auto-reset event is used up by it.
+    std::thread setter([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        call_import(rt, other, 0x00604004U, {first});
+    });
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0xFFFFFFFFU});
+    CHECK(cpu.gpr[0] == 0U);
+    setter.join();
+    call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0U});
+    CHECK(cpu.gpr[0] == 0x102U);
+    // A manual-reset event stays signalled.
+    call_import(rt, cpu, 0x00604004U, {second});
+    for (int i = 0; i < 2; ++i) {
+        call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0xFFFFFFFFU});
+        CHECK(cpu.gpr[0] == 1U);
+    }
+    for (int i = 0; i < 5; ++i) call_import(rt, cpu, 0x0060400CU, {0U});  // the game's `while (busy) Sleep(0)`
+
+    std::atomic<int> started{0};
+    std::atomic<int> ended{0};
+    win32.on_guest_thread = [&](bool running) { (running ? started : ended).fetch_add(1); };
+    const std::uint32_t worker = win32.spawn_guest_thread(0x00407777U, 42U);
+    CHECK(worker != 0U);
+    arena.write<std::uint32_t>(handles, worker);
+    call_import(rt, cpu, 0x00604008U, {1U, handles, 0U, 0xFFFFFFFFU});
+    CHECK(cpu.gpr[0] == 0U && g_worker_arg == 42 && started == 1 && ended == 1);
+
+    // The end of the session ends a wait that nothing would signal.
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        win32.wake_all();
+    });
+    arena.write<std::uint32_t>(handles, first);
+    call_import(rt, cpu, 0x00604008U, {1U, handles, 0U, 0xFFFFFFFFU});
+    stopper.join();
+}
+
 void test_win32_fs_and_window_wgl() {
     const auto tmp = std::filesystem::temp_directory_path() / "openbros_m2_test";
     std::error_code ec;
@@ -460,6 +548,7 @@ int main() {
     test_native_crt();
     test_window_procedure();
     test_offline_galaxy_stats();
+    test_guest_threads_and_waits();
     test_win32_fs_and_window_wgl();
     test_pe_tls_and_indirect_iat_stub();
     if (g_failures != 0) {

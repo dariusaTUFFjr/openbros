@@ -486,7 +486,7 @@ class CoherentWebViewBridge(
                 // 5. Touch: tap = click, hold = tooltip, two fingers = right click, swipe on a list = scroll.
                 // `preventDefault` stops the browser from sending its own second set of mouse events.
                 var timer = null, held = false, moved = false, active = false, button = 0;
-                var startX = 0, startY = 0, lastY = 0, scroller = null, scrollRest = 0;
+                var startX = 0, startY = 0, scroller = null, scrollTop = 0;
 
                 function end(x, y, click) {
                     clearTimeout(timer);
@@ -496,7 +496,24 @@ class CoherentWebViewBridge(
                     if (pressed) release(document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
                 }
+                // The page's checkboxes stop `touchend` on its way up, so it is taken on the way down and
+                // acted on once the page's own handlers, such as the one that drops an item, have run.
+                var finish = null;
+                function finishTouch() {
+                    var f = finish;
+                    finish = null;
+                    if (f) f();
+                }
+                document.addEventListener('touchend', function(e) {
+                    e.preventDefault();
+                    if (e.touches.length !== 0 || !e.isTrusted) return;
+                    var t = e.changedTouches[0], click = !held && !moved;
+                    finish = function() { end(t.clientX, t.clientY, click); };
+                    setTimeout(finishTouch, 0);
+                }, { passive: false, capture: true });
+
                 document.addEventListener('touchstart', function(e) {
+                    finishTouch();
                     e.preventDefault();
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
                     if (e.touches.length === 2 && active && !moved) {
@@ -508,7 +525,7 @@ class CoherentWebViewBridge(
                     }
                     if (e.touches.length !== 1) return;
                     active = true; held = false; moved = false;
-                    startX = x; startY = lastY = y; scrollRest = 0;
+                    startX = x; startY = y;
                     button = 0;
                     var target = document.elementFromPoint(x, y);
                     hover(target, x, y);
@@ -526,30 +543,23 @@ class CoherentWebViewBridge(
                         clearTimeout(timer);
                         // A vertical swipe scrolls a list, unless it starts on something to drag.
                         if (Math.abs(y - startY) > Math.abs(x - startX) && pressTarget &&
-                            !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciScrollBar') ) {
-                            scroller = pressTarget.closest('.scroll-container, .list-container, .ui-control.list');
-                            if (scroller) release(pressTarget, x, y, button, false);
+                            !pressTarget.closest('[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h')) {
+                            scroller = pressTarget.closest('.aciScrollBar'); // every list of the game
+                            if (scroller) {
+                                scrollTop = scroller.querySelector('.aciSb_cnt').scrollTop;
+                                release(pressTarget, x, y, button, false);
+                            }
                         }
                     }
                     if (scroller) {
-                        scrollRest += (y - lastY) / 30;
-                        lastY = y;
-                        var notches = scrollRest > 0 ? Math.floor(scrollRest) : Math.ceil(scrollRest);
-                        scrollRest -= notches;
-                        if (notches) wheel(scroller, x, y, notches);
+                        window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
                         return;
                     }
-                    lastY = y;
                     var el = document.elementFromPoint(x, y);
                     hover(el, x, y);
                     fireMouse(el || pressTarget, 'mousemove', x, y, button);
                 }, { passive: false });
 
-                document.addEventListener('touchend', function(e) {
-                    e.preventDefault();
-                    var t = e.changedTouches[0];
-                    if (e.touches.length === 0 && e.isTrusted) end(t.clientX, t.clientY, !held && !moved);
-                }, { passive: false });
                 // Android takes a touch away for a gesture, a call or a touch elsewhere. The game's drag code
                 // knows only `touchend`: without one the item stays in the air and nothing can be dragged again.
                 document.addEventListener('touchcancel', function(e) {
