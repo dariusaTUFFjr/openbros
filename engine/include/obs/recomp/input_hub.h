@@ -17,6 +17,8 @@
 #include <string>
 #include <string_view>
 
+#include "obs/recomp/pad_cursor.h"
+
 namespace obs::recomp::shim {
 
 // Standard Win32 message IDs consumed by Battle Brothers' SFML/Win32 window loop.
@@ -46,6 +48,7 @@ struct Win32Msg {
     bool over_page = false;  // the pointer is on a menu, or gone, and not on the game's world
     std::uint8_t after_frames = 0U;  // frames that must end between the message before and this one
     bool map_drag = false;  // part of moving the map: the game gets it, but marks no tile under the finger
+    bool pad_move = false;  // of the controller's cursor
 };
 
 struct HexGestureConfig {
@@ -259,6 +262,25 @@ public:
         }
         queue_.push_back({hwnd_, msg, current_mouse_wparam_locked(), pack_xy(x, y), time_ms, x, y});
     }
+
+    // A controller's button at its cursor. The game finds the tile in one frame and is clicked in the next.
+    void push_pad_click(int button, std::uint32_t time_ms = 0U) {
+        std::lock_guard<std::mutex> lock(mu_);
+        emit_tap_locked(button, cursor_x_, cursor_y_, time_ms);
+    }
+
+    // Moves the pointer to the controller's cursor, if it is somewhere else.
+    void push_pad_move(std::int32_t x, std::int32_t y) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (x == cursor_x_ && y == cursor_y_ && !over_page_) return;
+        cursor_x_ = x;
+        cursor_y_ = y;
+        if (!queue_.empty() && queue_.back().pad_move) queue_.pop_back();  // the game did not take it yet
+        queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(x, y), 0U, x, y});
+        queue_.back().pad_move = true;
+    }
+
+    PadCursor pad;
 
     void push_mouse_wheel(std::int32_t wheel_delta, std::int32_t x, std::int32_t y, std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);

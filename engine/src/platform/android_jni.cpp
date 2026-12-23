@@ -662,6 +662,37 @@ Java_org_openbros_android_OpenBrosNative_nativeOnMouseWheel(
         delta, static_cast<std::int32_t>(gx), static_cast<std::int32_t>(gy));
 }
 
+JNIEXPORT jlong JNICALL
+Java_org_openbros_android_OpenBrosNative_nativePadFrame(
+    JNIEnv*, jclass, jfloat left_x, jfloat left_y, jfloat right_x, jfloat right_y, jfloat seconds, jboolean battle) {
+    auto& pad = state().input.pad;
+    pad.sticks(left_x, left_y, right_x, right_y, seconds, battle == JNI_TRUE);
+    const auto at = pad.position();
+    const auto x = static_cast<std::uint64_t>(at.x * 1e6f);
+    const auto y = static_cast<std::uint64_t>(at.y * 1e6f);
+    return static_cast<jlong>((x << 32U) | y);
+}
+
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativePadStep(JNIEnv*, jclass, jint dx, jint dy) {
+    state().input.pad.step(dx, dy);
+}
+
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativePadCenter(JNIEnv*, jclass) {
+    state().input.pad.center();
+}
+
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativePadClick(JNIEnv*, jclass, jint button) {
+    state().input.push_pad_click(button);
+}
+
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativePadLeave(JNIEnv*, jclass) {
+    state().input.pad.leave();
+}
+
 JNIEXPORT void JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeSetHiddenMods(
     JNIEnv* env, jclass, jobjectArray hidden_arr) {

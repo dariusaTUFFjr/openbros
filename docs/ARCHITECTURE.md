@@ -154,9 +154,9 @@ of desktop WebKit/ICU/Renoir DLLs.
     + WebView zoom
   - Full native **keyboard + mouse** and **gamepad/controller** support copied directly from
     OpenWSE2's proven stack (`NativeKeyboardMapper.kt`, `CapturedPointerTracker.kt`,
-    `GamepadBindings.kt`, `GamepadEditorDialog.kt`, `input_hub.h`) — including full mouse hover,
-    right-click, scroll wheel, custom `.cur` cursors, analog stick camera/cursor control, and
-    customizable controller bindings.
+    `GameController.kt`, `ControllerPage.kt`, `pad_cursor.h`, `input_hub.h`) — including full mouse hover,
+    right-click, scroll wheel, custom `.cur` cursors, analog stick camera/cursor control,
+    tile-by-tile steps in battles, and focus navigation in every menu, including those of mods.
   - Auto-open soft keyboard on `OnTextInputTypeChanged` / HTML `<input>` focus
 - **Mod Manager, DLCs, Saves & Launcher:** SAF-backed `C:\BattleBrothers` mount (with `caching_vfs.h`
   read-through cache), non-destructive VFS hide-list Mod Manager (`data/*.zip` enable/disable, named

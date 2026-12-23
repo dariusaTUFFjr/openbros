@@ -178,8 +178,9 @@ class CoherentWebViewBridge(
         val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(text)
         val at = head?.range?.last?.plus(1) ?: 0
         val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
-            "<style>$PAGE_CSS</style>" +
-            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>"
+            "<style>$PAGE_CSS${ControllerPage.CSS}</style>" +
+            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>" +
+            "<script>${ControllerPage.JS}</script>"
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
 
@@ -229,7 +230,38 @@ class CoherentWebViewBridge(
 
     enum class WorldPointer { ON, LIFTED, OFF }
 
+    /** What the controller does now: "menu", "character", "bar", "world" or "battle". Main thread, like the rest. */
+    var onPadMode: (String) -> Unit = {}
+    var onPadFocus: (fx: Float, fy: Float) -> Unit = { _, _ -> }
+    var onPadBack: () -> Unit = {}
+    var onPadTick: (strength: Int) -> Unit = {}
+
+    /** A command for `ControllerPage`; `args` as JavaScript. */
+    fun pad(command: String, args: String = "") {
+        if (pageReady) webView.evaluateJavascript("window.__obsPad('$command'${if (args.isEmpty()) "" else ",$args"})", null)
+    }
+
     private inner class JsBridge {
+        @JavascriptInterface
+        fun padMode(mode: String) {
+            webView.post { onPadMode(mode) }
+        }
+
+        @JavascriptInterface
+        fun padFocus(fx: Float, fy: Float) {
+            webView.post { onPadFocus(fx, fy) }
+        }
+
+        @JavascriptInterface
+        fun padBack() {
+            webView.post { onPadBack() }
+        }
+
+        @JavascriptInterface
+        fun padTick(strength: Int) {
+            webView.post { onPadTick(strength) }
+        }
+
         @JavascriptInterface
         fun call(callId: Int, name: String, argsJson: String) {
             onEngineCall(callId, name, argsJson)
@@ -677,11 +709,15 @@ class CoherentWebViewBridge(
                     }
                     return false;
                 }
+                window.__obsIsUi = function(x, y, except) {
+                    return document.elementsFromPoint(x, y).some(function(el) {
+                        return el !== document.body && el !== document.documentElement &&
+                            !(except && el.closest(except)) && isDrawn(el) && !isFaded(el);
+                    });
+                };
                 window.__obsHitTest = function(fx, fy, finger) {
                     var x = fx * window.innerWidth, y = fy * window.innerHeight;
-                    var isUi = document.elementsFromPoint(x, y).some(function(el) {
-                        return el !== document.body && el !== document.documentElement && isDrawn(el) && !isFaded(el);
-                    });
+                    var isUi = window.__obsIsUi(x, y);
                     if (!isUi && finger) isUi = !!buttonNear(x, y, 6);
                     if (!isUi) hover(null, x, y); // a touch on the map closes a menu's tooltip
                     return isUi;

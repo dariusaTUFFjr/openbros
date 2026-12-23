@@ -522,9 +522,144 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
 
 }  // namespace
 
+// A map of hexagons with a flat top, 100 wide and 60 high, whose columns are 75 apart.
+std::optional<obs::recomp::shim::PadTile> hex_at(obs::recomp::shim::PadPoint p) {
+    std::optional<obs::recomp::shim::PadTile> best;
+    float nearest = 1e9f;
+    const int near_column = static_cast<int>(std::lround(p.x / 75.0f));
+    for (int c = near_column - 1; c <= near_column + 1; ++c) {
+        const float shift = (c & 1) != 0 ? 30.0f : 0.0f;
+        const int r = static_cast<int>(std::lround((p.y - shift) / 60.0f));
+        const float dx = std::fabs(p.x - static_cast<float>(c) * 75.0f);
+        const float dy = std::fabs(p.y - shift - static_cast<float>(r) * 60.0f);
+        const float d = std::max(dy, 0.6f * dx + 0.5f * dy);  // its flat and its slanted sides
+        if (d < nearest) {
+            nearest = d;
+            best = obs::recomp::shim::PadTile{c, r};
+        }
+    }
+    if (best->column < 0 || best->column >= 40 || best->row < 0 || best->row >= 40) return std::nullopt;
+    return best;
+}
+
+void test_pad_cursor() {
+    using namespace obs::recomp::shim;
+    // The camera of 0x52c180, also with an odd height.
+    PadCamera camera{1500.0f, 1200.0f, 0.5f, 2090, 937};
+    const PadPoint there = camera.to_screen(camera.to_world({321.0f, 654.0f}));
+    CHECK(std::fabs(there.x - 321.0f) < 0.01f && std::fabs(there.y - 654.0f) < 0.01f);
+
+    // Its search finds the middle of a tile from anywhere on it.
+    for (const PadPoint d : {PadPoint{0.0f, 0.0f}, PadPoint{40.0f, 3.0f}, PadPoint{-20.0f, 25.0f}, PadPoint{10.0f, -28.0f}}) {
+        const auto shape = pad_tile_shape(hex_at, {1500.0f + d.x, 1200.0f + d.y});
+        CHECK(shape && std::fabs(shape->middle.x - 1500.0f) < 1.0f && std::fabs(shape->middle.y - 1200.0f) < 1.0f);
+        CHECK(std::fabs(shape->half_width - 50.0f) < 1.0f && std::fabs(shape->half_height - 30.0f) < 1.0f);
+    }
+    CHECK(!pad_tile_shape(hex_at, {-500.0f, 0.0f}));
+
+    // A stick near its middle does nothing; pushed to a corner it is no faster than to a side.
+    CHECK(PadCursor::shape_stick(0.1f, -0.1f).x == 0.0f && PadCursor::shape_stick(0.0f, 0.0f).y == 0.0f);
+    CHECK(PadCursor::shape_stick(0.4f, 0.0f).x < 0.25f && PadCursor::shape_stick(1.0f, 0.0f).x == 1.0f);
+    const PadPoint corner = PadCursor::shape_stick(1.0f, 1.0f);
+    CHECK(std::hypot(corner.x, corner.y) < 1.001f);
+
+    const auto advance = [&camera](PadCursor& pad, int frames, float lx, float ly, float rx, float ry, bool snap) {
+        PadCursor::Frame f{};
+        for (int i = 0; i < frames; ++i) {
+            pad.sticks(lx, ly, rx, ry, 1.0f / 60.0f, snap);
+            f = pad.frame(camera, hex_at);
+            camera.x += f.camera.x;
+            camera.y += f.camera.y;
+        }
+        return f;
+    };
+    const auto tile_under = [&camera](const PadCursor::Frame& f) { return hex_at(camera.to_world(f.pointer)).value(); };
+
+    PadCursor pad;
+    CHECK(!pad.frame(camera, hex_at).active);  // no controller was used yet
+
+    // Held still in a battle, the cursor rests on its tile and steps go to the neighbours.
+    PadCursor::Frame f = advance(pad, 20, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    CHECK(f.active && tile_under(f) == (PadTile{20, 20}));
+    pad.step(0, -1);
+    f = advance(pad, 60, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    CHECK(tile_under(f) == (PadTile{20, 21}));
+    pad.step(0, 1);
+    f = advance(pad, 60, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    CHECK(tile_under(f) == (PadTile{20, 20}));
+    // Eight steps to the right stay on the row, and the camera follows.
+    const float before = camera.x;
+    for (int i = 1; i <= 8; ++i) {
+        pad.step(1, 0);
+        f = advance(pad, 60, 0.0f, 0.0f, 0.0f, 0.0f, true);
+        CHECK(tile_under(f).column == 20 + i && std::abs(tile_under(f).row - 20) <= 1);
+    }
+    CHECK(tile_under(f).row == 20 && camera.x > before + 50.0f);
+    CHECK(f.pointer.x <= 2090.0f * 0.8f + 2.0f);
+    // At the end of the map a step stays where it is.
+    for (int i = 0; i < 40; ++i) {
+        pad.step(1, 0);
+        f = advance(pad, 30, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    }
+    CHECK(tile_under(f).column == 39);
+
+    // The game shows the next man, far away: the cursor comes along.
+    camera = {600.0f, 600.0f, 0.5f, 2090, 936};
+    f = advance(pad, 30, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    CHECK(tile_under(f) == (PadTile{8, 10}));
+
+    // The stick moves freely, over time and not per event, and rests on a tile once it is let go.
+    camera = {1500.0f, 1200.0f, 0.5f, 2090, 936};
+    pad.center();
+    f = advance(pad, 20, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    const float from = f.pointer.x;
+    f = advance(pad, 12, 0.5f, 0.0f, 0.0f, 0.0f, true);
+    CHECK(f.pointer.x > from + 20.0f && f.camera.x == 0.0f);
+    f = advance(pad, 20, 0.0f, 0.0f, 0.0f, 0.0f, true);
+    const auto rest = pad_tile_shape(hex_at, camera.to_world(f.pointer));
+    CHECK(rest && std::fabs(rest->middle.x - camera.to_world(f.pointer).x) < 1.0f);
+
+    // On the world map it stays where it was let go. At the edge the map moves instead, to the right.
+    f = advance(pad, 240, 1.0f, 0.0f, 0.0f, 0.0f, false);
+    CHECK(f.pointer.x < 2090.0f && f.camera.x > 0.0f && f.camera.y == 0.0f);
+    f = advance(pad, 30, 0.0f, 0.0f, 0.0f, 0.0f, false);
+    CHECK(f.camera.x == 0.0f);
+    // The right stick moves the map and not the cursor; pushed up, the camera goes up in the world.
+    const PadPoint still = f.pointer;
+    f = advance(pad, 10, 0.0f, 0.0f, 0.0f, -1.0f, false);
+    CHECK(f.camera.y > 0.0f && std::fabs(f.pointer.x - still.x) < 1.0f && std::fabs(f.pointer.y - still.y) < 1.0f);
+
+    // Without sticks, without the pad, or with a camera that is not ready, nothing moves.
+    pad.leave();
+    CHECK(!pad.frame(camera, hex_at).active);
+    pad.sticks(1.0f, 0.0f, 0.0f, 0.0f, 0.016f, true);
+    CHECK(!pad.frame(PadCamera{}, hex_at).active);
+
+    // A press is a move, a press and a release, at the cursor.
+    InputHub hub;
+    hub.push_pad_move(300, 200);
+    hub.push_pad_move(310, 210);  // instead of the one that the game did not take
+    CHECK(hub.pending_count() == 1U);
+    hub.push_pad_click(1);
+    Win32Msg m{};
+    CHECK(hub.peek_message(m, true) && m.message == wm::kMouseMove && m.pt_x == 310 && m.pt_y == 210);
+    bool pressed = false;
+    bool released = false;
+    for (int i = 0; i < 6; ++i) {
+        (void)hub.begin_frame();
+        while (hub.peek_message(m, true)) {
+            CHECK(m.pt_x == 310 && m.pt_y == 210);
+            if (m.message == wm::kRButtonDown) pressed = true;
+            if (m.message == wm::kRButtonUp) released = pressed;
+        }
+    }
+    CHECK(pressed && released);
+}
+
 int main() {
     test_wav_mixer_haptics_and_irrklang();
     test_input_hub_hex_gestures_and_unicode_labels();
+    test_pad_cursor();
     if (g_failures != 0) {
         std::fprintf(stderr, "m5_audio_input_test: %d failure(s)\n", g_failures);
         return 1;

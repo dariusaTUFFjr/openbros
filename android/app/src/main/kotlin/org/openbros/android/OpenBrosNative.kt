@@ -132,6 +132,25 @@ object OpenBrosNative {
     @JvmStatic
     external fun nativeOnMouseWheel(delta: Int, physX: Float, physY: Float)
 
+    /**
+     * The controller's sticks (-1 to 1, y down) for one frame of the screen, on the map. Returns where its
+     * cursor is, in millionths of the picture: x in the upper half, y in the lower.
+     */
+    @JvmStatic
+    external fun nativePadFrame(leftX: Float, leftY: Float, rightX: Float, rightY: Float, seconds: Float, battle: Boolean): Long
+
+    @JvmStatic
+    external fun nativePadStep(dx: Int, dy: Int)
+
+    @JvmStatic
+    external fun nativePadCenter()
+
+    @JvmStatic
+    external fun nativePadClick(button: Int)
+
+    @JvmStatic
+    external fun nativePadLeave()
+
     @JvmStatic
     external fun nativeSetHiddenMods(hiddenPaths: Array<String>)
 

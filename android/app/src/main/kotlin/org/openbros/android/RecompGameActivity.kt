@@ -32,14 +32,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import org.openbros.android.launcher.BBModManager
-import org.openbros.android.launcher.GamepadBindings
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
+import org.openbros.android.launcher.ui.LauncherGamepadKeys
 import org.openbros.recomp.CoherentWebViewBridge
 import org.openbros.recomp.CoherentWebViewBridge.WorldPointer
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -52,8 +51,8 @@ import kotlin.math.roundToInt
  *  2. Middle layer: Transparent hardware-accelerated `WebView` powered by `CoherentWebViewBridge`
  *     streaming `coui://` assets straight out of `data_001.dat..data_010.dat` and enabled mods,
  *     bridging `window.engine.call` / `trigger` bidirectionally with the guest Squirrel VM.
- *  3. Top layer: Compose container for the quick options (gamepad Start or F11). The game is played
- *     with touch alone: tap, drag, pinch, hold for a tooltip, two fingers for a right click.
+ *  3. Top layer: Compose container for the quick options (F11, or View held on a controller). The game is
+ *     played with touch alone, or with a controller ([GameController]), or with mouse and keyboard.
  */
 class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBrosNative.NativeCallback {
 
@@ -63,7 +62,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private lateinit var coherentBridge: CoherentWebViewBridge
     private lateinit var overlayContainer: FrameLayout
     private lateinit var inputRouter: GameInputRouter
-    private lateinit var padCursor: View
+    private lateinit var composeHud: ComposeView
+    private lateinit var controller: GameController
 
     private var requestedFpsCap: Int = 60
     private var activeProfile: String = "Vanilla"
@@ -72,17 +72,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var nativeSession: Int = 0
     private var ironmanBackup: Boolean = true
 
-    // A gamepad button that went down over the page must also come up there.
-    private val padButtonOnPage = HashMap<Int, Boolean>()
-    private var wheelTriggerHeld = false
-
     private var textFieldY = 0f // of the page's height
     private var keyboardHeight = 0
 
     private val deadKeyAccumulator = NativeKeyboardMapper.DeadKeyAccumulator()
-    private val gamepadBindings = GamepadBindings()
-    private var virtualCursorX: Float = 960f
-    private var virtualCursorY: Float = 540f
 
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
@@ -134,7 +127,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         onBackPressedDispatcher.addCallback(this) {
             when {
                 stopReason != null -> finish()
-                showQuickOptions -> showQuickOptions = false
+                showQuickOptions -> toggleQuickOptions()
                 // Escape closes a dialog of the game or opens its own menu.
                 nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
                 else -> showQuickOptions = true // still loading: the way out
@@ -183,10 +176,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             webView = coherentWebView,
             bridge = coherentBridge,
             toGame = ::sendPointerToGame,
-            onCursorMoved = { x, y ->
-                virtualCursorX = x
-                virtualCursorY = y
-                padCursor.visibility = View.GONE
+            onCursorMoved = { _, _ ->
+                controller.leave()
             },
             onPointerOverPage = { x, y ->
                 coherentBridge.setWorldPointer(WorldPointer.OFF)
@@ -201,19 +192,26 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             )
         )
 
-        val cursorSize = (12 * resources.displayMetrics.density).toInt()
-        padCursor = View(this).apply {
+        val cursorSize = (18 * resources.displayMetrics.density).toInt()
+        val padCursor = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(200, 212, 168, 83))
-                setStroke(3, Color.argb(230, 20, 17, 14))
+                setColor(Color.argb(70, 240, 185, 78))
+                setStroke((2.5f * resources.displayMetrics.density).roundToInt(), Color.rgb(240, 185, 78))
             }
             visibility = View.GONE
         }
         rootContainer.addView(padCursor, FrameLayout.LayoutParams(cursorSize, cursorSize))
+        controller = GameController(
+            context = this,
+            bridge = coherentBridge,
+            cursor = padCursor,
+            openQuickOptions = { if (!showQuickOptions) toggleQuickOptions() },
+            screen = { currentSurfaceWidth to currentSurfaceHeight },
+        )
 
         overlayContainer = FrameLayout(this)
-        val composeHud = ComposeView(this).apply {
+        composeHud = ComposeView(this).apply {
             setContent {
                 if (loading && stopReason == null) GameLoadingOverlay()
                 stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
@@ -221,7 +219,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     QuickOptionsOverlay(
                         state = quickOptionsState,
                         onUpdate = ::applyQuickOptions,
-                        onDismiss = { showQuickOptions = false },
+                        onDismiss = { if (showQuickOptions) toggleQuickOptions() },
                         onExitToLauncher = { finish() }
                     )
                 }
@@ -309,6 +307,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun onPause() {
         super.onPause()
+        if (::controller.isInitialized) controller.leave() // what is held now is let go somewhere else
         QuickOptionsStore.save(filesDir, quickOptionsState)
         if (OpenBrosNative.loaded) OpenBrosNative.nativeSetAudioPaused(true)
     }
@@ -335,6 +334,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             // The next run starts in a fresh process, unless its screen is here already.
             if (screensLeft == 0 && openScreens.get() == 0) Process.killProcess(Process.myPid())
         }.start()
+        if (::controller.isInitialized) controller.close()
         if (::coherentWebView.isInitialized) {
             rootContainer.removeView(coherentWebView)
             coherentWebView.destroy()
@@ -361,6 +361,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         if (!quickOptionsState.hapticsEnabled || durationMs <= 0 || amplitude <= 0) return
         val scaledAmp = (amplitude * (quickOptionsState.hapticsStrength / 100f)).toInt().coerceIn(1, 255)
         val dur = durationMs.coerceIn(10, 120).toLong()
+        if (controller.rumble(dur.toInt(), scaledAmp)) return
         runCatching {
             val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 getSystemService(VibratorManager::class.java)?.defaultVibrator
@@ -402,12 +403,16 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         val up = event.action == KeyEvent.ACTION_UP
-        if (down && (event.keyCode == KeyEvent.KEYCODE_BUTTON_START ||
-                NativeKeyboardMapper.isLauncherQuickMenuShortcut(
-                    event.keyCode, event.isShiftPressed, event.isCtrlPressed, event.isAltPressed
-                ))) {
-            showQuickOptions = !showQuickOptions
+        if (down && NativeKeyboardMapper.isLauncherQuickMenuShortcut(
+                event.keyCode, event.isShiftPressed, event.isCtrlPressed, event.isAltPressed
+            )) {
+            toggleQuickOptions()
             return true
+        }
+        if (controller.isFrom(event)) {
+            if (ownWindowOpen) return controlOwnWindow(event) || super.dispatchKeyEvent(event)
+            val typing = coherentBridge.textFieldFocused && !event.isGamepadKey // on Android's keyboard
+            if (!typing && OpenBrosNative.loaded && (down || up)) return controller.onKey(event)
         }
         // Typing into a text field of the game's HTML UI, for example a company name.
         if (coherentBridge.textFieldFocused && !KeyEvent.isGamepadButton(event.keyCode)) {
@@ -415,7 +420,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             return super.dispatchKeyEvent(event)
         }
         if (OpenBrosNative.loaded && (down || up)) {
-            if (handleGamepadButton(event.keyCode, down)) return true
             val vk = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
             if (vk != 0) {
                 OpenBrosNative.nativeOnKeyEvent(vk, down)
@@ -430,97 +434,42 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         return super.dispatchKeyEvent(event)
     }
 
-    private fun handleGamepadButton(keyCode: Int, down: Boolean): Boolean {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_BUTTON_A -> {
-                padClick(0, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_B -> {
-                padClick(1, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_X -> {
-                OpenBrosNative.nativeOnKeyEvent(0x0D /*VK_RETURN*/, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_Y -> {
-                OpenBrosNative.nativeOnKeyEvent(0x20 /*VK_SPACE*/, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_L1 -> {
-                OpenBrosNative.nativeOnKeyEvent(0x31 /*1*/, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_R1 -> {
-                OpenBrosNative.nativeOnKeyEvent(0x32 /*2*/, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_THUMBL -> {
-                OpenBrosNative.nativeOnKeyEvent(0x43 /*C*/, down); true
-            }
-            KeyEvent.KEYCODE_BUTTON_SELECT -> {
-                OpenBrosNative.nativeOnKeyEvent(0x1B /*VK_ESCAPE*/, down); true
-            }
-            else -> false
-        }
-    }
-
-    /** Presses a mouse button at the gamepad cursor, on the HTML UI or in the game world. */
-    private fun padClick(button: Int, down: Boolean) {
-        val x = virtualCursorX
-        val y = virtualCursorY
-        val fx = x / currentSurfaceWidth
-        val fy = y / currentSurfaceHeight
-        fun send(onPage: Boolean) {
-            if (onPage) coherentBridge.pointer(if (down) "down" else "up", fx, fy, if (button == 1) 2 else 0)
-            else OpenBrosNative.nativeOnMouseButton(button, down, x, y)
-        }
-        // The page answers in order, so the press is always decided before its release.
-        coherentBridge.hitTestUi(fx, fy) { hit ->
-            if (down) {
-                if (padButtonOnPage.containsKey(button)) return@hitTestUi // key repeat
-                padButtonOnPage[button] = hit
-                send(hit)
-            } else {
-                padButtonOnPage.remove(button)?.let { send(it) }
-            }
-        }
-    }
-
     // Before the page sees it: a focused page would scroll with the stick.
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (OpenBrosNative.loaded &&
-            (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
-            event.actionMasked == MotionEvent.ACTION_MOVE
-        ) {
-            val rawX = event.getAxisValue(MotionEvent.AXIS_X)
-            val rawY = event.getAxisValue(MotionEvent.AXIS_Y)
-            if (abs(rawX) > 0.14f || abs(rawY) > 0.14f) {
-                val speed = 18f * gamepadBindings.cursorSpeed
-                virtualCursorX = (virtualCursorX + rawX * speed).coerceIn(0f, currentSurfaceWidth.toFloat())
-                virtualCursorY = (virtualCursorY + rawY * speed).coerceIn(0f, currentSurfaceHeight.toFloat())
-                coherentBridge.setWorldPointer(WorldPointer.ON)
-                OpenBrosNative.nativeOnMouseMove(virtualCursorX, virtualCursorY)
-                coherentBridge.pointer(
-                    "move", virtualCursorX / currentSurfaceWidth, virtualCursorY / currentSurfaceHeight, 0
-                )
-                padCursor.translationX = virtualCursorX - padCursor.width / 2f
-                padCursor.translationY = virtualCursorY - padCursor.height / 2f
-                padCursor.visibility = View.VISIBLE
-            }
-            val rt = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
-            val lt = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
-            val notch = if (rt > 0.55f) 1 else if (lt > 0.55f) -1 else 0
-            if (notch != 0 && !wheelTriggerHeld) { // one step per pull
-                val x = virtualCursorX
-                val y = virtualCursorY
-                val fx = x / currentSurfaceWidth
-                val fy = y / currentSurfaceHeight
-                coherentBridge.hitTestUi(fx, fy) { hit ->
-                    if (hit) coherentBridge.pointer("wheel", fx, fy, notch)
-                    else OpenBrosNative.nativeOnMouseWheel(notch * 120, x, y)
-                }
-            }
-            wheelTriggerHeld = notch != 0
+        // Unhandled, Android turns the D-pad and the stick into arrow keys: for our own windows and the keyboard.
+        if (OpenBrosNative.loaded && !ownWindowOpen && !coherentBridge.textFieldFocused && controller.onMotion(event)) {
             return true
         }
         return super.dispatchGenericMotionEvent(event)
     }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (::controller.isInitialized) controller.leave()
+        return super.dispatchTouchEvent(event)
+    }
+
+    private val ownWindowOpen get() = showQuickOptions || stopReason != null
+
+    private fun toggleQuickOptions() {
+        showQuickOptions = !showQuickOptions
+        if (showQuickOptions) {
+            controller.leave()
+            composeHud.requestFocus()
+        } else {
+            coherentWebView.requestFocus()
+        }
+    }
+
+    /** A controller's button in one of our own windows, as the launcher has it. */
+    private fun controlOwnWindow(event: KeyEvent): Boolean {
+        composeHud.requestFocus()
+        val key = LauncherGamepadKeys.translate(event) ?: return event.isGamepadKey && super.dispatchKeyEvent(event)
+        if (key.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(key)
+        if (event.action == KeyEvent.ACTION_UP) onBackPressedDispatcher.onBackPressed()
+        return true
+    }
+
+    private val KeyEvent.isGamepadKey get() = KeyEvent.isGamepadButton(keyCode)
 
     /** Pointer events that [GameInputRouter] found to be meant for the game world. */
     private fun sendPointerToGame(ev: MotionEvent) {
@@ -563,8 +512,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         if (!OpenBrosNative.loaded) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> {
-                virtualCursorX = ev.x
-                virtualCursorY = ev.y
                 OpenBrosNative.nativeOnMouseMove(ev.x, ev.y)
                 return true
             }
@@ -604,8 +551,6 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         currentSurfaceWidth = width.coerceAtLeast(1)
         currentSurfaceHeight = height.coerceAtLeast(1)
-        virtualCursorX = currentSurfaceWidth * 0.5f
-        virtualCursorY = currentSurfaceHeight * 0.5f
         applySurfaceFrameRate(holder.surface, requestedFpsCap)
         if (!OpenBrosNative.loaded) return
         val installDir = File(filesDir, "bb/install").absolutePath

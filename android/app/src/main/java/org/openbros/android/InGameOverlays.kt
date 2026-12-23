@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +76,7 @@ fun QuickOptionsOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0x88000000))
+            .focusProperties { canFocus = false } // a controller closes it with B
             .clickable(onClick = onDismiss),
     ) {
         Surface(

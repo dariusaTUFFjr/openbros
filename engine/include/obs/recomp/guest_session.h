@@ -12,17 +12,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "obs/audio/android_ogg_decoder.h"
@@ -517,6 +522,74 @@ private:
         rt_->replace(kBeforeCursor, kHook);
     }
 
+    // Moves the controller's cursor and the camera, before the game marks the tile under the pointer in the same
+    // function. The scene at 0x666a54 has the tiles (+0x08), the camera (+0x14) and the map (+0x18), whose object
+    // at +0x10 finds the tile at a point of the world; 0x5182c0 itself uses them like this.
+    static void move_pad_cursor(CpuState& s, Runtime& rt, shim::InputHub& input) {
+        constexpr GuestAddr kScene = 0x00666A54U;
+        constexpr GuestAddr kKeepCameraOnMap = 0x0052C1E0U;
+        // The camera as `PadCamera` has it: its size and its scale in 0x52c180.
+        static constexpr std::uint8_t kSize[3] = {0x8B, 0x43, 0x3C};
+        static constexpr std::uint8_t kScale[5] = {0xF3, 0x0F, 0x59, 0x43, 0x4C};
+        GuestArena& a = rt.arena();
+        static const bool known = std::memcmp(a.guest_ptr(0x0052C18BU), kSize, sizeof(kSize)) == 0 &&
+                                  std::memcmp(a.guest_ptr(0x0052C1B1U), kScale, sizeof(kScale)) == 0;
+        if (!known) return;
+        const auto follow = [&a](GuestAddr p) { return p != 0U && a.is_committed(p, 4U) ? a.read<std::uint32_t>(p) : 0U; };
+        const GuestAddr scene = follow(kScene);
+        if (scene == 0U) return;
+        const GuestAddr tiles = follow(scene + 0x08U);
+        const GuestAddr camera = follow(scene + 0x14U);
+        const GuestAddr map = follow(scene + 0x18U);
+        const GuestAddr layout = map != 0U ? follow(map + 0x10U) : 0U;
+        const GuestAddr methods = follow(layout);
+        const GuestAddr find_tile = methods != 0U ? follow(methods + 0x10U) : 0U;
+        if (tiles == 0U || camera == 0U || find_tile == 0U || !a.is_committed(camera, 0xA0U) ||
+            !a.is_committed(tiles, 0x24U)) {
+            return;
+        }
+
+        const auto number = [&a](GuestAddr p) { return std::bit_cast<float>(a.read<std::uint32_t>(p)); };
+        const shim::PadCamera view{number(camera + 0x08U), number(camera + 0x0CU), number(camera + 0x4CU),
+                                   static_cast<std::int32_t>(a.read<std::uint32_t>(camera + 0x3CU)),
+                                   static_cast<std::int32_t>(a.read<std::uint32_t>(camera + 0x40U))};
+        const GuestAddr found = s.gpr[4] - 32U;  // above the frame that `call_guest` makes
+        const auto call = [&](GuestAddr self, GuestAddr fn, std::initializer_list<std::uint32_t> args) {
+            const std::uint32_t before = std::exchange(s.gpr[1], self);
+            const std::uint32_t result = rt.call_guest(s, fn, args);
+            if (s.unwind_esp == 0U) s.gpr[1] = before;
+            return result;
+        };
+        const auto size = [&](std::uint32_t at) { return static_cast<std::int32_t>(a.read<std::uint32_t>(tiles + at)); };
+        const auto tile_at = [&](shim::PadPoint p) -> std::optional<shim::PadTile> {
+            if (s.unwind_esp != 0U) return std::nullopt;
+            (void)call(layout, find_tile, {found, std::bit_cast<std::uint32_t>(p.x), std::bit_cast<std::uint32_t>(p.y), 1U});
+            if (s.unwind_esp != 0U) return std::nullopt;
+            const shim::PadTile tile{static_cast<std::int32_t>(a.read<std::uint32_t>(found)),
+                                     static_cast<std::int32_t>(a.read<std::uint32_t>(found + 4U))};
+            // As in 0x4c4e70. The rows of the map start half a tile lower with every column.
+            const std::int32_t start = tile.column / std::max(1, size(0x20U));
+            const bool exists = tile.column >= 0 && tile.column < size(0x10U) && tile.row >= -start &&
+                                tile.row < size(0x14U) - start;
+            return exists ? std::optional(tile) : std::nullopt;
+        };
+        const auto frame = input.pad.frame(view, tile_at);
+        if (!frame.active || s.unwind_esp != 0U) return;
+        if (frame.camera.x != 0.0f || frame.camera.y != 0.0f) {
+            // As the game's own 0x52be10 does: both the camera and the place that it is on its way to.
+            const auto add = [&](GuestAddr p, float d) { a.write<std::uint32_t>(p, std::bit_cast<std::uint32_t>(number(p) + d)); };
+            add(camera + 0x08U, frame.camera.x);
+            add(camera + 0x0CU, frame.camera.y);
+            add(camera + 0x10U, frame.camera.x);
+            add(camera + 0x14U, frame.camera.y);
+            a.write<std::uint32_t>(camera + 0x18U, 0U);
+            a.write<std::uint8_t>(camera + 0x74U, 1U);
+            if (a.read<std::uint8_t>(camera + 0x71U) != 0U) (void)call(camera, kKeepCameraOnMap, {});
+        }
+        input.push_pad_move(static_cast<std::int32_t>(std::lround(frame.pointer.x)),
+                            static_cast<std::int32_t>(std::lround(frame.pointer.y)));
+    }
+
     // 0x5182c0 marks the tile under the pointer, unless the pointer is on a menu (`set_pointer_over_menu`). It is
     // told so while a finger moves the map. Only this function: scripts read the same note and would not move it.
     void mark_no_tile_while_dragging(shim::InputHub& input_hub) {
@@ -525,15 +598,20 @@ private:
         static std::atomic<GuestFn> original{nullptr};
         static std::atomic<GuestArena*> arena{nullptr};
         static std::atomic<shim::InputHub*> hub{nullptr};
+        static std::atomic<GuestSession*> session{nullptr};
         static constexpr GuestFn kHook = [](CpuState* s) {
             GuestArena& a = *arena.load(std::memory_order_acquire);
-            const bool drag = hub.load(std::memory_order_acquire)->map_drag();
+            shim::InputHub& input = *hub.load(std::memory_order_acquire);
+            move_pad_cursor(*s, *session.load(std::memory_order_acquire)->rt_, input);
+            if (s->unwind_esp != 0U) return;
+            const bool drag = input.map_drag();
             if (drag) set_pointer_over_menu(a, true);
             original.load(std::memory_order_acquire)(s);
             if (drag) set_pointer_over_menu(a, false);
         };
         arena.store(&arena_, std::memory_order_release);
         hub.store(&input_hub, std::memory_order_release);
+        session.store(this, std::memory_order_release);
         const GuestFn translated = rt_->find(kMarkTile);
         if (translated == nullptr || translated == kHook) return;
         if (std::memcmp(arena_.guest_ptr(kMarkTile + 0x8CU), kCheck, sizeof(kCheck)) != 0) return;
