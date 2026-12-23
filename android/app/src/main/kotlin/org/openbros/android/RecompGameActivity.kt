@@ -40,6 +40,7 @@ import org.openbros.recomp.CoherentWebViewBridge.WorldPointer
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Isolated `:recomp` game host activity (M3–M8 + Full ARM64 Runtime, Compose Overlays & Gamepad).

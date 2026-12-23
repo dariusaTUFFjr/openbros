@@ -250,11 +250,6 @@ class CoherentWebViewBridge(
     }
 
     companion object {
-        // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
-        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
-            ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
-            ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
-
         // The game's controls are laid out for a mouse. `--obs-large` goes from 0, their size on a computer
         // and on a tablet, to 1 on a phone. The skills stand in rows of six, not eight, to have the room.
         private const val LARGE_CONTROLS_CSS = ":root{--obs-large:0}" +
@@ -283,6 +278,11 @@ class CoherentWebViewBridge(
             "html .default-font-small,html .title-font-small,html .text-font-small,html .description-font-small{font-size:calc(1.4rem + .12rem*var(--obs-large))}" +
             "html .default-font-medium,html .title-font-medium,html .text-font-medium,html .description-font-medium{font-size:calc(1.6rem + .12rem*var(--obs-large))}" +
             "html .default-font-normal,html .title-font-normal,html .text-font-normal,html .description-font-normal{font-size:calc(1.8rem + .12rem*var(--obs-large))}"
+
+        // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
+        private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
+            ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
+            ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
 
         /** 1 for a phone, 0 for a tablet, by the height of the screen in dp. */
         fun phoneFactor(heightDp: Float): Float = ((600f - heightDp) / 200f).coerceIn(0f, 1f)
@@ -622,12 +622,25 @@ class CoherentWebViewBridge(
 
                 function end(x, y, click) {
                     clearTimeout(timer);
+                    if (click) pressNow(); else cancelPress();
                     light(null);
                     if (!active) return;
                     active = false;
                     if (scroller) scroller = null;
                     if (pressed) release(click ? pressTarget : document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
+                }
+                // In a list the press waits a moment, as in Android's own lists: the finger may be about to scroll,
+                // and the row under it must not react to that.
+                var waitingPress = null, pressTimer = null;
+                function pressNow() {
+                    var f = waitingPress;
+                    cancelPress();
+                    if (f) f();
+                }
+                function cancelPress() {
+                    clearTimeout(pressTimer);
+                    waitingPress = null;
                 }
                 // The page's checkboxes stop `touchend` on its way up, so it is taken on the way down and
                 // acted on once the page's own handlers, such as the one that drops an item, have run.
@@ -650,6 +663,7 @@ class CoherentWebViewBridge(
                     e.preventDefault();
                     var t = e.touches[0], x = t.clientX, y = t.clientY;
                     if (e.touches.length === 2 && active && !moved) {
+                        pressNow();
                         var el = pressTarget;
                         end(x, y, false);
                         press(el, x, y, 2);
@@ -662,11 +676,17 @@ class CoherentWebViewBridge(
                     button = 0;
                     var target = document.elementFromPoint(x, y);
                     if (!buttonOf(target)) target = buttonNear(x, y, 10) || target;
-                    hover(target, x, y);
-                    fireMouse(target, 'mousemove', x, y, 0);
-                    press(target, x, y, button);
-                    light(buttonOf(target));
-                    if (lit) window.OpenBrosNative.feedback(false);
+                    pressTarget = target;
+                    waitingPress = function() {
+                        hover(target, x, y);
+                        fireMouse(target, 'mousemove', x, y, 0);
+                        press(target, x, y, button);
+                        light(buttonOf(target));
+                        if (lit) window.OpenBrosNative.feedback(false);
+                    };
+                    if (target && target.closest('.aciScrollBar') && !target.closest(DRAGGABLE)) {
+                        pressTimer = setTimeout(pressNow, 100);
+                    } else pressNow();
                     timer = setTimeout(function() {
                         held = true;
                         if (lit) window.OpenBrosNative.feedback(true);
@@ -687,15 +707,19 @@ class CoherentWebViewBridge(
                             scroller = pressTarget.closest('.aciScrollBar'); // every list of the game
                             if (scroller) {
                                 scrollTop = scroller.querySelector('.aciSb_cnt').scrollTop;
-                                release(pressTarget, x, y, button, false);
+                                cancelPress();
+                                if (pressed) release(pressTarget, x, y, button, false);
+                                hover(null, x, y);
                             }
                         }
+                        pressNow();
                     }
                     if (scroller) {
                         light(null);
                         window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
                         return;
                     }
+                    if (waitingPress) return;
                     // On a button the finger keeps it, also where it only touched the edge.
                     var on = !moved || stillOn(x, y), el = on ? pressTarget : document.elementFromPoint(x, y);
                     light(on && !held && pressTarget ? buttonOf(pressTarget) : null);
