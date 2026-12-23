@@ -97,6 +97,15 @@ public:
         return metrics_;
     }
 
+    // Another screen size for a game that keeps its own: only the scale changes.
+    DisplayMetrics fit_screen(std::uint32_t phys_w, std::uint32_t phys_h) noexcept {
+        metrics_.physical_width = std::max<std::uint32_t>(phys_w, 320U);
+        metrics_.physical_height = std::max<std::uint32_t>(phys_h, 240U);
+        metrics_.scale_x = static_cast<float>(metrics_.physical_width) / static_cast<float>(metrics_.logical_width);
+        metrics_.scale_y = static_cast<float>(metrics_.physical_height) / static_cast<float>(metrics_.logical_height);
+        return metrics_;
+    }
+
     [[nodiscard]] const DisplayMetrics& metrics() const noexcept { return metrics_; }
 
     // Maps a guest logical viewport/scissor rect on the default framebuffer (`FBO 0`) to

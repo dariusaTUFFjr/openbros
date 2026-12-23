@@ -2,6 +2,7 @@ package org.openbros.android
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -26,13 +27,23 @@ class GameInputRouter(
 
     private var target = Target.NONE
     private var gesture = 0
+    private var askedAt = 0L
+    // While the page is busy. Can hold several whole gestures: quick taps, none of which may get lost.
     private val waiting = ArrayDeque<MotionEvent>()
     private var hover: MotionEvent? = null
     private var askingHover = false
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) ask(event.x, event.y, event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // An answer that never came, as when the page was replaced, must not hold up every later touch.
+            if (target == Target.ASKING && SystemClock.uptimeMillis() - askedAt > LOST_ANSWER_MS) {
+                waiting.forEach { it.recycle() }
+                waiting.clear()
+                target = Target.NONE
+            }
+            if (target != Target.ASKING) ask(event)
+        }
         route(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (target != Target.ASKING) target = Target.NONE
@@ -77,26 +88,32 @@ class GameInputRouter(
         }
     }
 
-    private fun ask(x: Float, y: Float, finger: Boolean) {
-        waiting.forEach { it.recycle() }
-        waiting.clear()
+    private fun ask(down: MotionEvent) {
         target = Target.ASKING
+        askedAt = SystemClock.uptimeMillis()
         val asked = ++gesture
-        bridge.hitTestUi(x / width.coerceAtLeast(1), y / height.coerceAtLeast(1), finger) { onPage ->
+        val finger = down.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+        bridge.hitTestUi(down.x / width.coerceAtLeast(1), down.y / height.coerceAtLeast(1), finger) { onPage ->
             if (asked == gesture && target == Target.ASKING) decide(if (onPage) Target.PAGE else Target.GAME)
         }
     }
 
     private fun decide(to: Target) {
         target = to
-        var ended = false
         while (waiting.isNotEmpty()) {
-            val ev = waiting.removeFirst()
-            deliver(ev)
-            ended = ended || ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL
-            ev.recycle()
+            val next = waiting.first()
+            if (target == Target.NONE && next.actionMasked == MotionEvent.ACTION_DOWN) {
+                // Asked only now: the gesture before it may have opened or closed a window.
+                ask(next)
+                if (target == Target.ASKING) return
+            }
+            if (waiting.isEmpty()) return // an answer that came at once has sent the rest
+            waiting.removeFirst()
+            deliver(next)
+            val ended = next.actionMasked == MotionEvent.ACTION_UP || next.actionMasked == MotionEvent.ACTION_CANCEL
+            next.recycle()
+            if (ended) target = Target.NONE
         }
-        if (ended) target = Target.NONE
     }
 
     private fun route(event: MotionEvent) {
@@ -124,5 +141,9 @@ class GameInputRouter(
         }
         if (touch) webView.dispatchTouchEvent(copy) else webView.dispatchGenericMotionEvent(copy)
         copy.recycle()
+    }
+
+    private companion object {
+        const val LOST_ANSWER_MS = 3000L
     }
 }

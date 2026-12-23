@@ -461,6 +461,39 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
             }
         }
         CHECK(wheel == 1 && h.pending_count() == 0U);
+        // A drag that ends as soon as it began must not press and release at one place: that is a click. One
+        // that comes back to where it began does not need the extra way.
+        for (const bool far : {false, true}) {
+            h.on_touch_down(0, 100.0f, 100.0f, 500U);
+            h.on_touch_move(0, 112.0f, 100.0f, 600U);
+            if (far) {
+                h.on_touch_move(0, 160.0f, 100.0f, 610U);
+                h.on_touch_move(0, 112.0f, 100.0f, 620U);
+            }
+            h.on_touch_up(0, 112.0f, 100.0f, 630U);
+            std::int32_t down_x = -1, up_x = -1;
+            for (int frame = 0; frame < 12; ++frame) {
+                (void)h.begin_frame();
+                while (h.peek_message(m, true)) {
+                    if (m.message == obs::recomp::shim::wm::kLButtonDown) down_x = m.pt_x;
+                    if (m.message == obs::recomp::shim::wm::kLButtonUp) up_x = m.pt_x;
+                }
+            }
+            CHECK(down_x == 112 && up_x == (far ? 112 : 124) && h.pending_count() == 0U);
+        }
+        // How far a finger may slip and still tap depends on the screen.
+        h.set_drag_threshold(19.0f);
+        h.on_touch_down(0, 100.0f, 100.0f, 700U);
+        h.on_touch_move(0, 115.0f, 100.0f, 780U);
+        h.on_touch_up(0, 115.0f, 100.0f, 790U);
+        int clicks = 0;
+        for (int frame = 0; frame < 12; ++frame) {
+            (void)h.begin_frame();
+            while (h.peek_message(m, true)) clicks += m.message == obs::recomp::shim::wm::kLButtonDown && !m.map_drag ? 1 : 0;
+        }
+        CHECK(clicks == 1);
+        h.set_drag_threshold(0.0f);  // not known: stays as it is
+        CHECK(h.hex_config().drag_threshold_px == 19.0f);
         h.push_char(0x1F43AU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xD83DU);
         CHECK(h.peek_message(m, true) && m.wparam == 0xDC3AU);

@@ -211,9 +211,8 @@ public:
         wcfg.display_height = gles.metrics().logical_height;
         wcfg.main_image_base = pes_[0].base;
 
-        (void)obs::platform::update_saved_resolution(
-            std::filesystem::path(cfg.user_docs_dir) / "Battle Brothers" / "config.cfg",
-            wcfg.display_width, wcfg.display_height);
+        config_file_ = std::filesystem::path(cfg.user_docs_dir) / "Battle Brothers" / "config.cfg";
+        (void)obs::platform::update_saved_resolution(config_file_, wcfg.display_width, wcfg.display_height);
 
         win32_ = std::make_unique<shim::Win32Shim>(*rt_, *heap_, *proc_, wcfg);
         win32_->input_hub = &input_hub;
@@ -446,10 +445,11 @@ public:
     // Ends the session from any thread, after `prepare` has returned. The first reason is reported.
     void request_stop(const std::string& reason = "Stopped by host") { trigger_stop(reason); }
 
-    // Game thread: the drawable size changed. Updates what the game sees and tells its window.
-    void apply_resize(std::uint32_t logical_w, std::uint32_t logical_h, shim::InputHub& input) {
+    // After `prepare` and before `run`: the window changed its size meanwhile. The game reads the size while it
+    // starts and never again, so this must not be called later.
+    void set_start_size(std::uint32_t logical_w, std::uint32_t logical_h) {
         if (win32_) win32_->set_logical_display(logical_w, logical_h);
-        input.push_resize(logical_w, logical_h);
+        (void)obs::platform::update_saved_resolution(config_file_, logical_w, logical_h);
     }
 
     bool read_coui_asset(std::string_view virtual_path, std::vector<std::uint8_t>& out) const {
@@ -699,6 +699,7 @@ private:
     std::atomic<std::size_t> presented_frames_{0U};
     std::mutex stop_mu_;
     std::string stop_reason_;
+    std::filesystem::path config_file_;
 };
 
 }  // namespace obs::recomp

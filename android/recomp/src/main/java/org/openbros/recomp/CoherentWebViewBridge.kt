@@ -424,7 +424,39 @@ class CoherentWebViewBridge(
     function rem() { return parseFloat(getComputedStyle(document.documentElement).fontSize) || 10; }
     function pictured(s) { return s.content !== 'none' && s.backgroundImage !== 'none'; }
     function near(a, b) { return Math.abs(a - b) < 1; }
-    function set(e, name, value) { e.style.setProperty(name, value, 'important'); }
+
+    // What was changed for each window, so that a window whose content changes is measured as the page made it.
+    var changes = new Map();
+    function change(w, e, name, value) {
+        var list = changes.get(w);
+        if (!list) changes.set(w, list = []);
+        if (list.some(function (c) { return c.e === e && c.name === name; })) return;
+        var c = { e: e, name: name, was: e.style.getPropertyValue(name), priority: e.style.getPropertyPriority(name) };
+        e.style.setProperty(name, value, 'important');
+        c.mine = e.style.getPropertyValue(name);
+        list.push(c);
+    }
+    function undo(w) {
+        (changes.get(w) || []).forEach(function (c) {
+            if (c.e.style.getPropertyValue(c.name) !== c.mine || !c.e.style.getPropertyPriority(c.name)) return; // the page's own since
+            if (c.was) c.e.style.setProperty(c.name, c.was, c.priority); else c.e.style.removeProperty(c.name);
+        });
+        changes.delete(w);
+    }
+
+    // Whether the page's edge cuts off something in this box. Else it is a background that reaches beyond the page.
+    function cutsContent(box) {
+        var W = innerWidth, H = innerHeight, all = box.getElementsByTagName('*');
+        for (var i = 0; i < all.length && i < 3000; ++i) {
+            var e = all[i];
+            if (!/^(IMG|INPUT|BUTTON|TEXTAREA|SELECT)$/.test(e.tagName) &&
+                ![].some.call(e.childNodes, function (n) { return n.nodeType === 3 && /\S/.test(n.nodeValue); })) continue;
+            var b = e.getBoundingClientRect();
+            if (!b.width || !b.height || b.left >= -1 && b.top >= -1 && b.right <= W + 1 && b.bottom <= H + 1) continue;
+            if (!e.closest('.aciSb_cnt,.jspContainer,.scroll-container,.jspPane')) return true;
+        }
+        return false;
+    }
 
     function windows() {
         var W = innerWidth, H = innerHeight, found = [];
@@ -436,7 +468,7 @@ class CoherentWebViewBridge(
                     s = getComputedStyle(c);
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
                     var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
-                        b.width < W + 3 && b.height < H + 3;
+                        (b.width < W + 3 && b.height < H + 3 || !cutsContent(c));
                     if (!fills && (pictured(s) || pictured(getComputedStyle(c, '::before')))) { found.push(c); continue; }
                 }
                 if (depth < 9 && (b.width || b.height || c.firstElementChild) && c.offsetWidth + c.offsetHeight + c.childElementCount) walk(c, depth + 1);
@@ -445,24 +477,29 @@ class CoherentWebViewBridge(
         return found;
     }
 
-    // Larger than the page, or a little beside its middle.
+    // Larger than the page, partly outside it, or a little beside its middle.
     function place(w, r) {
-        var mine = w.getAttribute('data-obs-fit') === 'placed';
-        if (mine) w.style.removeProperty('transform'); // it has moved since, or its content has changed
-        else if (getComputedStyle(w).transform !== 'none' || w.closest('.character-screen')) return;
+        if (getComputedStyle(w).transform !== 'none' || w.closest('.character-screen')) return;
         var W = innerWidth, H = innerHeight, b = w.getBoundingClientRect(), rim = 0.7 * r;
         if (b.height < H * 0.4) return; // a small box may well belong at the side
+        var midX = b.left + b.width / 2, midY = b.top + b.height / 2;
+        if (midX < 0 || midX > W || midY < 0 || midY > H) return; // most of it is outside: put away there
         var k = Math.min(1, (W - 2 * rim) / b.width, (H - 2 * rim) / b.height);
-        function shift(start, end, size, page) {
-            var before = start, after = page - end, off = (after - before) / 2;
-            var cut = before < -1 || after < -1;
-            return k < 1 || cut || Math.abs(off) <= 2 * r && Math.abs(off) > 0.25 * r && size > page * 0.6 ? off : 0;
+        if (k > 0.995) k = 1;
+        function shift(start, size, page) {
+            var middle = start + size / 2, half = size * k / 2, off = page / 2 - middle;
+            var before = middle - half, after = page - middle - half;
+            if (size > page * 0.6) {
+                var cut = start < -1 || start + size > page + 1;
+                return cut || Math.abs(off) <= 2 * r && Math.abs(off) > 0.25 * r ? off : 0;
+            }
+            if (Math.min(before, after) >= -1) return 0;
+            return before < after ? rim - before : after - rim; // at the side, so it stays there
         }
-        var x = shift(b.left, b.right, b.width, W), y = shift(b.top, b.bottom, b.height, H);
-        if (k > 0.995 && !x && !y) return;
-        set(w, 'transform-origin', '50% 50%');
-        set(w, 'transform', 'translate(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px) scale(' + k.toFixed(4) + ')');
-        w.setAttribute('data-obs-fit', 'placed');
+        var x = shift(b.left, b.width, W), y = shift(b.top, b.height, H);
+        if (k === 1 && !x && !y) return;
+        change(w, w, 'transform-origin', '50% 50%');
+        change(w, w, 'transform', 'translate(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px) scale(' + k.toFixed(4) + ')');
     }
 
     // The game's lists scroll up and down. A row that is slightly too wide gave them a second bar.
@@ -471,9 +508,8 @@ class CoherentWebViewBridge(
             var room = c.parentNode.clientWidth, over = c.scrollWidth - room;
             if (!room || over < 1 || over > room * 0.15) return;
             [].forEach.call(c.children, function (e) {
-                if (e.offsetLeft + e.offsetWidth > room) { set(e, 'max-width', '100%'); set(e, 'box-sizing', 'border-box'); }
+                if (e.offsetLeft + e.offsetWidth > room) { change(w, e, 'max-width', '100%'); change(w, e, 'box-sizing', 'border-box'); }
             });
-            c.setAttribute('data-obs-fit', 'narrowed');
         });
     }
 
@@ -518,11 +554,8 @@ class CoherentWebViewBridge(
             }
         }
         jobs.forEach(function (j) {
-            var done = j[0].getAttribute('data-obs-fit') || '';
-            if (done.indexOf(j[1]) >= 0) return;
-            set(j[0], j[1], j[2]);
-            if (j[1] !== 'font-size') set(j[0], 'box-sizing', 'border-box');
-            j[0].setAttribute('data-obs-fit', (done + ' ' + j[1]).trim());
+            change(w, j[0], j[1], j[2]);
+            if (j[1] !== 'font-size') change(w, j[0], 'box-sizing', 'border-box');
         });
     }
 
@@ -530,9 +563,17 @@ class CoherentWebViewBridge(
         timer = 0;
         if (!document.body) return;
         var started = performance.now(), r = rem(), again = false;
-        windows().forEach(function (w) {
+        var found = windows();
+        changes.forEach(function (list, w) {
+            if (!w.isConnected) changes.delete(w);
+            else if (found.indexOf(w) < 0) {
+                var b = w.getBoundingClientRect(); // it has become a small box, or fills the page now
+                if (b.width && +getComputedStyle(w).opacity >= 0.95) { undo(w); seen.delete(w); }
+            }
+        });
+        found.forEach(function (w) {
             var b = w.getBoundingClientRect(), at = [b.left, b.top, b.width, b.height], old = seen.get(w);
-            var size = w.getElementsByTagName('*').length + ':' + w.textContent.length;
+            var size = w.getElementsByTagName('*').length + ':' + w.textContent;
             if (!old || !old.at.every(function (v, i) { return near(v, at[i]); })) { // still moving
                 seen.set(w, { at: at, size: '' });
                 again = true;
@@ -540,6 +581,7 @@ class CoherentWebViewBridge(
             }
             if (old.size === size) return;
             old.size = size;
+            undo(w);
             place(w, r);
             lists(w);
             texts(w, r);
@@ -798,6 +840,19 @@ class CoherentWebViewBridge(
                         } else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
                     }
                 }
+                // The browser moves a slider itself only for touches that nobody else takes.
+                var slider = null, sliderValue = '';
+                function slide(x) {
+                    var box = slider.getBoundingClientRect(), thumb = Math.min(16, box.width / 2);
+                    var part = Math.min(1, Math.max(0, (x - box.left - thumb / 2) / (box.width - thumb)));
+                    var low = Number(slider.min || 0), high = Number(slider.max || 100), before = slider.value;
+                    slider.value = low + part * (high - low); // rounded to the slider's step
+                    if (slider.value !== before) slider.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                function endSlide() {
+                    if (slider && slider.value !== sliderValue) slider.dispatchEvent(new Event('change', { bubbles: true }));
+                    slider = null;
+                }
                 function release(el, x, y, button, click) {
                     pressed = false;
                     fireMouse(el || pressTarget, 'mouseup', x, y, button);
@@ -843,6 +898,7 @@ class CoherentWebViewBridge(
                     if (!active) return;
                     active = false;
                     if (scroller) scroller = null;
+                    endSlide();
                     if (pressed) release(click ? pressTarget : document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
                 }
@@ -897,6 +953,11 @@ class CoherentWebViewBridge(
                         hover(target, x, y);
                         fireMouse(target, 'mousemove', x, y, 0);
                         press(target, x, y, button);
+                        if (target && target.tagName === 'INPUT' && target.type === 'range' && !target.disabled) {
+                            slider = target;
+                            sliderValue = target.value;
+                            slide(x);
+                        }
                         light(buttonOf(target));
                         if (lit) window.OpenBrosNative.feedback(false);
                     };
@@ -944,6 +1005,7 @@ class CoherentWebViewBridge(
                     }
                     if (!moved) e.stopImmediatePropagation();
                     if (waitingPress) return;
+                    if (slider) { if (moved) slide(x); return; }
                     // On a button the finger keeps it, also where it only touched the edge.
                     var on = !moved || stillOn(x, y), el = on ? pressTarget : document.elementFromPoint(x, y);
                     light(on && !held && pressTarget ? buttonOf(pressTarget) : null);

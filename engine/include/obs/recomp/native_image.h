@@ -181,7 +181,12 @@ inline void load_picture(CpuState* s) {
     const GuestAddr outer = std::exchange(t_picture, s->gpr[1]);
     g_load_picture.load(std::memory_order_acquire)(s);
     t_picture = outer;
-    std::memcpy(flags, &before, 4U);
+    // Only the three that were taken away: the upload changes others, which must stay as it left them.
+    constexpr std::uint32_t kTaken = kPremultiply | kFillClear | kFlip;
+    std::uint32_t now = 0U;
+    std::memcpy(&now, flags, 4U);
+    now = (now & ~kTaken) | (before & kTaken);
+    std::memcpy(flags, &now, 4U);
 }
 
 // cdecl: stbi_uc* stbi_load_from_memory(const stbi_uc* buffer, int len, int* x, int* y, int* comp, int req_comp)

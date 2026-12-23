@@ -19,6 +19,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -159,7 +160,11 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 }
             },
             onTextFocus = ::showSoftKeyboard,
-            onReady = { loading = false }
+            onReady = {
+                loading = false
+                // The window may have changed its size while the game started.
+                coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(currentSurfaceWidth, currentSurfaceHeight)
+            }
         )
         coherentBridge.attach()
 
@@ -270,7 +275,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             OpenBrosNative.nativeUpdateRuntimeSettings(
                 next.fpsCap,
                 next.hoverHoldMs,
-                next.masterVolume
+                next.masterVolume,
+                ViewConfiguration.get(this).scaledTouchSlop
             )
         }
     }

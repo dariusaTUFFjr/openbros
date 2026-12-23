@@ -23,7 +23,6 @@ namespace obs::recomp::shim {
 
 // Standard Win32 message IDs consumed by Battle Brothers' SFML/Win32 window loop.
 namespace wm {
-inline constexpr std::uint32_t kSize = 0x0005U;
 inline constexpr std::uint32_t kKeyDown = 0x0100U;
 inline constexpr std::uint32_t kKeyUp = 0x0101U;
 inline constexpr std::uint32_t kChar = 0x0102U;
@@ -53,7 +52,7 @@ struct Win32Msg {
 
 struct HexGestureConfig {
     std::uint32_t hover_hold_ms = 250U;     // 150..700 ms press-and-hold hover tooltip delay
-    float drag_threshold_px = 10.0f;        // Finger travel before transitioning tap -> pan drag
+    float drag_threshold_px = 10.0f;        // Finger travel that makes a tap a drag; the app sets it from the screen's density
     std::uint32_t drag_delay_ms = 60U;      // Time for a second finger to land: a pinch must not start as a drag
     float pinch_step = 1.25f;               // Finger distance ratio per wheel step: the game's own zoom per step
 };
@@ -211,6 +210,12 @@ public:
         return hex_cfg_;
     }
 
+    // In game pixels: how far a finger may slip on this screen and still tap.
+    void set_drag_threshold(float px) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (px > 0.0f) hex_cfg_.drag_threshold_px = std::clamp(px, 4.0f, 80.0f);
+    }
+
     // --- Direct Keyboard & Mouse injection (used by NativeKeyboardMapper / CapturedPointerTracker / Gamepad) ---
     void push_key(std::uint32_t vk, bool down, std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -291,12 +296,6 @@ public:
         queue_.push_back({hwnd_, wm::kMouseWheel, wp, pack_xy(x, y), time_ms, x, y});
     }
 
-    void push_resize(std::uint32_t logical_w, std::uint32_t logical_h) {
-        std::lock_guard<std::mutex> lock(mu_);
-        queue_.push_back({hwnd_, wm::kSize, 0U, pack_xy(static_cast<std::int32_t>(logical_w),
-                                                        static_cast<std::int32_t>(logical_h)), 0U, cursor_x_, cursor_y_});
-    }
-
     // --- Battle Brothers Hex Touch Gesture State Machine ---
     void on_touch_down(int pointer_id, float gx, float gy, std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -311,10 +310,7 @@ public:
             cursor_y_ = static_cast<std::int32_t>(std::lround(gy));
         } else if (active_pointers_ == 1 && pointer_id != p0_id_) {
             // Release a drag and enter 2-finger pinch / 2-finger tap right-click.
-            if (gesture_ == GestureState::panning) {
-                emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
-                queue_.back().map_drag = true;
-            }
+            if (gesture_ == GestureState::panning) end_drag_locked(cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
             p1_id_ = pointer_id;
             p1_x_ = gx;
             p1_y_ = gy;
@@ -350,6 +346,9 @@ public:
                 push_drag_move_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
                 emit_mouse_btn_locked(kDragButton, true, ix, iy, static_cast<std::uint32_t>(now_ms));
                 queue_.back().map_drag = true;
+                drag_from_x_ = ix;
+                drag_from_y_ = iy;
+                drag_went_far_ = false;
                 return;
             }
             // Until then nothing on the map reacts, and while it moves no tile under the finger lights up.
@@ -418,8 +417,7 @@ public:
             if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px) {
                 emit_tap_locked(0, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
-                emit_mouse_btn_locked(kDragButton, false, ix, iy, static_cast<std::uint32_t>(now_ms));
-                queue_.back().map_drag = true;
+                end_drag_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
             }
             // Note: `GestureState::hovering` intentionally emits NO click on release!
             cursor_x_ = ix;
@@ -434,10 +432,7 @@ public:
     // The system took the gesture away (ACTION_CANCEL): release what is held, never click.
     void on_touch_cancel(std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (gesture_ == GestureState::panning) {
-            emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
-            queue_.back().map_drag = true;
-        }
+        if (gesture_ == GestureState::panning) end_drag_locked(cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
         push_off_world_locked(static_cast<std::uint32_t>(now_ms));
         reset_gesture_locked();
     }
@@ -518,8 +513,25 @@ private:
     void push_drag_move_locked(std::int32_t x, std::int32_t y, std::uint32_t t) {
         cursor_x_ = x;
         cursor_y_ = y;
+        if (gesture_ == GestureState::panning && std::hypot(static_cast<float>(x - drag_from_x_),
+                                                            static_cast<float>(y - drag_from_y_)) >= hex_cfg_.drag_threshold_px) {
+            drag_went_far_ = true;
+        }
         queue_.push_back({hwnd_, wm::kMouseMove, current_mouse_wparam_locked(), pack_xy(x, y), t, x, y});
         queue_.back().map_drag = true;
+    }
+
+    // A button that goes down and up at one place is a click to the game. After a drag that ended as soon as it
+    // had begun, the map therefore first moves by the way that made it a drag, as far as the finger went.
+    void end_drag_locked(std::int32_t x, std::int32_t y, std::uint32_t t) {
+        if (x != cursor_x_ || y != cursor_y_) push_drag_move_locked(x, y, t);
+        if (!drag_went_far_) {
+            push_drag_move_locked(x + drag_from_x_ - static_cast<std::int32_t>(std::lround(p0_start_x_)),
+                                  y + drag_from_y_ - static_cast<std::int32_t>(std::lround(p0_start_y_)), t);
+        }
+        emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, t);
+        queue_.back().map_drag = true;
+        if (!drag_went_far_) queue_.back().after_frames = 1U;
     }
 
     void push_off_world_locked(std::uint32_t t) {
@@ -585,6 +597,8 @@ private:
     float p0_x_ = 0.0f, p0_y_ = 0.0f;
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
+    std::int32_t drag_from_x_ = 0, drag_from_y_ = 0;  // where the button went down
+    bool drag_went_far_ = false;
     float pinch_start_dist_ = 40.0f;
     int pinch_steps_ = 0;  // wheel steps sent since the second finger landed
     bool pinch_moved_ = false;

@@ -176,6 +176,7 @@ struct AndroidRuntimeState {
     std::uint32_t width = 1920U;
     std::uint32_t height = 1080U;
     bool window_changed = false;
+    float touch_slop_px = 0.0f;  // screen pixels that a finger may slip in a tap, as Android has it
     std::condition_variable window_cv;
     std::atomic<bool> stop{false};
     std::atomic<int> session_token{0};
@@ -281,13 +282,10 @@ void service_window(AndroidRuntimeState& st) {
     }
     const auto& m = st.gles.metrics();
     if (st.width != m.physical_width || st.height != m.physical_height) {
-        st.gles.resize(st.width, st.height);
-        // `resize` clamps tiny sizes: remember what it chose, or this would repeat every frame.
+        (void)st.gles.fit_screen(st.width, st.height);
+        // It clamps tiny sizes: remember what it chose, or this would repeat every frame.
         st.width = st.gles.metrics().physical_width;
         st.height = st.gles.metrics().physical_height;
-        if (st.session) {
-            st.session->apply_resize(st.gles.metrics().logical_width, st.gles.metrics().logical_height, st.input);
-        }
     }
 }
 
@@ -392,6 +390,10 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
             st.session = std::move(sess);
             // Also covers a stop that arrived while `prepare` was still running.
             if (st.stop.load(std::memory_order_acquire)) running->request_stop();
+            if (const auto& m = st.gles.metrics(); st.width != m.physical_width || st.height != m.physical_height) {
+                st.gles.resize(st.width, st.height);
+                running->set_start_size(m.logical_width, m.logical_height);
+            }
         }
         __android_log_print(ANDROID_LOG_INFO, "OpenBros", "Starting Battle Brothers ARM64 runtime (%zu functions)",
                             running->function_count());
@@ -510,9 +512,14 @@ Java_org_openbros_android_OpenBrosNative_nativeSetViewHeight(JNIEnv*, jclass, ji
     obs::graphics::AspectScaler::set_view_height(static_cast<std::uint32_t>(pixels > 0 ? pixels : 0));
 }
 
-// Width in game pixels for a window size: the HTML UI is laid out at the same width.
+// Width in game pixels: that of the running game, which keeps it, or else the one for this window size.
 JNIEXPORT jint JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeLogicalWidth(JNIEnv*, jclass, jint width, jint height) {
+    {
+        auto& st = state();
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (st.session) return static_cast<jint>(st.gles.metrics().logical_width);
+    }
     obs::graphics::AspectScaler scaler;
     return static_cast<jint>(scaler.configure(static_cast<std::uint32_t>(width > 0 ? width : 1),
                                               static_cast<std::uint32_t>(height > 0 ? height : 1)).logical_width);
@@ -565,13 +572,14 @@ Java_org_openbros_android_OpenBrosNative_nativeSetAudioPaused(
 
 JNIEXPORT void JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeUpdateRuntimeSettings(
-    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jfloat master_volume) {
+    JNIEnv*, jclass, jint fps_cap, jint hover_hold_ms, jfloat master_volume, jint touch_slop_px) {
     auto& st = state();
     {
         std::lock_guard<std::mutex> lock(st.mu);
         obs::platform::PerformanceSettings pcfg{};
         pcfg.frame_rate_cap = obs::platform::frame_rate_cap_from_hz(fps_cap);
         st.pacer.set_settings(pcfg);
+        st.touch_slop_px = static_cast<float>(touch_slop_px);
     }
     auto hcfg = st.input.hex_config();
     hcfg.hover_hold_ms = static_cast<std::uint32_t>(hover_hold_ms > 0 ? hover_hold_ms : 250);
@@ -588,6 +596,7 @@ Java_org_openbros_android_OpenBrosNative_nativeOnTouchEvent(
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.gles.scaler().physical_to_guest(phys_x, phys_y, gx, gy);
+        if (action == 0) st.input.set_drag_threshold(st.touch_slop_px / st.gles.metrics().scale_x);
     }
     const auto t = static_cast<std::uint64_t>(time_ms > 0 ? time_ms : 0);
     if (action == 0) st.input.on_touch_down(pointer_id, gx, gy, t);

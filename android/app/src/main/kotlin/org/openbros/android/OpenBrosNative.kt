@@ -102,7 +102,8 @@ object OpenBrosNative {
     external fun nativeUpdateRuntimeSettings(
         fpsCap: Int,
         hoverHoldMs: Int,
-        masterVolume: Float
+        masterVolume: Float,
+        touchSlopPx: Int
     )
 
     @JvmStatic

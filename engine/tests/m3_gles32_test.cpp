@@ -107,6 +107,16 @@ void test_aspect_scaler() {
     m = scaler.configure(1812U, 2176U, 1.0f);
     CHECK(m.logical_width >= obs::graphics::AspectScaler::kMinLogicalWidth);
     CHECK(m.logical_height >= obs::graphics::AspectScaler::kMinLogicalHeight);
+
+    // 6. The window changes while the game runs: the game keeps its size, and the corners stay the corners.
+    const auto start = scaler.configure(2400U, 1080U, 1.0f);
+    m = scaler.fit_screen(1600U, 900U);
+    CHECK(m.logical_width == start.logical_width && m.logical_height == start.logical_height);
+    CHECK(m.physical_width == 1600U && m.physical_height == 900U);
+    gx = gy = 0.0f;
+    scaler.physical_to_guest(1600.0f, 450.0f, gx, gy);
+    CHECK(std::fabs(gx - static_cast<float>(start.logical_width)) < 0.01f);
+    CHECK(std::fabs(gy - static_cast<float>(start.logical_height) / 2.0f) < 0.01f);
 }
 
 void test_glsl_translator_and_compile(const std::string& shaders_dir) {

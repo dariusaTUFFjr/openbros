@@ -34,6 +34,9 @@ void check(bool cond, const char* expr, int line) {
 
 void test_thermal_frame_pacer_and_adpf() {
     obs::platform::PerformanceSettings cfg{};
+    for (const int hz : {0, 30, 60, 90, 120, 144, 165}) {
+        CHECK(obs::platform::frame_rate_cap_hz(obs::platform::frame_rate_cap_from_hz(hz)) == hz);
+    }
     cfg.frame_rate_cap = obs::platform::FrameRateCap::Fps120;
     cfg.thermal_throttling_enabled = true;
     cfg.cas_sharpening_enabled = true;

@@ -247,6 +247,16 @@ public:
         return m;
     }
 
+    // The game reads its size once, when it starts: from then on its picture is scaled to the window.
+    DisplayMetrics fit_screen(std::uint32_t phys_w, std::uint32_t phys_h) {
+        const auto m = scaler_.fit_screen(phys_w, phys_h);
+        if (bound_draw_fbo_ == 0U) {
+            apply_viewport(0, 0, static_cast<std::int32_t>(m.logical_width),
+                           static_cast<std::int32_t>(m.logical_height));
+        }
+        return m;
+    }
+
     [[nodiscard]] const AspectScaler& scaler() const noexcept { return scaler_; }
     [[nodiscard]] const DisplayMetrics& metrics() const noexcept { return scaler_.metrics(); }
 

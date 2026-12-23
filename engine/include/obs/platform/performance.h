@@ -22,6 +22,8 @@ enum class FrameRateCap : std::uint8_t {
     Fps60 = 60,
     Fps90 = 90,
     Fps120 = 120,
+    Fps144 = 144,
+    Fps165 = 165,
 };
 
 [[nodiscard]] constexpr std::int32_t frame_rate_cap_hz(FrameRateCap cap) noexcept {
@@ -31,6 +33,8 @@ enum class FrameRateCap : std::uint8_t {
         case FrameRateCap::Fps60: return 60;
         case FrameRateCap::Fps90: return 90;
         case FrameRateCap::Fps120: return 120;
+        case FrameRateCap::Fps144: return 144;
+        case FrameRateCap::Fps165: return 165;
     }
     return 60;
 }
@@ -40,7 +44,9 @@ enum class FrameRateCap : std::uint8_t {
     if (hz <= 30) return FrameRateCap::Fps30;
     if (hz <= 60) return FrameRateCap::Fps60;
     if (hz <= 90) return FrameRateCap::Fps90;
-    return FrameRateCap::Fps120;
+    if (hz <= 120) return FrameRateCap::Fps120;
+    if (hz <= 144) return FrameRateCap::Fps144;
+    return FrameRateCap::Fps165;
 }
 
 // Matches Android `PowerManager.THERMAL_STATUS_*` (0..6).
