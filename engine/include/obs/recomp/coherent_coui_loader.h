@@ -68,8 +68,7 @@ public:
 
         // Mount priority (highest first): enabled `.zip` mods (reverse alpha) -> `data_010.dat` .. `data_001.dat`.
         auto rev_ci = [](const std::filesystem::path& a, const std::filesystem::path& b) {
-            return obs::platform::ascii_lower(a.filename().string()) >
-                   obs::platform::ascii_lower(b.filename().string());
+            return obs::platform::windows_name_less(b.filename().string(), a.filename().string());
         };
         std::sort(zips.begin(), zips.end(), rev_ci);
         std::sort(dats.begin(), dats.end(), rev_ci);

@@ -1409,7 +1409,9 @@ private:
                 st.entries.push_back({fname, is_dir, fsz});
             }
             std::sort(st.entries.begin(), st.entries.end(),
-                      [](const FindEntry& a, const FindEntry& b) { return a.name < b.name; });
+                      [](const FindEntry& a, const FindEntry& b) {
+                          return obs::platform::windows_name_less(a.name, b.name);
+                      });
         }
         if (st.entries.empty()) {
             proc_.set_last_error(s.teb, 2U);

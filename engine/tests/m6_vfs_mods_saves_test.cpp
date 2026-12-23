@@ -14,6 +14,7 @@
 #include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/save_inspector.h"
 #include "obs/platform/vfs.h"
+#include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
@@ -242,6 +243,24 @@ void test_win32_shim_non_destructive_mod_hiding(const std::filesystem::path& tmp
     CHECK(call_imp(0x00600010U, {hidden_va}) == 0xFFFFFFFFU);
     CHECK(call_imp(0x0060000CU, {hidden_va, 0x80000000U, 1U, 0U, 3U, 0x80U, 0U}) == 0xFFFFFFFFU);
     CHECK(std::filesystem::is_regular_file(data_dir / "mod_legends.zip"));
+
+    // Two mods change the same file. The game takes the last one of the folder as Windows lists it, whatever
+    // the case of the names, and the menus must come from the same mod.
+    std::filesystem::remove(data_dir / "mod_msu.zip");
+    for (const char* name : {"Mod_b.zip", "mod_a.zip"}) {
+        const auto zip = make_stored_zip("ui/same.css", name);
+        std::ofstream(data_dir / name, std::ios::binary).write(reinterpret_cast<const char*>(zip.data()),
+                                                                static_cast<std::streamsize>(zip.size()));
+    }
+    const std::uint32_t both = call_imp(0x00600000U, {pat_va, fd_va});
+    CHECK(both != 0xFFFFFFFFU && arena.read_cstr(fd_va + 44U) == "mod_a.zip");
+    CHECK(call_imp(0x00600004U, {both, fd_va}) == 1U && arena.read_cstr(fd_va + 44U) == "Mod_b.zip");
+    CHECK(call_imp(0x00600008U, {both}) == 1U);
+    obs::recomp::CouiAssetArchive coui;
+    std::vector<std::uint8_t> css;
+    CHECK(coui.mount(install_dir, &hide) && coui.read_asset("coui://ui/same.css", css));
+    CHECK(std::string(css.begin(), css.end()) == "Mod_b.zip");
+    CHECK(obs::platform::windows_name_less("mod_z.zip", "mod__a.zip"));
 }
 
 void test_mod_controls_detector() {

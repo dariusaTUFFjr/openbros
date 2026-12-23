@@ -52,6 +52,16 @@ inline std::string ascii_lower(std::string_view text) {
     return out;
 }
 
+// The order in which Windows lists a folder: by the upper-case names. It decides which mod wins when two of
+// them change the same file ('_' comes after the letters, and "Mod_b" after "mod_a").
+inline bool windows_name_less(std::string_view a, std::string_view b) noexcept {
+    const auto upper = [](char c) noexcept {
+        return static_cast<unsigned char>((c >= 'a' && c <= 'z') ? c - 'a' + 'A' : c);
+    };
+    return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+                                        [upper](char x, char y) noexcept { return upper(x) < upper(y); });
+}
+
 inline std::optional<std::vector<std::string>> split_path(std::string_view path) {
     std::vector<std::string> parts;
     std::size_t begin = 0U;
