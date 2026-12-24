@@ -21,7 +21,9 @@ cmake -S "$work/src/llvm" -B "$work/host" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF
 cmake --build "$work/host" -j"$JOBS" --target llvm-tblgen
+# The undefined symbols are those of an example plugin, which is always built.
 cmake -S "$work/src/llvm" -B "$work/android" "${ANDROID[@]}" -DCMAKE_BUILD_TYPE=Release \
+    -DANDROID_ALLOW_UNDEFINED_SYMBOLS=TRUE \
     -DCMAKE_INSTALL_PREFIX="$LLVM_HOME" -DLLVM_TABLEGEN="$work/host/bin/llvm-tblgen" \
     -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=AArch64 \
     -DLLVM_HOST_TRIPLE=aarch64-unknown-linux-android29 -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-unknown-linux-android29 \
@@ -30,6 +32,6 @@ cmake -S "$work/src/llvm" -B "$work/android" "${ANDROID[@]}" -DCMAKE_BUILD_TYPE=
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF \
     -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_PIC=ON \
     "-DCMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
-cmake --build "$work/android" -j"$JOBS" --target install
+cmake --build "$work/android" -j"$JOBS" --target install -- -k 0
 mkdir -p "$LLVM_HOME"
 cp "$work/src/llvm/LICENSE.TXT" "$LLVM_HOME/"
