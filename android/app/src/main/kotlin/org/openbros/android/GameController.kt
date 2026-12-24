@@ -361,7 +361,7 @@ internal class GameController(
         if (id == deviceId) leave()
     }
 
-    private companion object {
+    companion object {
         const val FIRST_REPEAT_MS = 330L
         const val REPEAT_MS = 95L
         const val ZOOM_MS = 70L

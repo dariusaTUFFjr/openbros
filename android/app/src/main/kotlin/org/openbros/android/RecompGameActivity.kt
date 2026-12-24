@@ -49,6 +49,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
+import org.openbros.android.GameController.Companion.VK_ESCAPE
 
 /**
  * Isolated `:recomp` game host activity (M3–M8 + Full ARM64 Runtime, Compose Overlays & Gamepad).
