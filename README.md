@@ -7,8 +7,8 @@ and tablets. No streaming, and no Windows emulator running underneath: the game'
 to ARM64 ahead of time on your PC, then started from a launcher built for touch screens.
 
 > [!WARNING]
-> **Early development.** The game starts on a real phone, and a full scenario battle has been played and won
-> there. Expect crashes, long loading and missing pieces. See [Project status](#project-status).
+> **Early development.** Campaigns and battles can be played on a real phone, also with the Legends mod, but
+> only one phone has been tested so far. Expect crashes and missing pieces. See [Project status](#project-status).
 
 ## Screenshots
 
@@ -30,7 +30,7 @@ It suits a tablet or phone well, but it was made for a mouse, a keyboard and a d
 OpenBros is an attempt to bring that same PC version, with its DLCs, saves and mods, to Android.
 
 **You need to own the game.** OpenBros includes no game files. It is built around the
-[GOG version](https://www.gog.com/en/game/battle_brothers); v1.5.1.8 is the version used for
+[GOG version](https://www.gog.com/en/game/battle_brothers); v1.5.2.3 is the version used for
 testing. The Steam executable is DRM-protected and is refused.
 
 ## The launcher
@@ -51,7 +51,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 
 **Mod profiles.** *Vanilla*, *Legends*, *Reforged* and *Custom* each remember their own set of enabled
 mods. Switching a mod off hides it from the game and never deletes the file. The profiles do not
-include any mods: add mod zips to the `data` folder of your game, then use **Sync Folder Again**.
+include any mods: add mod zips to the `data` folder of your game, then use **Sync Again** in **Game Files**.
 
 **Save backups.** Before the game overwrites a save, the old version is kept as a backup, up to three per
 save, also for Ironman. You can restore the latest one in **Saved Games**, or copy all saves to a folder
@@ -63,7 +63,8 @@ of your choice.
 
 **Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
 fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
-field. Start on a gamepad or F11 opens quick options for menu size, frame rate, volume and vibration.
+field. **OpenBros Options** in the game's menu opens a panel for menu size, frame rate, volume and vibration.
+Holding View (Select) on a gamepad or pressing F11 opens it too.
 
 ## Trying it out
 
@@ -95,9 +96,10 @@ or the zip will contain no translated code.
 
 **2. Install the launcher**
 
-There is no official release yet. Signed-in GitHub users can download `openbros-arm64-debug-apk` from
-a successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can
-build the project in `android/`.
+Download the APK from the [latest release](https://github.com/dariusaTUFFjr/openbros/releases/latest) and
+install it. For newer test builds, signed-in GitHub users can download `openbros-arm64-debug-apk` from a
+successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can build the
+project in `android/`.
 
 **3. Import and launch**
 
@@ -108,7 +110,8 @@ build the project in `android/`.
 
 After a game update, prepare a new zip, then sync the folder again in **Game Files**.
 
-The app from a CI run is called **OpenBros Test** and installs next to a release version, with its own data.
+The first release and the apps from CI runs are test builds called **OpenBros Test**. A later signed version
+will install as a separate app with its own data, so export your saves before you switch.
 
 > [!CAUTION]
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
@@ -116,20 +119,25 @@ The app from a CI run is called **OpenBros Test** and installs next to a release
 
 ## Project status
 
-Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.1.8.
+Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3 and the Legends mod.
 
 | Area | State |
 | --- | --- |
 | Launcher, importing the game, mod switches, save manager | Usable |
-| Starting the game and its main menu | Works on the test phone |
-| Scenario battles | One played from start to victory on the test phone |
-| New campaign | The world is created, but slowly: about 8 minutes before the latest speed-up |
-| Touch controls | Tapping works; map dragging and item dragging were just reworked and need testing |
-| Mouse, keyboard and gamepad in the game | Written, untested |
-| Sound effects and music | Written, not yet confirmed on Android |
-| Automatic save backups | Written, tested on Linux |
-| Leaving the app and coming back | Showed a black screen before; reworked and needs testing |
-| Large mods such as Legends and Reforged | Untested |
+| Starting the game | Works; about 18 seconds to the main menu with Legends |
+| New campaign | Works; creating a world with Legends takes about a minute |
+| World map, towns and trading | Work on the test phone |
+| Battles | Work on the test phone |
+| Saving and loading | Work on the test phone |
+| Touch controls | Work on the test phone |
+| Gamepad | Works in menus, on the map and in battle, but only tested with a simulated gamepad |
+| Mouse and keyboard in the game | Written, untested |
+| Sound effects and music | Played on the test phone, but not yet checked by ear |
+| Automatic save backups | Made on the test phone; restoring one in the launcher is untested |
+| Leaving the app and coming back | Works on the test phone |
+| Legends mod | Works, version 20.0.10 |
+| Reforged and other large mods | Untested |
+| Tablets | Untested |
 
 ## How it works
 
