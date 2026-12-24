@@ -583,6 +583,7 @@ private fun OpenBrosLauncherScreen(
                                 checks = checks,
                                 issues = issues,
                                 onSelectProfile = { profile ->
+                                    if (profile == BBModManager.CUSTOM) BBModManager.startCustom(context.filesDir, mods)
                                     updateConfig(config.copy(activeProfile = profile))
                                     ++LauncherWork.changes
                                 },
@@ -1177,8 +1178,9 @@ private fun ModsPage(
                 )
             }
         }
-        items(checks, key = { "pack/${it.pack.name}" }) { PackCard(it) }
         if (issues.isNotEmpty()) item(key = "issues") { CompatCard(issues) }
+        // In Custom, where both big mods can be on, only what is wrong with them.
+        items(checks.filter { preset || it.problems > 0 }, key = { "pack/${it.pack.name}" }) { PackCard(it) }
         items(mods, key = { "mod/${it.fileName}" }) { mod ->
             MenuCard(Modifier.fillMaxWidth().animateItem()) {
                 SwitchRow(

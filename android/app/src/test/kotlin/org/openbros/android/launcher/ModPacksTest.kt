@@ -110,6 +110,19 @@ class ModPacksTest {
     }
 
     @Test
+    fun customStartsAsACopy() {
+        legends()
+        zip("mod_reforged_core.zip", "mod_reforged.nut")
+        BBModManager.startCustom(files, mods("Legends"))
+        assertEquals(on("Legends"), on("Custom"))
+        // A copy can be replaced without asking, and it is made only once.
+        val hidden = BBModManager.hiddenAfterToggle(mods("Legends"), "mod_modern_hooks.zip", false)
+        assertFalse(BBModManager.wouldReplaceCustom(files, mods("Legends"), hidden))
+        BBModManager.startCustom(files, mods("Reforged"))
+        assertEquals(on("Legends"), on("Custom"))
+    }
+
+    @Test
     fun oldChangesToAPresetMoveToCustom() {
         legends()
         assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))

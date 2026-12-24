@@ -130,11 +130,24 @@ object BBModManager {
     fun hiddenAfterToggle(mods: List<BBModEntry>, fileName: String, enabled: Boolean): Set<String> =
         mods.filter { if (it.fileName == fileName) !enabled else !it.enabled }.mapTo(HashSet()) { it.fileName.lowercase() }
 
-    /** Whether the player's own profile has other mods on than it would with [hidden]: it would be replaced. */
+    /**
+     * The first time, the player's own profile is a copy of the one they come from: with every mod on it would mix Legends
+     * and Reforged.
+     */
+    fun startCustom(filesDir: File, mods: List<BBModEntry>) {
+        if (mods.isEmpty() || hiddenModsFile(filesDir, CUSTOM).isFile) return
+        saveHiddenMods(filesDir, CUSTOM, mods.filter { !it.enabled }.mapTo(HashSet()) { it.fileName.lowercase() })
+    }
+
+    /**
+     * Whether a choice of the player's own would be lost if their profile had the mods of [hidden] off instead. [mods] is
+     * the profile that is shown: a plain copy of it is no loss.
+     */
     fun wouldReplaceCustom(filesDir: File, mods: List<BBModEntry>, hidden: Set<String>): Boolean {
         if (!hiddenModsFile(filesDir, CUSTOM).isFile) return false
         val now = loadHiddenMods(filesDir, CUSTOM)
-        return mods.any { (it.fileName.lowercase() in now) != (it.fileName.lowercase() in hidden) }
+        return mods.any { (it.fileName.lowercase() in now) != (it.fileName.lowercase() in hidden) } &&
+            mods.any { (it.fileName.lowercase() in now) == it.enabled }
     }
 
     /**
