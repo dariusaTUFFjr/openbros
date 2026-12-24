@@ -3,7 +3,6 @@ package org.openbros.android.launcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -118,12 +117,11 @@ class ModCompatTest {
         assertEquals(emptyList<String>(), compat().issues().map { it.text })
         reforged()
         assertEquals(emptyList<String>(), compat("mod_legends.zip").issues().map { it.text })
-        assertNull(compat().fix()) // which of the two is the player's choice
         assertEquals(1, compat().issues().count { it.breaks })
     }
 
     @Test
-    fun smallModsThatBreakABigOneCanBeSwitchedOff() {
+    fun smallModsThatBreakABigOneAreNamed() {
         hooks(); msu("1.9.0"); reforged()
         zip("mod_fencing.zip", "$pre/f.nut" to small("mod_fencing", "1.0.0"))
         zip("mod_numbers_v2.zip", "scripts/config/strings.nut" to "")
@@ -131,49 +129,33 @@ class ModCompatTest {
         val c = compat()
         assertEquals(2, c.issues().size)
         assertTrue(c.issues().any { it.text.endsWith("Is already included") })
-        val fix = c.fix()!!
-        assertEquals(setOf("mod_modern_hooks.zip", "mod_msu-1.9.0.zip", "mod_reforged_core-0.9.3.zip", "mod_good.zip"), fix.on)
-        assertEquals(0, fix.left.size)
     }
 
     @Test
-    fun whatIsNeededIsSwitchedOnIfItIsThere() {
+    fun whatIsNeededIsMissingOrOff() {
         hooks(); msu("1.9.0"); reforged()
-        val fix = compat("mod_msu-1.9.0.zip", "mod_modern_hooks.zip").fix()!!
-        assertEquals(2, fix.changes.size)
-        assertEquals(3, fix.on.size)
+        val off = compat("mod_msu-1.9.0.zip").issues().single()
+        assertEquals("mod_msu", off.missing)
+        assertTrue(off.text.endsWith("which is switched off."))
         File(folder.root, "data/mod_msu-1.9.0.zip").delete()
-        val missing = compat()
-        assertNull(missing.fix())
-        assertEquals("mod_msu", missing.issues().single().aboutPart)
+        assertTrue(compat().issues().single().text.endsWith("which is missing."))
     }
 
     @Test
-    fun anOldVersionGivesWayToANewerOne() {
+    fun oldAndDoubleVersionsAreNamed() {
         hooks(); msu("1.2.0"); reforged()
-        assertNull(compat().fix())
+        assertTrue(compat().issues().single().text.endsWith("You have 1.2.0."))
         msu("1.9.0")
-        assertEquals(listOf("mod_msu-1.2.0.zip"), compat().let { it.enabled - it.fix()!!.on })
-        val fix = compat("mod_msu-1.9.0.zip").fix()!!
-        assertTrue("mod_msu-1.9.0.zip" in fix.on && "mod_msu-1.2.0.zip" !in fix.on)
+        assertTrue("is there 2 times" in compat().issues().single().text)
+        assertEquals(0, compat("mod_msu-1.2.0.zip").issues().size)
     }
 
     @Test
-    fun aSmallModWithoutWhatItNeedsIsSwitchedOff() {
-        hooks()
-        zip("mod_a.zip", "$pre/a.nut" to small("mod_a", "1.0.0", "mod.require(\"mod_nowhere >= 2.0.0\");"))
-        zip("mod_b.zip", "$pre/b.nut" to small("mod_b", "1.0.0", "mod.require([\"mod_a\"]);"))
-        val fix = compat().fix()!!
-        assertEquals(setOf("mod_modern_hooks.zip"), fix.on)
-    }
-
-    @Test
-    fun twoSmallModsThatClashAreLeftToThePlayer() {
+    fun twoSmallModsThatClashAreNamedOnce() {
         hooks()
         zip("mod_a.zip", "$pre/a.nut" to small("mod_a", "1.0.0", "mod.conflictWith(\"mod_b\");"))
         zip("mod_b.zip", "$pre/b.nut" to small("mod_b", "1.0.0"))
         assertEquals(1, compat().issues().size)
-        assertNull(compat().fix())
     }
 
     @Test
@@ -188,8 +170,7 @@ class ModCompatTest {
         zip("old.zip", "scripts/old/a.cnut" to "", "scripts/old/b.cnut" to "")
         val c = compat()
         assertEquals(4, c.issues().count { it.breaks }) // 18bros, buyback, deserts and the old thing
-        assertEquals(setOf("mod_avatar.zip", "mod_facts.zip", "mod_fine.zip"),
-            c.fix()!!.on - setOf("mod_modern_hooks.zip", "mod_msu-1.9.0.zip", "mod_legends.zip"))
+        assertTrue(c.issues().none { "Fine" in it.text })
         assertEquals(2, c.issues().count { !it.breaks })
         assertNotNull(c.issues().firstOrNull { "Use another." in it.text })
     }

@@ -52,8 +52,8 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 **Mod profiles.** *Vanilla* plays without mods. *Legends* and *Reforged* have exactly the mods on that they
 need, and tell you if a required one is missing. *Custom* is your own choice: if you switch a mod in Legends
 or Reforged, the change goes into Custom and the profile itself stays as it is. Switching a mod off never
-deletes the file. The launcher reads what your mods say about each other: it shows mods that do not go together
-and can switch the right ones on or off, after showing you what it would change. The profiles do not include any mods: add mod zips to the `data` folder of your game, then
+deletes the file. The launcher reads what your mods say about each other: it lists mods that do not go together,
+and leaves what to do about it to you. The profiles do not include any mods: add mod zips to the `data` folder of your game, then
 use **Sync Again** in **Game Files**.
 
 **Save backups.** Before the game overwrites a save, the old version is kept as a backup, up to three per

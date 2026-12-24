@@ -108,7 +108,6 @@ import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.ModCompat
-import org.openbros.android.launcher.ModFix
 import org.openbros.android.launcher.ModIssue
 import org.openbros.android.launcher.ModPacks
 import org.openbros.android.launcher.OpenBrosConfig
@@ -148,9 +147,6 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import kotlin.math.roundToInt
 import kotlin.random.Random
-
-/** What is wrong with the mods that are on, and what the launcher could do about it. */
-private class ModReport(val issues: List<ModIssue> = emptyList(), val fix: ModFix? = null)
 
 private class Confirmation(val title: String, val text: String, val button: String, val action: () -> Unit)
 
@@ -287,12 +283,12 @@ private fun OpenBrosLauncherScreen(
     }
     val checks: List<PackCheck> = remember(mods, dlcs) { ModPacks.check(config.activeProfile, mods, dlcs) }
     // Reads the mods' own scripts, so not on this thread.
-    val compat by produceState(ModReport(), mods, dlcs) {
-        value = withContext(Dispatchers.IO) {
-            val found = ModCompat.of(installDir, mods, dlcs)
-            // What the list of required mods shows is not said twice.
-            val listed = checks.filter { it.problems > 0 }.flatMap { c -> c.pack.mods.map { it.id } }
-            ModReport(found.issues().filter { it.aboutPart == null || (it.aboutPart !in listed && (listed.isEmpty() || !it.aboutPart.startsWith("dlc_"))) }, found.fix())
+    val issues by produceState(emptyList<ModIssue>(), mods, dlcs) {
+        // What the list of required mods shows is not said twice.
+        val listed = checks.filter { it.problems > 0 }.flatMap { c -> c.pack.mods.map { it.id } }
+        value = withContext(Dispatchers.IO) { ModCompat.of(installDir, mods, dlcs).issues() }.filter {
+            val id = it.missing
+            id == null || listed.isEmpty() || (id !in listed && !id.startsWith("dlc_"))
         }
     }
     val saves: List<SaveSlotEntry> = remember(LauncherWork.changes) {
@@ -532,7 +528,7 @@ private fun OpenBrosLauncherScreen(
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
-                            StatusLine(modifier, config, activeMods.size, checks, compat.issues.count { it.breaks }, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
+                            StatusLine(modifier, config, activeMods.size, checks, issues.count { it.breaks }, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
                         }
                         LauncherPage.SAVES -> PageDialog(
                             current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
@@ -585,7 +581,7 @@ private fun OpenBrosLauncherScreen(
                                 dlcs = dlcs,
                                 mods = mods,
                                 checks = checks,
-                                report = compat,
+                                issues = issues,
                                 onSelectProfile = { profile ->
                                     updateConfig(config.copy(activeProfile = profile))
                                     ++LauncherWork.changes
@@ -603,18 +599,6 @@ private fun OpenBrosLauncherScreen(
                                     } else {
                                         useInCustom(hidden)
                                     }
-                                },
-                                onFix = { fix ->
-                                    val hidden = mods.filter { it.fileName !in fix.on }.mapTo(HashSet()) { it.fileName.lowercase() }
-                                    val stays = fix.left.count { it.breaks }
-                                    confirm = Confirmation(
-                                        "Fix the mods?",
-                                        fix.changes.joinToString("\n") +
-                                            (if (stays > 0) "\n$stays ${if (stays == 1) "problem stays" else "problems stay"} that switching mods cannot fix." else "") +
-                                            (if (inCustom) "" else "\nThis goes into your Custom profile" +
-                                                (if (replacesCustom(hidden)) " and replaces the choice of mods there." else ".")),
-                                        "Fix"
-                                    ) { useInCustom(hidden) }
                                 }
                             )
                         }
@@ -1152,10 +1136,9 @@ private fun ModsPage(
     dlcs: List<BBDlcStatus>,
     mods: List<BBModEntry>,
     checks: List<PackCheck>,
-    report: ModReport,
+    issues: List<ModIssue>,
     onSelectProfile: (String) -> Unit,
-    onToggleMod: (BBModEntry, Boolean) -> Unit,
-    onFix: (ModFix) -> Unit
+    onToggleMod: (BBModEntry, Boolean) -> Unit
 ) {
     val colors = LocalObsColors.current
     val vanilla = config.activeProfile.equals("Vanilla", ignoreCase = true)
@@ -1195,7 +1178,7 @@ private fun ModsPage(
             }
         }
         items(checks, key = { "pack/${it.pack.name}" }) { PackCard(it) }
-        if (report.issues.isNotEmpty() || report.fix != null) item(key = "report") { CompatCard(report, onFix) }
+        if (issues.isNotEmpty()) item(key = "issues") { CompatCard(issues) }
         items(mods, key = { "mod/${it.fileName}" }) { mod ->
             MenuCard(Modifier.fillMaxWidth().animateItem()) {
                 SwitchRow(
@@ -1226,34 +1209,23 @@ private fun ModsPage(
     }
 }
 
-/** Mods that do not go together. Nothing is changed before the player has seen what. */
+/** Mods that do not go together. It only tells: the player decides. */
 @Composable
-private fun CompatCard(report: ModReport, onFix: (ModFix) -> Unit) {
+private fun CompatCard(issues: List<ModIssue>) {
     val colors = LocalObsColors.current
-    val breaks = report.issues.count { it.breaks }
+    val breaks = issues.count { it.breaks }
     MenuCard(Modifier.fillMaxWidth()) {
         Text(
             when {
                 breaks == 1 -> "1 problem can keep the game from starting"
                 breaks > 1 -> "$breaks problems can keep the game from starting"
-                report.issues.isEmpty() -> "Some required mods can be switched on"
                 else -> "These mods may behave oddly"
             },
             color = if (breaks > 0) colors.danger else colors.textPrimary,
             style = MaterialTheme.typography.titleMedium
         )
-        report.issues.sortedByDescending { it.breaks }.forEach {
+        issues.sortedByDescending { it.breaks }.forEach {
             Text("•  ${it.text}", color = if (it.breaks) colors.textPrimary else colors.textSecondary)
-        }
-        val fix = report.fix
-        if (fix != null) {
-            SmallButton("Show Fix", { onFix(fix) }, Modifier.width(170.dp))
-        } else if (breaks > 0) {
-            Text(
-                "Switching mods cannot fix this. You can still play as it is.",
-                color = colors.textSecondary,
-                style = MaterialTheme.typography.bodySmall
-            )
         }
     }
 }
