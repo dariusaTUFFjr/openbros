@@ -126,6 +126,28 @@ jobs:
         working-directory: android
         run: gradle :app:testDebugUnitTest --no-daemon
 
+      - name: Restore LLVM for Android
+        id: llvm
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/openbros-llvm-android
+          key: llvm-android-${{ hashFiles('tools/build_android_llvm.sh') }}
+
+      # About half an hour, only after a change to its script.
+      - name: Build LLVM for Android
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: ANDROID_NDK="$ANDROID_NDK_LATEST_HOME" bash tools/build_android_llvm.sh ~/openbros-llvm-android
+
+      - name: Keep LLVM for Android
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/openbros-llvm-android
+          key: llvm-android-${{ hashFiles('tools/build_android_llvm.sh') }}
+
+      - name: Build the translator for Android
+        run: ANDROID_NDK="$ANDROID_NDK_LATEST_HOME" bash tools/build_android_translator.sh ~/openbros-llvm-android
+
       - name: Build ARM64 Debug APK (including libopenbros_jni.so via NDK)
         working-directory: android
         run: gradle :app:assembleDebug --no-daemon

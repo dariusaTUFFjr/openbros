@@ -220,6 +220,7 @@ if(OPENBROS_ENABLE_LLVM)
         engine/src/recomp/lift32_x87.cpp
         engine/src/recomp/lift32_sse.cpp
         engine/src/recomp/lift32_string.cpp
+        engine/src/recomp/translate_game.cpp
     )
     set_target_properties(obs_recomp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(obs_recomp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/recomp")
@@ -231,6 +232,15 @@ if(OPENBROS_ENABLE_LLVM)
     target_link_libraries(obs_recomp PUBLIC obs_engine obs_zydis
                           PRIVATE lldELF lldCommon ${_obs_llvm_libs} ${CMAKE_DL_LIBS})
     obs_apply_strict_warnings(obs_recomp)
+
+    # A program, though it is named like a library: Android only unpacks and starts files with such names.
+    add_executable(obs_translate tools/translate_game_main.cpp)
+    target_link_libraries(obs_translate PRIVATE obs_recomp ${CMAKE_DL_LIBS})
+    obs_apply_strict_warnings(obs_translate)
+    if(ANDROID)
+        set_target_properties(obs_translate PROPERTIES OUTPUT_NAME "libobs_translate.so")
+        target_link_options(obs_translate PRIVATE -Wl,--gc-sections -Wl,--as-needed -s)
+    endif()
 
     if(NOT ANDROID)
         add_executable(m1_coverage_report tools/m1_coverage_report.cpp)

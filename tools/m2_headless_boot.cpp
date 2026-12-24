@@ -8,7 +8,6 @@
 //      until `wglCreateContext` (or exit/fault), printing full diagnostics.
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <csetjmp>
@@ -23,19 +22,11 @@
 #include <unordered_map>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
 #include "code_loader.h"
-#include "discover32.h"
 #include "lift32.h"
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
 #include "obs/recomp/cpu_state.h"
-#include "obs/recomp/game_versions.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/coherent_coui_loader.h"
@@ -50,38 +41,16 @@
 #include "obs/recomp/shim_ucrt32.h"
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
+#include "translate_game.h"
 
 namespace {
-
-bool read_file(const std::string& path, std::vector<std::uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    const auto sz = f.tellg();
-    if (sz <= 0) return false;
-    out.resize(static_cast<std::size_t>(sz));
-    f.seekg(0);
-    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
-}
-
-bool write_file(const std::string& path, const std::vector<char>& bytes) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) return false;
-    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    return static_cast<bool>(f);
-}
 
 std::string lower_str(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-struct LoadedPe {
-    std::string tag;
-    std::uint32_t base = 0U;
-    obs::recomp::Pe32Image img;
-    std::vector<std::uint8_t> mapped;
-    std::uint64_t content_hash = 0U;
-    std::set<std::uint32_t> entries;
+struct LoadedPe : obs::recomp::GameImage {
     std::unordered_map<std::string, std::uint32_t> exports_by_name;
     std::unordered_map<std::uint32_t, std::uint32_t> exports_by_ord;
 };
@@ -161,36 +130,21 @@ int main(int argc, char** argv) {
     }
 
     // Load all 3 PE32 images into GuestArena.
-    struct Spec { const char* tag; const char* file; std::uint32_t base; };
-    const Spec specs[] = {
-        {"bb", "BattleBrothers.exe", 0x00400000U},
-        {"msvcp140", "msvcp140.dll", 0x10000000U},
-        {"vcruntime140", "vcruntime140.dll", 0x10100000U},
-    };
+    const auto& specs = obs::recomp::kGameImages;
     std::vector<LoadedPe> pes(3);
     std::unordered_map<std::string, LoadedPe*> pe_by_dll;
 
     for (std::size_t i = 0; i < 3U; ++i) {
         auto& lp = pes[i];
-        lp.tag = specs[i].tag;
-        lp.base = specs[i].base;
-        std::vector<std::uint8_t> raw;
         const std::string full = win32_dir + "/" + specs[i].file;
-        if (!read_file(full, raw)) {
-            std::fprintf(stderr, "ERROR: cannot read %s\n", full.c_str());
-            return 1;
-        }
-        if (!obs::recomp::parse_pe32(raw.data(), raw.size(), lp.img, &err) ||
-            !obs::recomp::validate_unencrypted_pe32(raw.data(), raw.size(), lp.img, &err) ||
-            !obs::recomp::map_pe32_image(raw.data(), raw.size(), lp.img, lp.base, lp.mapped, &err)) {
-            std::fprintf(stderr, "ERROR: %s: %s\n", full.c_str(), err.c_str());
+        if (!obs::recomp::load_game_image(win32_dir, specs[i], lp, &err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 2;
         }
         if (!arena.commit_range(lp.base, lp.mapped.size(), &err)) {
             std::fprintf(stderr, "ERROR: commit %s: %s\n", full.c_str(), err.c_str());
             return 1;
         }
-        lp.content_hash = obs::recomp::content_hash64(raw.data(), raw.size());
         std::memcpy(arena.guest_ptr(lp.base), lp.mapped.data(), lp.mapped.size());
         if (lp.img.dirs[9].rva != 0U) {
             std::vector<obs::recomp::GuestAddr> tls_cbs;
@@ -416,200 +370,26 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // Compile / load cached `.so` batches for all 3 binaries.
+    // Translate what is missing, then load the modules of all 3 binaries.
     std::vector<std::unique_ptr<obs::recomp::LoadedCode>> loaded_batches;
-    constexpr std::size_t kBatchSize = 512U;
-
     obs::recomp::native_crt::install(rt, pes[2].exports_by_name);
 
-    // Whether any function of the three images reads flags across a call. Only needed to translate.
-    // For the GOG 1.5.1.8 files every hit was looked at: tables mistaken for code, `pushfd` in crash
-    // reports, and `_chkesp`, which only debug builds call. 1.5.2.3 has the same hits: its code differs in
-    // data addresses and one constant. Other files must have no hit at all.
-    constexpr std::array<std::uint64_t, 2> kReviewedFlagReaders = {0x6FF61319CBFBE18AULL,   // 1.5.1.8
-                                                                   0xFF39149CB9B75B92ULL};  // 1.5.2.3
-    int flags_private = -1;
-    const auto private_flags = [&]() {
-        if (flags_private >= 0) return flags_private != 0;
-        std::size_t crossing = 0U;
-        std::uint64_t fingerprint = 0xCBF29CE484222325ULL;
-        const auto mix = [&fingerprint](std::uint64_t v) { fingerprint = (fingerprint ^ v) * 0x100000001B3ULL; };
-        for (auto& lp : pes) {
-            mix(lp.content_hash);
-            auto [tlo, thi] = obs::recomp::text_range32(lp.img, lp.base);
-            obs::recomp::ImageView32 view(lp.mapped.data(), lp.base, lp.mapped.size(), tlo, thi);
-            std::set<std::uint32_t> interior;
-            const auto entries = obs::recomp::collect_function_entries32(view, lp.img, lp.base, &interior);
-            std::set<std::uint32_t> all = entries;
-            all.insert(interior.begin(), interior.end());
-            obs::recomp::Discoverer32 disc(view);
-            for (const std::uint32_t va : all) {
-                if (!obs::recomp::flags_cross_calls(disc.discover(va, entries))) continue;
-                ++crossing;
-                mix(va);
-            }
-        }
-        flags_private = crossing == 0U || std::find(kReviewedFlagReaders.begin(), kReviewedFlagReaders.end(),
-                                                      fingerprint) != kReviewedFlagReaders.end()
-                            ? 1
-                            : 0;
-        std::printf("[flags] %zu possible reader(s) across calls, fingerprint 0x%016llx: %s\n", crossing,
-                    static_cast<unsigned long long>(fingerprint),
-                    flags_private != 0 ? "flags stay private" : "not reviewed, flags are stored at calls");
+    obs::recomp::TranslateOptions options;
+    options.dir = cache_dir;
+    options.opt_level = opt_level;
+    options.jobs = jobs;
+    options.arm64 = target_arm64;
+    if (!obs::recomp::translate_game({&pes[0], &pes[1], &pes[2]}, options)) return 4;
+    if (emit_only) {
+        std::printf("[emit-only] Finished emitting all batches to %s\n", cache_dir.c_str());
         std::fflush(stdout);
-        return flags_private != 0;
-    };
-
-    for (auto& lp : pes) {
-        const std::string done_marker =
-            cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + ".done";
-        // What the cached modules were built from. Modules with any other key are rebuilt.
-        const std::string batch_prefix = "batch_" + lp.tag + "_O" + std::to_string(opt_level);
-        const std::string key_path = cache_dir + "/" + batch_prefix + ".buildkey";
-        const std::string key = std::to_string(lp.content_hash) + " abi" +
-                                std::to_string(obs::recomp::kTranslationAbi) + " translator" +
-                                std::to_string(obs::recomp::kTranslatorVersion) + (target_arm64 ? " arm64" : " host");
-        std::string cached_key;
-        if (std::ifstream kf(key_path); kf) std::getline(kf, cached_key);
-        if (cached_key != key) {
-            for (const auto& e : std::filesystem::directory_iterator(cache_dir)) {
-                const std::string n = e.path().filename().string();
-                if (n == batch_prefix + ".done" || (n.rfind(batch_prefix + "_", 0) == 0 && e.path().extension() == ".so")) {
-                    std::filesystem::remove(e.path());
-                }
-            }
-            std::ofstream(key_path) << key << "\n";
-        }
-        if (std::filesystem::exists(done_marker)) {
-            if (emit_only) {
-                std::printf("[cache] %s: already emitted (%s)\n", lp.tag.c_str(), done_marker.c_str());
-                continue;
-            }
-            std::size_t bi = 0;
-            while (true) {
-                const std::string so_path =
-                    cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + "_" + std::to_string(bi) + ".so";
-                if (!std::filesystem::exists(so_path)) break;
-                auto lc = std::make_unique<obs::recomp::LoadedCode>();
-                if (!lc->load_file(so_path, &err)) {
-                    std::fprintf(stderr, "ERROR: dlopen %s: %s\n", so_path.c_str(), err.c_str());
-                    return 4;
-                }
-                const auto* tbl = static_cast<const obs::recomp::FnRow*>(lc->symbol("obs_fn_table"));
-                const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
-                if (tbl != nullptr && cnt != nullptr) {
-                    rt.add_table(tbl, static_cast<std::size_t>(*cnt));
-                }
-                add_links(rt, *lc);
-                loaded_batches.push_back(std::move(lc));
-                ++bi;
-            }
-            std::printf("[cache] %s: loaded %zu cached batch(es)\n", lp.tag.c_str(), bi);
-            continue;
-        }
-        auto [tlo, thi] = obs::recomp::text_range32(lp.img, lp.base);
-        obs::recomp::ImageView32 view(lp.mapped.data(), lp.base, lp.mapped.size(), tlo, thi);
-        std::set<std::uint32_t> interior;
-        lp.entries = obs::recomp::collect_function_entries32(view, lp.img, lp.base, &interior);
-        std::vector<std::uint32_t> entry_vec(lp.entries.begin(), lp.entries.end());
-        entry_vec.insert(entry_vec.end(), interior.begin(), interior.end());
-        std::sort(entry_vec.begin(), entry_vec.end());
-        const std::size_t num_batches = (entry_vec.size() + kBatchSize - 1U) / kBatchSize;
-        std::printf("[compile] %s: %zu functions (%zu address-taken inside others) in %zu batch(es) (opt=O%d)\n",
-                    lp.tag.c_str(), entry_vec.size(), interior.size(), num_batches, opt_level);
-        std::fflush(stdout);
-
-        obs::recomp::ImageInfo32 info{};
-        info.base = lp.base;
-        info.content_hash = lp.content_hash;
-        info.iat_begin = lp.base + lp.img.dirs[12].rva;
-        info.iat_end = info.iat_begin + lp.img.dirs[12].size;
-        info.fast_nan = true;
-        info.private_flags = private_flags();
-        if (obs::recomp::known_game(lp.content_hash)) {
-            // The Squirrel script engine, from the values that it counts the users of. Only one thread at a time runs scripts: a worker does while a save
-            // loads, and the main thread waits for it (0x51eab0) on a flag. The flag and the locks are read and
-            // written by code outside this range, which keeps x86's order and so hands over all of the engine's memory.
-            info.replaceable.push_back(obs::recomp::kFindArchiveEntry);
-            info.single_thread.emplace_back(lp.content_hash == obs::recomp::kGame1523 ? 0x005845B0U : 0x005857D0U, 0x005AC440U);
-        }
-
-        obs::recomp::Discoverer32 disc(view);
-#if !defined(_WIN32)
-        // Batches do not depend on each other: with `--jobs`, each child translates every n-th one
-        // and the loop below then only finds finished files.
-        std::vector<pid_t> children;
-        std::size_t share = 0U;
-        bool child = false;
-        for (std::size_t j = 0U; jobs > 1U && j < jobs && !child; ++j) {
-            const pid_t pid = ::fork();
-            if (pid == 0) {
-                child = true;
-                share = j;
-            } else if (pid > 0) {
-                children.push_back(pid);
-            }
-        }
-        if (!child) {
-            bool failed = false;
-            for (const pid_t pid : children) {
-                int status = 0;
-                failed |= ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
-            }
-            if (failed) std::fprintf(stderr, "WARN: a translation job stopped early; finishing its files here\n");
-        }
-#else
-        constexpr std::size_t share = 0U;
-        constexpr bool child = false;
-#endif
-        for (std::size_t bi = 0; bi < num_batches; ++bi) {
-            if (child && bi % jobs != share) continue;
-            const std::string so_path =
-                cache_dir + "/batch_" + lp.tag + "_O" + std::to_string(opt_level) + "_" + std::to_string(bi) + ".so";
-            if (!std::filesystem::exists(so_path)) {
-                const std::size_t b0 = bi * kBatchSize;
-                const std::size_t b1 = std::min(b0 + kBatchSize, entry_vec.size());
-                std::vector<std::uint32_t> slice(entry_vec.begin() + static_cast<std::ptrdiff_t>(b0),
-                                                 entry_vec.begin() + static_cast<std::ptrdiff_t>(b1));
-                obs::recomp::Pe32Translator tr(info);
-                tr.set_batch(static_cast<std::uint32_t>(bi), static_cast<std::uint32_t>(num_batches));
-                tr.declare(slice);
-                for (const std::uint32_t va : slice) {
-                    const auto fn = disc.discover(va, lp.entries);
-                    (void)tr.lift(fn);
-                }
-                // Each of them stops the game when it is reached, so whoever prepares it should know.
-                for (const auto& [what, times] : tr.report().unsupported) {
-                    std::fprintf(stderr, "WARN: %s part %zu: %zu instruction(s) not translated: %s\n", lp.tag.c_str(),
-                                 bi, times, what.c_str());
-                }
-                std::vector<char> obj;
-                if (!tr.emit_object(opt_level, obj, nullptr, &err)) {
-                    std::fprintf(stderr, "ERROR: emit_object %s batch %zu: %s\n", lp.tag.c_str(), bi, err.c_str());
-                    return 4;
-                }
-                const std::string obj_path = so_path + ".o";
-                if (!write_file(obj_path, obj)) return 4;
-                std::string link_log;
-                const std::string tmp_so = so_path + ".tmp";  // an interrupted run must not leave half a module
-                if (!obs::recomp::link_shared_object({obj_path}, tmp_so, &link_log)) {
-                    std::fprintf(stderr, "ERROR: lld %s batch %zu: %s\n", lp.tag.c_str(), bi, link_log.c_str());
-                    return 4;
-                }
-#if !defined(_WIN32)
-                // On disk before it gets its name: a sudden shutdown must not leave a damaged file.
-                if (const int fd = ::open(tmp_so.c_str(), O_RDONLY); fd >= 0) {
-                    const bool synced = ::fsync(fd) == 0;
-                    ::close(fd);
-                    if (!synced) return 4;
-                }
-#endif
-                std::filesystem::rename(tmp_so, so_path);
-                std::filesystem::remove(obj_path);
-            }
-            if (emit_only || child) {
-                continue;
-            }
+        return 0;
+    }
+    for (const LoadedPe& lp : pes) {
+        std::size_t part = 0U;
+        for (;; ++part) {
+            const std::string so_path = obs::recomp::module_path(options, lp.tag, part);
+            if (!std::filesystem::exists(so_path)) break;
             auto lc = std::make_unique<obs::recomp::LoadedCode>();
             if (!lc->load_file(so_path, &err)) {
                 std::fprintf(stderr, "ERROR: dlopen %s: %s\n", so_path.c_str(), err.c_str());
@@ -617,21 +397,11 @@ int main(int argc, char** argv) {
             }
             const auto* tbl = static_cast<const obs::recomp::FnRow*>(lc->symbol("obs_fn_table"));
             const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
-            if (tbl != nullptr && cnt != nullptr) {
-                rt.add_table(tbl, static_cast<std::size_t>(*cnt));
-            }
+            if (tbl != nullptr && cnt != nullptr) rt.add_table(tbl, static_cast<std::size_t>(*cnt));
             add_links(rt, *lc);
             loaded_batches.push_back(std::move(lc));
         }
-#if !defined(_WIN32)
-        if (child) ::_exit(0);
-#endif
-        std::ofstream(done_marker) << "ok\n";
-    }
-    if (emit_only) {
-        std::printf("[emit-only] Finished emitting all batches to %s\n", cache_dir.c_str());
-        std::fflush(stdout);
-        return 0;
+        std::printf("[cache] %s: loaded %zu batch(es)\n", lp.tag.c_str(), part);
     }
     std::printf("[runtime] registered %zu translated functions across 3 images\n", rt.function_count());
     std::fflush(stdout);

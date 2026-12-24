@@ -103,6 +103,10 @@ object PreparedZipVerifier {
         }
     }
 
+    fun removeParts(soDir: File) {
+        soDir.listFiles()?.filter { PREPARED_PART.matches(it.name) }?.forEach { it.delete() }
+    }
+
     fun sha256Hex(bytes: ByteArray): String = digestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun verifyAndExtract(
@@ -202,7 +206,7 @@ object PreparedZipVerifier {
             }
             if (isCancelled()) return PreparedZipImportResult(ok = false, error = "Import cancelled.")
             // Everything is verified: the old set goes first, or parts of two versions would mix.
-            soDir.listFiles()?.filter { PREPARED_PART.matches(it.name) }?.forEach { it.delete() }
+            removeParts(soDir)
 
             var committed = 0
             for ((part, stagedSo) in stagedParts) {

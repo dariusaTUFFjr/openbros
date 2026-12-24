@@ -107,6 +107,7 @@ import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.OpenBrosConfig
+import org.openbros.android.launcher.PhoneTranslator
 import org.openbros.android.launcher.PreparedZipVerifier
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.SaveManager
@@ -304,6 +305,12 @@ private fun OpenBrosLauncherScreen(
         }, longTask = "Unpacking the translated code") { LauncherWork.importStatus = it }
     }
 
+    val canPrepareHere = remember { translator(context).canExecute() }
+    fun prepareHere() {
+        LauncherWork.importStatus = PREPARING
+        inBackground({ prepareOnPhone(context, installDir) }, longTask = PREPARING) { LauncherWork.importStatus = it }
+    }
+
     // Back from the game: show its new saves and the options changed there.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
@@ -437,7 +444,8 @@ private fun OpenBrosLauncherScreen(
                 "The last import did not finish. Choose the folder again."
             else LauncherWork.importStatus,
             onPickInstall = { pickInstallFolder.launch(null) },
-            onImportPreparedZip = { importPreparedZip.launch(arrayOf("application/zip", "*/*")) }
+            onImportPreparedZip = { importPreparedZip.launch(arrayOf("application/zip", "*/*")) },
+            onPrepareHere = if (canPrepareHere) ::prepareHere else null
         )
     }
 
@@ -853,12 +861,13 @@ private fun ImportSteps(
     progress: Float,
     status: String,
     onPickInstall: () -> Unit,
-    onImportPreparedZip: () -> Unit
+    onImportPreparedZip: () -> Unit,
+    onPrepareHere: (() -> Unit)?
 ) {
     val colors = LocalObsColors.current
 
     @Composable
-    fun Step(title: String, text: String, state: String, done: Boolean, button: String, onClick: () -> Unit) {
+    fun Step(title: String, text: String, state: String, done: Boolean, buttons: @Composable () -> Unit) {
         MenuCard(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -870,7 +879,7 @@ private fun ImportSteps(
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
-                SmallButton(button, onClick, Modifier.width(158.dp), enabled = !busy)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { buttons() }
             }
         }
     }
@@ -881,26 +890,36 @@ private fun ImportSteps(
                     Text(status, color = colors.textPrimary, style = MaterialTheme.typography.bodyMedium)
                 }
                 if (busy) BusyBar(progress)
+                if (busy && LauncherWork.stoppable) {
+                    SmallButton("Stop", LauncherWork::stop, Modifier.padding(top = 10.dp).align(Alignment.End))
+                }
             }
         }
         Step(
             "1. Your game",
-            "Choose your Battle Brothers folder (GOG version). A prepared zip inside it is imported too.",
+            if (onPrepareHere != null) "Choose your Battle Brothers folder (GOG version). OpenBros then prepares the game by itself."
+            else "Choose your Battle Brothers folder (GOG version). A prepared zip inside it is imported too.",
             if (folderDone) "Game files are in place" else "Not imported yet",
-            folderDone,
-            if (folderDone) "Sync Again" else "Choose Folder",
-            onPickInstall
-        )
+            folderDone
+        ) {
+            SmallButton(if (folderDone) "Sync Again" else "Choose Folder", onPickInstall, Modifier.width(158.dp), enabled = !busy)
+        }
         Spacer(Modifier.height(10.dp))
         Step(
             "2. Translated code",
-            if (oldCode) "Made with an older OpenBros. It works, but the game runs better if you prepare it on your PC again."
-            else "Import the openbros-prepared.zip you made on your PC from the same copy of the game.",
-            if (parts > 0) "$parts parts installed" else "Not imported yet",
-            parts > 0,
-            "Import Zip",
-            onImportPreparedZip
-        )
+            when {
+                oldCode -> "Made with an older OpenBros. It works, but the game runs better if you prepare it again."
+                onPrepareHere != null -> "Prepare the game on this device, or import the openbros-prepared.zip you made on your PC."
+                else -> "Import the openbros-prepared.zip you made on your PC from the same copy of the game."
+            },
+            if (parts > 0) "$parts parts installed" else "Not prepared yet",
+            parts > 0
+        ) {
+            if (onPrepareHere != null) {
+                SmallButton("Prepare Here", onPrepareHere, Modifier.width(158.dp), enabled = !busy && folderDone)
+            }
+            SmallButton("Import Zip", onImportPreparedZip, Modifier.width(158.dp), enabled = !busy)
+        }
     }
 }
 
@@ -917,6 +936,38 @@ private fun importPreparedCode(context: Context, stream: InputStream, installDir
     UserStorage.oldTranslationMark(context.filesDir).delete()
     UserStorage.importedZipMark(context.filesDir).writeText(stamp)
     return "Translated code imported (${res.partsImported} parts)."
+}
+
+private const val PREPARING = "Preparing the game for this device. This takes several minutes."
+
+private fun translator(context: Context) = PhoneTranslator.program(context.applicationInfo.nativeLibraryDir)
+
+/** Translates the imported game here, without a PC. Returns what to tell the player. */
+private fun prepareOnPhone(context: Context, installDir: File): String {
+    val memory = ActivityManager.MemoryInfo()
+    context.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
+    LauncherWork.report(-1f, PREPARING)
+    val result = PhoneTranslator.run(
+        program = translator(context),
+        installDir = installDir,
+        workDir = PhoneTranslator.workDir(context.filesDir),
+        soDir = UserStorage.recompSoCacheDir(context.filesDir),
+        jobs = PhoneTranslator.jobs(Runtime.getRuntime().availableProcessors(), memory.availMem, memory.totalMem),
+        isCancelled = { LauncherWork.stopped }
+    ) { done, all, secondsLeft ->
+        val left = when {
+            secondsLeft < 0 -> ""
+            secondsLeft < 60 -> " Less than a minute left."
+            else -> " About ${(secondsLeft + 59) / 60} min left."
+        }
+        LauncherWork.report(done.toFloat() / all.coerceAtLeast(1), "Preparing the game: $done of $all parts.$left")
+        PrepForegroundService.updateProgress(context, "$done of $all parts.$left")
+    }
+    if (result.ok) {
+        UserStorage.oldTranslationMark(context.filesDir).delete()
+        UserStorage.importedZipMark(context.filesDir).delete()
+    }
+    return result.message
 }
 
 /** Is there while game files are replaced: until that is done, they may be of two versions. */
@@ -1001,9 +1052,13 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
         .count { it.delete() }
 
     val copied = "Game folder synced (${todo.size} file(s) copied" + (if (gone > 0) ", $gone old mod(s) removed" else "") + ")."
-    val zip = top.firstOrNull { it.isFile && it.name.equals("openbros-prepared.zip", ignoreCase = true) } ?: return copied
-    val stamp = "${zip.length()}:${zip.lastModified()}"
     val has = UserStorage.recompSoCacheDir(context.filesDir).listFiles().orEmpty().any { it.name.endsWith(".so") }
+    val zip = top.firstOrNull { it.isFile && it.name.equals("openbros-prepared.zip", ignoreCase = true) }
+    if (zip == null) {
+        val fits = has && todo.none { (_, dst) -> dst.name in PROGRAMS }
+        return if (fits || !translator(context).canExecute()) copied else "$copied ${prepareOnPhone(context, destInstallDir)}"
+    }
+    val stamp = "${zip.length()}:${zip.lastModified()}"
     if (has) {
         val same = runCatching { UserStorage.importedZipMark(context.filesDir).readText() == stamp }.getOrDefault(false)
         if (!same || todo.any { (_, dst) -> dst.name in PROGRAMS }) {

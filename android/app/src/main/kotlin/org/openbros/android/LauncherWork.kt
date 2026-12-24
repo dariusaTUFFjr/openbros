@@ -24,6 +24,10 @@ internal object LauncherWork {
     var progress by mutableFloatStateOf(-1f)
         private set
 
+    /** The job that runs looks at [stopped]. */
+    var stoppable by mutableStateOf(false)
+        private set
+
     /** What the last import had to say, and what the last job with saves had. */
     var importStatus by mutableStateOf("")
     var saveStatus by mutableStateOf("")
@@ -51,6 +55,7 @@ internal object LauncherWork {
         }
         busy = true
         stopped = false
+        stoppable = longTask != null
         val app = context.applicationContext
         if (longTask != null) {
             PrepForegroundService.onStopRequested = { stopped = true }
@@ -64,6 +69,7 @@ internal object LauncherWork {
                     PrepForegroundService.stop(app)
                 }
                 busy = false
+                stoppable = false
                 progress = -1f
                 done(message)
                 ++changes
@@ -95,5 +101,19 @@ internal object LauncherWork {
     /** From the job's own thread. */
     fun report(part: Float) {
         main.post { if (busy) progress = part }
+    }
+
+    fun report(part: Float, text: String) {
+        main.post {
+            if (busy) {
+                progress = part
+                importStatus = text
+            }
+        }
+    }
+
+    fun stop() {
+        stopped = true
+        stoppable = false
     }
 }

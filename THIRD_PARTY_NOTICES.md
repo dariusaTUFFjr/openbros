@@ -7,10 +7,10 @@ in this repository.
 - **OpenWSE2** (`https://github.com/dariusaTUFFjr/openwse2`) — MIT License. Donor codebase for
   static x86→LLVM→ARM64 recompilation runtime concepts, SAF VFS, AAudio output, Compose launcher,
   `SaveManager`, and `VisualControlsEditor`.
-- **LLVM & LLD (LLVM 18)** — Apache-2.0 WITH LLVM-exception. Used on the PC for x86→ARM64 static
-  translation and ELF linking. Not part of the app.
-- **Zydis** — MIT License. Used on the PC for x86 PE32 instruction decoding and CFG
-  discovery. Not part of the app.
+- **LLVM & LLD (LLVM 18)** — Apache-2.0 WITH LLVM-exception. Translates the game from x86 to
+  ARM64 and links the result, on the PC and in the app. Its licence goes into the app as `licences/LLVM-LICENSE.txt`.
+- **Zydis** — MIT License, original author Florian Bernd. Reads the game's x86
+  code, on the PC and in the app.
 - **AndroidX, Jetpack Compose and WebKit** (The Android Open Source Project), **Kotlin and
   kotlinx.coroutines** (JetBrains s.r.o. and contributors), **JetBrains annotations**, **Guava
   ListenableFuture** (Google) — Apache-2.0. The text is in `licences/Apache-2.0.txt`.

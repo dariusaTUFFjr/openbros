@@ -43,3 +43,5 @@ android/app/build/
 android/app/libs/*.aar
 android/.idea/
 *.iml
+# Copied from LLVM by tools/build_android_translator.sh
+licences/LLVM-LICENSE.txt

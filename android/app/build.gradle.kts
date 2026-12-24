@@ -128,6 +128,11 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    packaging {
+        // Unpacked at installation: the translator is a program, and Android starts none from inside the APK.
+        jniLibs.useLegacyPackaging = true
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
