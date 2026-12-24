@@ -229,13 +229,13 @@ internal object ControllerPage {
 
     function words(e) { return e ? e.textContent.replace(/\s+/g, ' ').trim() : ''; }
     function tabs() {
-        return choices().filter(function (c) { return c.e.closest('.l-tab-container, .tab-container, .l-tab-button-bar') && words(c.e) && state(c) === 1; })
+        return choices().filter(function (c) { return c.e.closest('.l-tab-container, .tab-container, .l-tab-button-bar, #openbreditor .tabs') && words(c.e) && state(c) === 1; })
             .sort(function (a, b) { return a.b.left - b.b.left; }).map(function (c) { return c.e; });
     }
     function tab(dir) {
         var t = tabs(), now = -1;
         if (t.length < 2) return;
-        t.forEach(function (e, i) { if (e !== focus && /is-active|is-selected/.test(e.className)) now = i; });
+        t.forEach(function (e, i) { if (e !== focus && /is-active|is-selected|\bon\b/.test(e.className)) now = i; });
         if (now < 0) now = t.indexOf(focus);
         if (now < 0) now = tab.now || 0;
         tab.now = (now + dir + t.length) % t.length;

@@ -7,18 +7,28 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.nio.BufferUnderflowException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 data class BBSaveHeaderInfo(
     val valid: Boolean,
     val companyName: String = "",
-    val scenarioName: String = "",
     val day: Int = 1,
     val ironman: Boolean = false,
-    val saveVersion: Int = 0,
+    /** 0 to 3, or -1 when the save does not say it. */
+    val difficulty: Int = -1,
+    /** The ids of the mods it was made with. */
+    val mods: Set<String> = emptySet(),
     val error: String = ""
-)
+) {
+    /** The profile that has these mods on. */
+    val profile: String get() = ModPacks.profileOf(mods)
+}
 
 data class SaveBackupEntry(
     val file: File,
@@ -42,7 +52,7 @@ data class SaveSlotEntry(
  * (ported from OpenWSE2 `SaveManager.kt` and adapted for Battle Brothers `.sav` files).
  */
 object SaveManager {
-    private const val BB_MAGIC = 0xBA5EBA11.toInt()
+    private const val HEADER_BYTES = 1 shl 18 // with room for a long list of mods
     private const val MIRROR_PREFS = "openbros_save_mirror_sync"
     private const val MIRROR_TIME = "last copied" // no save has such a name
     private const val MIRROR_FOLDER = "OpenBros_Saves"
@@ -61,56 +71,42 @@ object SaveManager {
             return BBSaveHeaderInfo(valid = false, error = "Save file is missing or too small.")
         }
         return runCatching {
-            val maxRead = file.length().coerceAtMost(4096L).toInt()
-            val bytes = ByteArray(maxRead)
-            file.inputStream().use { input -> input.read(bytes) }
-            parseHeaderBytes(bytes)
+            val maxRead = file.length().coerceAtMost(HEADER_BYTES.toLong()).toInt()
+            parseHeaderBytes(file.inputStream().use { it.readUpTo(maxRead) })
         }.getOrElse { t ->
             BBSaveHeaderInfo(valid = false, error = t.message ?: "Unable to read save.")
         }
     }
 
+    /**
+     * What a save starts with: `bb 00 02`, a version (4 bytes), when it was made and changed (8 bytes each), its name, and
+     * a list of keys with their values. Each text has its length (2 bytes) in front.
+     */
     internal fun parseHeaderBytes(bytes: ByteArray): BBSaveHeaderInfo {
-        if (bytes.size < 16) return BBSaveHeaderInfo(valid = false, error = "Truncated save header.")
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val first = bb.int
-        val saveVer: Int = when {
-            first == BB_MAGIC -> bb.int
-            first in 40..120 -> first
-            else -> return BBSaveHeaderInfo(valid = false, error = "Not a Battle Brothers .sav file.")
+        if (bytes.size < 27) return BBSaveHeaderInfo(valid = false, error = "Truncated save header.")
+        if (bytes[0] != 0xBB.toByte() || bytes[1] != 0.toByte()) {
+            return BBSaveHeaderInfo(valid = false, error = "Not a Battle Brothers .sav file.")
         }
-
-        fun readU16Str(): String? {
-            if (bb.remaining() < 2) return null
-            val len = bb.short.toInt() and 0xFFFF
-            if (len <= 0 || len > 256 || bb.remaining() < len) return null
-            val buf = ByteArray(len)
-            bb.get(buf)
-            return String(buf, Charsets.UTF_8).trimEnd('\u0000')
+        val at = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        at.position(23)
+        fun size(): Int = at.short.toInt() and 0xFFFF
+        fun text(): String = ByteArray(size()).also(at::get).toString(Charsets.UTF_8)
+        val values = HashMap<String, String>()
+        try {
+            text() // the name of the save
+            repeat(size()) { values[text()] = text() }
+        } catch (_: BufferUnderflowException) {
+            return BBSaveHeaderInfo(valid = false, error = "The start of the save cannot be read.")
         }
-
-        val company = readU16Str() ?: ""
-        var day = 1
-        var ironman = false
-        var scenario = ""
-        if (company.isNotEmpty()) {
-            if (bb.remaining() >= 4) {
-                val candidateDay = bb.int
-                if (candidateDay in 1..100000) day = candidateDay
-            }
-            if (bb.remaining() >= 1) {
-                val b = bb.get().toInt() and 0xFF
-                if (b == 0 || b == 1) ironman = (b == 1)
-            }
-            scenario = readU16Str() ?: ""
-        }
+        val mods = values["MSU.SavedModIDs"].orEmpty().split(',').filterTo(HashSet()) { it.isNotBlank() }
+        if ("legendsVersion" in values) mods += ModPacks.LEGENDS.mods.first().id
         return BBSaveHeaderInfo(
             valid = true,
-            companyName = company,
-            scenarioName = scenario,
-            day = day,
-            ironman = ironman,
-            saveVersion = saveVer
+            companyName = values["groupname"].orEmpty(),
+            day = values["days"]?.toIntOrNull() ?: 1,
+            ironman = values["ironman"] == "1",
+            difficulty = values["difficulty"]?.toIntOrNull() ?: -1,
+            mods = mods
         )
     }
 
@@ -217,6 +213,45 @@ object SaveManager {
         }
     }
 
+    /** All saves in one zip, for a PC or another phone. */
+    fun exportAllToUri(context: Context, filesDir: File, destUri: Uri): Pair<Boolean, String> {
+        val saves = listSaves(filesDir).filter { !it.deleted }.map { it.file }
+        if (saves.isEmpty()) return false to "No saves to export yet."
+        return try {
+            context.contentResolver.openOutputStream(destUri, "wt")?.use { zipSaves(saves, it) }
+                ?: return false to "Could not open destination."
+            true to "Exported ${saves.size} saves in one zip"
+        } catch (t: Throwable) {
+            false to "Export failed: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    internal fun zipSaves(saves: List<File>, out: OutputStream) = ZipOutputStream(out).use { zip ->
+        for (save in saves) {
+            zip.putNextEntry(ZipEntry(save.name).apply { time = save.lastModified() })
+            save.inputStream().use { it.copyTo(zip, 1 shl 16) }
+            zip.closeEntry()
+        }
+    }
+
+    /** The saves of a zip, in whatever folder of it they are. None of them replaces one that is here. */
+    internal fun importZip(filesDir: File, input: InputStream): Pair<Boolean, String> {
+        val dir = primarySaveDir(filesDir)
+        var added = 0
+        val refused = ArrayList<String>()
+        ZipInputStream(input).use { zip ->
+            for (entry in generateSequence { zip.nextEntry }) {
+                val name = entry.name.substringAfterLast('/')
+                if (entry.isDirectory || !name.endsWith(".sav", ignoreCase = true)) continue
+                val bytes = zip.readUpTo(MAX_SAVE_BYTES + 1)
+                val good = bytes.size <= MAX_SAVE_BYTES && parseHeaderBytes(bytes).valid
+                if (good && writeAtomicWithBackup(File(dir, freeName(dir, name)), bytes)) ++added else refused += name
+            }
+        }
+        val bad = if (refused.isEmpty()) "" else " Refused: ${refused.joinToString()}."
+        return (added > 0) to (if (added > 0) "Imported $added saves.$bad" else "There is no save in this zip.$bad")
+    }
+
     fun importSaveFromUri(
         context: Context,
         srcUri: Uri,
@@ -224,6 +259,11 @@ object SaveManager {
         targetFileName: String
     ): Pair<Boolean, String> {
         val bytes = try {
+            val zipped = context.contentResolver.openInputStream(srcUri)?.use { it.read() == 'P'.code && it.read() == 'K'.code }
+            if (zipped == true) {
+                return context.contentResolver.openInputStream(srcUri)?.use { importZip(filesDir, it) }
+                    ?: (false to "Could not read selected file.")
+            }
             context.contentResolver.openInputStream(srcUri)?.use { it.readUpTo(MAX_SAVE_BYTES + 1) }
                 ?: return false to "Could not read selected file."
         } catch (t: Throwable) {

@@ -375,14 +375,38 @@ std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, cons
     std::set<std::uint32_t> table_targets;  // switch cases: their addresses are only used by the table
     std::vector<std::pair<std::uint32_t, std::uint32_t>> data_ranges;  // inline jump tables in .text
 
+    // `longjmp` goes on behind the call of `_setjmp3`, which no address in the file names.
+    std::set<std::uint32_t> setjmp_slots;
+    std::set<std::uint32_t> after_setjmp;
+    for (const auto& import : img.imports) {
+        if (import.name == "_setjmp3" || import.name == "_setjmp") setjmp_slots.insert(loaded_base + import.iat_rva);
+    }
+    const auto uses_setjmp_slot = [&](const DInsn32& d) {
+        if (d.ins.operand_count_visible < 1U || d.ops[0].type != ZYDIS_OPERAND_TYPE_MEMORY) return false;
+        const auto& m = d.ops[0].mem;
+        return m.base == ZYDIS_REGISTER_NONE && m.index == ZYDIS_REGISTER_NONE && m.disp.has_displacement &&
+               setjmp_slots.count(static_cast<std::uint32_t>(m.disp.value)) != 0U;
+    };
+    // Directly, or through the linker's `jmp [slot]`.
+    const auto calls_setjmp = [&](const DInsn32& d) {
+        if (d.ins.meta.category != ZYDIS_CATEGORY_CALL) return false;
+        if (uses_setjmp_slot(d)) return true;
+        if (d.ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        const std::uint32_t target = d.next() + static_cast<std::uint32_t>(d.ops[0].imm.value.s);
+        DInsn32 thunk{};
+        return view.in_text(target) && disc.decode(target, thunk) && thunk.ins.mnemonic == ZYDIS_MNEMONIC_JMP &&
+               uses_setjmp_slot(thunk);
+    };
+
     auto expand_queue = [&](std::deque<std::uint32_t>& q) {
         while (!q.empty()) {
             const std::uint32_t fn_va = q.front();
             q.pop_front();
             if (!scanned.insert(fn_va).second) continue;
             const DFunction32 fn = disc.discover(fn_va, entries);
-            for (const auto& [iva, _] : fn.insns) {
+            for (const auto& [iva, d] : fn.insns) {
                 known_insns.insert(iva);
+                if (!setjmp_slots.empty() && calls_setjmp(d)) after_setjmp.insert(d.next());
             }
             for (const auto& jt : fn.jump_tables) {
                 table_targets.insert(jt.targets.begin(), jt.targets.end());
@@ -464,7 +488,7 @@ std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, cons
         expand_queue(queue);
     }
     if (interior != nullptr) {
-        interior->clear();
+        *interior = after_setjmp;
         for (const std::uint32_t rel_rva : img.reloc_text_targets) {
             const std::uint32_t va = loaded_base + rel_rva;
             if (known_insns.count(va) != 0U && entries.count(va) == 0U && table_targets.count(va) == 0U &&

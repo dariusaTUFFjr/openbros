@@ -65,7 +65,7 @@ internal class GameController(
             val (w, h) = screen()
             if (active) OpenBrosNative.nativeOnPointerOverPage(fx * w, fy * h)
         }
-        bridge.onPadBack = { tapKey(VK_ESCAPE) }
+        bridge.onPadBack = { if (bridge.editorOpen) bridge.editorBack() else tapKey(VK_ESCAPE) }
         bridge.onPadTick = { strength -> rumble(if (strength > 1) 18 else 8, if (strength > 1) 110 else 50) }
     }
 

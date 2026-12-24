@@ -6,7 +6,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class SaveManagerTest {
     @get:Rule
@@ -86,5 +89,100 @@ class SaveManagerTest {
         assertEquals("Bears_3.sav", SaveManager.freeName(dir, "Bears.sav"))
         assertEquals("a_b_c_.sav", SaveManager.freeName(dir, "a/b\\c?.SAV"))
         assertEquals("imported_company.sav", SaveManager.freeName(dir, "..sav"))
+    }
+
+    /** The start of a save as the game writes it. */
+    private fun header(vararg values: Pair<String, String>): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun number(v: Long, bytes: Int) = repeat(bytes) { out.write((v shr (8 * it)).toInt() and 0xFF) }
+        fun text(s: String) = s.toByteArray().let { number(it.size.toLong(), 2); out.write(it) }
+        out.write(byteArrayOf(0xBB.toByte(), 0, 2))
+        number(65, 4)
+        number(1_798_122_590, 8)
+        number(1_798_122_590, 8)
+        text("bears")
+        number(values.size.toLong(), 2)
+        for ((k, v) in values) { text(k); text(v) }
+        out.write(ByteArray(40))
+        return out.toByteArray()
+    }
+
+    @Test
+    fun theHeaderTellsCompanyDayAndMods() {
+        val info = SaveManager.parseHeaderBytes(
+            header(
+                "MSU.SavedModIDs" to "vanilla,dlc_unhold,mod_legends,mod_legends_assets,mod_msu,mod_modern_hooks",
+                "days" to "12", "difficulty" to "2", "groupname" to "Bären", "ironman" to "1"
+            )
+        )
+        assertTrue(info.valid)
+        assertEquals("Bären", info.companyName)
+        assertEquals(12, info.day)
+        assertEquals(2, info.difficulty)
+        assertTrue(info.ironman)
+        assertEquals("Legends", info.profile)
+    }
+
+    @Test
+    fun aSaveBelongsToTheProfileWithItsMods() {
+        fun profile(ids: String) = SaveManager.parseHeaderBytes(header("MSU.SavedModIDs" to ids)).profile
+        assertEquals("Vanilla", SaveManager.parseHeaderBytes(header("days" to "1")).profile)
+        assertEquals("Vanilla", profile("vanilla,dlc_desert"))
+        assertEquals("Reforged", profile("mod_reforged,mod_reforged_assets,mod_msu,mod_upd,dlc_desert"))
+        assertEquals("Custom", profile("mod_reforged,mod_reforged_assets,mod_msu,mod_other"))
+        assertEquals("Custom", profile("mod_msu"))
+        assertEquals("Legends", SaveManager.parseHeaderBytes(header("legendsVersion" to "19")).profile)
+    }
+
+    @Test
+    fun aDamagedHeaderIsNoCrash() {
+        val whole = header("days" to "12", "groupname" to "Bears")
+        for (size in 0 until whole.size - 40) assertFalse(SaveManager.parseHeaderBytes(whole.copyOf(size)).valid)
+        assertFalse(SaveManager.parseHeaderBytes(ByteArray(100) { 0x41 }).valid)
+    }
+
+    @Test
+    fun allSavesGoIntoAZipAndComeBack() {
+        val a = header("days" to "1")
+        val b = header("days" to "2")
+        save("a.sav").writeBytes(a)
+        save("b.sav").writeBytes(b)
+        val zip = ByteArrayOutputStream()
+        SaveManager.zipSaves(listOf(save("a.sav"), save("b.sav")), zip)
+        save("b.sav").delete()
+        assertTrue(SaveManager.importZip(folder.root, zip.toByteArray().inputStream()).first)
+        assertEquals(setOf("a.sav", "a_2.sav", "b.sav"), dir.list()!!.toSet()) // the one that is here stays
+        assertTrue(save("a_2.sav").readBytes().contentEquals(a))
+        assertTrue(save("b.sav").readBytes().contentEquals(b))
+    }
+
+    @Test
+    fun aZipCannotWriteAnywhereElse() {
+        val zip = ByteArrayOutputStream()
+        ZipOutputStream(zip).use {
+            for (name in listOf("../../evil.sav", "folder/good.sav", "readme.txt", "bad.sav")) {
+                it.putNextEntry(ZipEntry(name))
+                it.write(if (name == "bad.sav") ByteArray(100) else header("days" to "3"))
+            }
+        }
+        val (ok, text) = SaveManager.importZip(folder.root, zip.toByteArray().inputStream())
+        assertTrue(ok)
+        assertTrue(text, text.contains("bad.sav"))
+        assertEquals(setOf("evil.sav", "good.sav"), dir.list()!!.toSet())
+    }
+
+    @Test
+    fun theEditorIsNoModOfThePlayer() {
+        val install = File(folder.root, "install")
+        val data = File(install, "data").apply { mkdirs() }
+        File(data, "mine.zip").writeBytes(byteArrayOf(1))
+        EditorFiles.install(install, "local a = 1;".toByteArray())
+        val zip = File(data, EditorFiles.ZIP)
+        val first = zip.readBytes()
+        EditorFiles.install(install, "local a = 1;".toByteArray())
+        assertTrue(first.contentEquals(zip.readBytes()))
+        assertEquals(setOf("mine.zip", EditorFiles.ZIP), data.list()!!.toSet())
+        assertEquals(listOf("data/mine.zip"), BBModManager.computeEffectiveHideList(install, folder.root, "Vanilla"))
+        assertEquals(listOf("mine.zip"), BBModManager.scanMods(install, folder.root, "Custom").map { it.fileName })
     }
 }

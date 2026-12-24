@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import org.openbros.android.launcher.BBModManager
+import org.openbros.android.launcher.EditorFiles
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
 import org.openbros.android.launcher.ui.GameMenuArt
@@ -89,6 +90,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var showQuickOptions by mutableStateOf(false)
     private var showKeyboard by mutableStateOf(false)
     private var realKeyboard by mutableStateOf(false)
+    private var editorOpen by mutableStateOf(false)
     private var keyboardDown by mutableStateOf(emptySet<Int>())
     private val heldKeys = HeldKeys(KEYBOARD_MODIFIERS, ::sendKeyboardKey)
     private var stopReason by mutableStateOf<String?>(null)
@@ -98,6 +100,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     internal companion object {
         /** Game screens that exist in this process. */
         val openScreens = AtomicInteger()
+
+        /** Name of a save, without `.sav`, to load and to open in OpenBreditor. */
+        const val EXTRA_EDIT_SAVE = "edit_save"
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -130,6 +135,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         GameKeepAliveService.start(this)
 
         val installDir = File(filesDir, "bb/install")
+        val editor = EditorFiles.load(this)
+        EditorFiles.install(installDir, editor.script)
         OpenBrosNative.callback = this
         if (OpenBrosNative.loaded) {
             val hidden = BBModManager.computeEffectiveHideList(installDir, filesDir, activeProfile)
@@ -149,6 +156,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 stopReason != null -> finish()
                 showQuickOptions -> toggleQuickOptions()
                 showKeyboard -> hideKeyboard()
+                coherentBridge.editorOpen -> coherentBridge.editorBack()
                 // Escape closes a dialog of the game or opens its own menu.
                 nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
                 else -> showQuickOptions = true // still loading: the way out
@@ -179,6 +187,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     OpenBrosNative.nativeOnCoherentCall(callId, name, argsJson)
                 }
             },
+            editorPage = { editor.page },
             onTextFocus = ::showSoftKeyboard,
             onPageLost = {
                 loading = false
@@ -188,6 +197,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             onReady = {
                 // `endLoading` normally comes with the main menu. This is for a page that never says it is there.
                 rootContainer.postDelayed(::endLoading, 180_000)
+                intent.getStringExtra(EXTRA_EDIT_SAVE)?.let(coherentBridge::startEditor)
+                intent.removeExtra(EXTRA_EDIT_SAVE) // once, not each time the page loads
                 // The window may have changed its size while the game started.
                 coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(currentSurfaceWidth, currentSurfaceHeight)
             }
@@ -243,6 +254,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
         coherentBridge.onFirstScreen = ::endLoading
         coherentBridge.onOpenOptions = { if (!showQuickOptions) toggleQuickOptions() }
+        coherentBridge.onEditor = { open ->
+            editorOpen = open
+            letKeysGo() // the editor gets them now, the game never hears that they were let go
+        }
 
         overlayContainer = FrameLayout(this)
         composeHud = ComposeView(this).apply {
@@ -251,7 +266,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     GameLoadingOverlay(visible = loading && stopReason == null)
                     stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                     val gameInFront = !loading && !showQuickOptions && stopReason == null
-                    ScreenKeyboardButton(gameInFront && quickOptionsState.keyboardButton && !showKeyboard && !realKeyboard) { showKeyboard = true }
+                    ScreenKeyboardButton(gameInFront && !editorOpen && quickOptionsState.keyboardButton && !showKeyboard && !realKeyboard) { showKeyboard = true }
                     ScreenKeyboard(
                         visible = gameInFront && showKeyboard,
                         down = keyboardDown,
@@ -572,12 +587,18 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private fun sendKey(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         val up = event.action == KeyEvent.ACTION_UP
+        if (coherentBridge.editorOpen && event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (down && event.repeatCount == 0) coherentBridge.editorBack()
+            return true
+        }
         // Typing into a text field of the game's HTML UI, for example a company name.
         if (coherentBridge.textFieldFocused && !KeyEvent.isGamepadButton(event.keyCode)) {
             focusPage()
             super.dispatchKeyEvent(event)
             return true
         }
+        // The game under OpenBreditor must not hear any key.
+        if (coherentBridge.editorOpen && (down || up)) return NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk != 0
         if (OpenBrosNative.loaded && (down || up)) {
             val vk = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
             if (vk != 0) {

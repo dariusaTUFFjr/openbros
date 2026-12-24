@@ -116,7 +116,7 @@ const char* insn32_gated_ext(const DInsn32& d);
 // Collects all reachable PE32 function entries from entry point, exports, TLS callbacks,
 // `.reloc` `.text` pointer seeds, and recursive direct calls.
 // `interior` receives address-taken code inside those functions: thunk targets reached first through
-// a tail jump, and C++ catch / `__except` continuations. They need a dispatch entry of their own, but
+// a tail jump, C++ catch / `__except` continuations, and where `longjmp` arrives. They need a dispatch entry of their own, but
 // must not be passed as `known_entries` to `discover`, or loops through them become nested calls.
 std::set<std::uint32_t> collect_function_entries32(const ImageView32& view, const Pe32Image& img,
                                                    std::uint32_t loaded_base,

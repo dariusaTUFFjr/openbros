@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,8 +20,33 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.SaveBackupEntry
 import org.openbros.android.launcher.SaveSlotEntry
+
+private val DIFFICULTIES = listOf("Beginner", "Veteran", "Expert", "Legendary")
+
+internal fun SaveSlotEntry.details(): String =
+    listOfNotNull("Day ${header.day}", DIFFICULTIES.getOrNull(header.difficulty)).joinToString(" • ")
+
+internal fun SaveSlotEntry.title(): String = header.companyName.ifBlank { fileName.removeSuffix(".sav") }
+
+/** The saves below the name of the profile that has their mods, in the order of the profiles. Newest first in each. */
+internal fun LazyListScope.savesByProfile(saves: List<SaveSlotEntry>, slot: @Composable (SaveSlotEntry) -> Unit) {
+    for (profile in BBModManager.DEFAULT_PROFILES) {
+        val here = saves.filter { it.header.valid && it.header.profile == profile }
+        section(profile, here, slot)
+    }
+    section("Other Files", saves.filter { !it.header.valid }, slot)
+}
+
+private fun LazyListScope.section(title: String, saves: List<SaveSlotEntry>, slot: @Composable (SaveSlotEntry) -> Unit) {
+    if (saves.isEmpty()) return
+    item(key = "profile/$title") {
+        Text(title, Modifier.padding(top = 6.dp), LocalObsColors.current.accent, style = MaterialTheme.typography.titleLarge)
+    }
+    items(saves, key = { "save/${it.fileName}" }) { slot(it) }
+}
 
 /** Saves and their crash backups: import, export, delete, restore. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -32,6 +58,7 @@ fun SaveGamesPage(
     lastCopiedMs: Long,
     onImportSave: () -> Unit,
     onExportSave: (SaveSlotEntry) -> Unit,
+    onExportAll: () -> Unit,
     onRestoreBackup: (SaveSlotEntry, SaveBackupEntry) -> Unit,
     onDeleteSlot: (SaveSlotEntry) -> Unit,
     onSyncMirror: () -> Unit
@@ -49,7 +76,8 @@ fun SaveGamesPage(
         item(key = "actions") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SmallButton("Import Save", onImportSave)
+                    SmallButton("Import", onImportSave)
+                    if (saves.any { !it.deleted }) SmallButton("Export All", onExportAll)
                     if (mirrorConfigured) SmallButton("Copy To My Folder", onSyncMirror)
                 }
                 if (statusMessage.isNotBlank()) {
@@ -70,11 +98,11 @@ fun SaveGamesPage(
                 }
             }
         }
-        items(saves, key = { "save/${it.fileName}" }) { slot ->
-            MenuCard(Modifier.fillMaxWidth().animateItem()) {
+        savesByProfile(saves) { slot ->
+            MenuCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = slot.header.companyName.ifBlank { slot.fileName } + if (slot.deleted) " (deleted)" else "",
+                        text = slot.title() + if (slot.deleted) " (deleted)" else "",
                         color = colors.accent,
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
@@ -84,7 +112,7 @@ fun SaveGamesPage(
                     }
                 }
                 Text(
-                    text = (if (slot.header.companyName.isBlank()) "" else "${slot.fileName} • Day ${slot.header.day} • ") +
+                    text = (if (slot.header.valid) "${slot.fileName} • ${slot.details()} • " else "") +
                         (if (slot.deleted) "" else "${slot.sizeBytes / 1024} KB • ") + date(slot.lastModifiedMs),
                     color = colors.textSecondary,
                     style = MaterialTheme.typography.bodySmall

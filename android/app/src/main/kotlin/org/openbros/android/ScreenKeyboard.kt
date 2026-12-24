@@ -256,7 +256,7 @@ private fun RowScope.Cap(label: String, width: Float, lit: Boolean, own: Boolean
             .offset(y = if (own) 0.dp else sunk - 1.dp), // the middle of the cap, above its side
         contentAlignment = Alignment.Center,
     ) {
-        val size = if (label.length > 2) 12.sp else 16.sp
+        val size = if (width < 1f && label.length > 3) 10.sp else if (own || label.length > 2) 12.sp else 16.sp
         Text(
             label,
             Modifier.centerCapitals(size),

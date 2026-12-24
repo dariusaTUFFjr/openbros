@@ -314,6 +314,36 @@ void compare(const Snippet& s, const Registers& cpu, const CpuState& ours, bool 
     if (((read<u32>(cpu.fx + 24) ^ ours.mxcsr) & 0xFFC0U) != 0U) out.add("mxcsr", read<u32>(cpu.fx + 24), ours.mxcsr);
 }
 
+// `longjmp` arrives behind the call of `_setjmp3`, so that place needs an entry of its own. No other call does.
+bool longjmp_can_arrive() {
+    constexpr u32 kBase = 0x00400000U;
+    std::vector<u8> image(0x3000U, 0xCCU);
+    const auto code = [&image](std::size_t at, std::initializer_list<int> bytes) {
+        for (const int b : bytes) image[at++] = static_cast<u8>(b);
+    };
+    code(0x1000U, {0xE8, 0x1B, 0, 0, 0,                   // call 0x401020
+                   0xFF, 0x15, 0x00, 0x20, 0x40, 0x00,    // call [_setjmp3]
+                   0xFF, 0x15, 0x04, 0x20, 0x40, 0x00,    // call [other]
+                   0xC3});
+    code(0x1020U, {0xFF, 0x25, 0x00, 0x20, 0x40, 0x00});  // jmp [_setjmp3]
+    Pe32Image img{};
+    img.entry_rva = 0x1000U;
+    img.sections.push_back({".text", 0x1000U, 0x1000U, 0x1000U, 0x1000U, 0x60000020U});
+    for (const u32 slot : {0x2000U, 0x2004U}) {
+        Pe32ImportEntry import{};
+        import.dll = "msvcr.dll";
+        import.name = slot == 0x2000U ? "_setjmp3" : "other";
+        import.iat_rva = slot;
+        img.imports.push_back(import);
+    }
+    const auto [lo, hi] = text_range32(img, kBase);
+    const ImageView32 view(image.data(), kBase, image.size(), lo, hi);
+    std::set<u32> interior;
+    collect_function_entries32(view, img, kBase, &interior);
+    return interior.count(kBase + 0x1005U) != 0U && interior.count(kBase + 0x100BU) != 0U &&
+           interior.count(kBase + 0x1011U) == 0U;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -342,6 +372,10 @@ int main(int argc, char** argv) {
 
     // Translate
     int failures = 0;
+    if (!longjmp_can_arrive()) {
+        std::fprintf(stderr, "longjmp has no place to arrive\n");
+        ++failures;
+    }
     ImageView32 view(code.data(), kCode, code.size(), kCode, kCode + static_cast<u32>(code.size()));
     ImageInfo32 info{};
     info.base = kCode;

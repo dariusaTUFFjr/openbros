@@ -32,6 +32,8 @@ class CoherentWebViewBridge(
     private val webView: WebView,
     private val assetLoader: (virtualPath: String) -> ByteArray?,
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
+    /** OpenBreditor's part of the page, as HTML for its head. */
+    private val editorPage: () -> String = { "" },
     private val onTextFocus: (focused: Boolean, fieldY: Float) -> Unit,
     private val onReady: () -> Unit,
     /** Android ended the page's process, or it crashed. The page cannot come back. */
@@ -145,6 +147,7 @@ class CoherentWebViewBridge(
             worldPointer = WorldPointer.ON
             textFieldFocused = false
             waiting.clear()
+            editorOpen = false
             webView.loadUrl("https://$VIRTUAL_HOST/$cleaned")
         }
     }
@@ -202,7 +205,7 @@ class CoherentWebViewBridge(
         val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
             "<style>$PAGE_CSS${ControllerPage.CSS}</style>" +
             "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>" +
-            "<script>${ControllerPage.JS}</script>"
+            "<script>${ControllerPage.JS}</script>" + editorPage()
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
 
@@ -275,6 +278,17 @@ class CoherentWebViewBridge(
 
     /** "OpenBros Options" in the game's own menu. */
     var onOpenOptions: () -> Unit = {}
+
+    /** OpenBreditor covers the game. */
+    var editorOpen = false
+        private set
+    var onEditor: (open: Boolean) -> Unit = {}
+
+    /** Main thread. Closes what is on top in OpenBreditor, or asks whether the changes shall be kept. */
+    fun editorBack() = webView.evaluateJavascript("window.OpenBreditor && OpenBreditor.back()", null)
+
+    /** Main thread. Loads the save [file] when the main menu is there, and opens OpenBreditor. */
+    fun startEditor(file: String) = webView.evaluateJavascript("window.OpenBreditor && OpenBreditor.start(${escapeJsString(file)})", null)
     var onPadTick: (strength: Int) -> Unit = {}
 
     /** A command for `ControllerPage`; `args` as JavaScript. */
@@ -306,6 +320,14 @@ class CoherentWebViewBridge(
         @JavascriptInterface
         fun openOptions() {
             webView.post { onOpenOptions() }
+        }
+
+        @JavascriptInterface
+        fun editor(open: Boolean) {
+            webView.post {
+                editorOpen = open
+                onEditor(open)
+            }
         }
 
         @JavascriptInterface
@@ -837,6 +859,10 @@ class CoherentWebViewBridge(
                                 row.children().createTextButton('OpenBros Options', function() {
                                     window.OpenBrosNative.openOptions();
                                 }, '', 4);
+                                if (name !== 'createWorldMapMenuButtons' || !window.OpenBreditor) return result;
+                                var second = window.jQuery('<div class="row"><div class="l-center"></div></div>');
+                                row.after(second);
+                                second.children().createTextButton('OpenBreditor', function() { window.OpenBreditor.open(); }, '', 4);
                             } catch (e) { console.error('No entry for the options: ' + e); }
                             return result;
                         };

@@ -93,7 +93,7 @@ object BBModManager {
         val hidden = loadHiddenMods(filesDir, profileName)
         val isVanilla = profileName.equals("Vanilla", ignoreCase = true)
         val zips = (dataDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.lowercase().endsWith(".zip") }
+            .filter { it.isFile && it.name.lowercase().endsWith(".zip") && it.name != EditorFiles.ZIP }
             .sortedBy { it.name.lowercase() }
             .associateWith(ModPacks::scriptsIn)
         val chosen = ModPacks.of(profileName)?.let { ModPacks.choose(it, zips) }

@@ -59,6 +59,19 @@ object ModPacks {
     private val ALL = listOf(LEGENDS, REFORGED)
     private val SCRIPTS = ALL.flatMap { it.mods }.map { it.script }.distinct()
 
+    /**
+     * The profile for a save that was made with these mods. One with other mods than those of Legends or Reforged belongs
+     * to the player's own.
+     */
+    fun profileOf(ids: Set<String>): String {
+        val mods = ids.filter { it != "vanilla" && !it.startsWith("dlc_") }
+        if (mods.isEmpty()) return "Vanilla"
+        return ALL.firstOrNull { pack ->
+            val main = pack.mods.first().id
+            main in mods && mods.all { id -> id.startsWith(main) || pack.mods.any { it.id == id } }
+        }?.name ?: BBModManager.CUSTOM
+    }
+
     fun of(profile: String): ModPack? = ALL.firstOrNull { it.name.equals(profile, ignoreCase = true) }
 
     private val known = ConcurrentHashMap<String, Set<String>>()

@@ -119,6 +119,7 @@ import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.SaveManager
 import org.openbros.android.launcher.SaveSlotEntry
 import org.openbros.android.launcher.UserStorage
+import org.openbros.android.launcher.ui.EditorPage
 import org.openbros.android.launcher.ui.GameMenuArt
 import org.openbros.android.launcher.ui.LauncherFocusBridge
 import org.openbros.android.launcher.ui.LauncherGamepadKeys
@@ -156,6 +157,7 @@ private enum class LauncherStage { LOADING, SETUP, MENU }
 private enum class LauncherPage(val title: String) {
     MENU(""),
     SAVES("Saved Games"),
+    EDITOR("OpenBreditor"),
     MODS("Mods"),
     OPTIONS("Options"),
     FILES("Game Files"),
@@ -215,9 +217,10 @@ class OpenBrosLauncherActivity : ComponentActivity() {
         setContent {
             OpenBrosLauncherScreen(
                 context = this,
-                onLaunchGame = { cfg, artSeed ->
+                onLaunchGame = { cfg, artSeed, editSave ->
                     val intent = Intent(this, RecompGameActivity::class.java).apply {
                         putExtra("profile", cfg.activeProfile)
+                        putExtra(RecompGameActivity.EXTRA_EDIT_SAVE, editSave)
                         putExtra("art_seed", artSeed)
                         putExtra("ui_scale_percent", cfg.uiScalePercent)
                         putExtra("scaled_ui", cfg.scaledUi)
@@ -243,7 +246,8 @@ class OpenBrosLauncherActivity : ComponentActivity() {
 @Composable
 private fun OpenBrosLauncherScreen(
     context: Context,
-    onLaunchGame: (config: OpenBrosConfig, artSeed: Int) -> Unit,
+    /** With the name of a save, that one opens in OpenBreditor. */
+    onLaunchGame: (config: OpenBrosConfig, artSeed: Int, editSave: String?) -> Unit,
     onQuit: () -> Unit
 ) {
     var page by rememberSaveable { mutableStateOf(LauncherPage.MENU) }
@@ -422,6 +426,12 @@ private fun OpenBrosLauncherScreen(
         exportPendingSave = null
     }
 
+    val exportAllLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) inBackground({ SaveManager.exportAllToUri(context, context.filesDir, uri).second }) { LauncherWork.saveStatus = it }
+    }
+
     fun updateConfig(next: OpenBrosConfig) {
         config = next
         BBConfigCodec.save(context, next)
@@ -524,7 +534,7 @@ private fun OpenBrosLauncherScreen(
                         LauncherPage.MENU -> MainMenu(
                             intro = intro,
                             focusOn = lastPage,
-                            onPlay = { if (!LauncherWork.busy) onLaunchGame(config, artSeed) }, // not with half a game
+                            onPlay = { if (!LauncherWork.busy) onLaunchGame(config, artSeed, null) }, // not with half a game
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
@@ -543,6 +553,7 @@ private fun OpenBrosLauncherScreen(
                                     exportPendingSave = slot.fileName
                                     exportSaveLauncher.launch(slot.fileName)
                                 },
+                                onExportAll = { exportAllLauncher.launch("openbros-saves.zip") },
                                 onRestoreBackup = { slot, bak ->
                                     confirm = Confirmation(
                                         "Restore this backup?",
@@ -571,6 +582,29 @@ private fun OpenBrosLauncherScreen(
                                     }
                                 },
                                 onSyncMirror = { copySaves(quiet = false) }
+                            )
+                        }
+                        LauncherPage.EDITOR -> PageDialog(
+                            current, "Edit the brothers of a save", { goTo(LauncherPage.MENU) }
+                        ) {
+                            // How many parts each profile lacks. Custom has what the player chose.
+                            val lacking = remember(installDir, dlcs, LauncherWork.changes) {
+                                BBModManager.DEFAULT_PROFILES.associateWith { name ->
+                                    val its = BBModManager.scanMods(installDir, context.filesDir, name)
+                                    ModPacks.check(name, its, dlcs).sumOf { it.problems }
+                                }
+                            }
+                            EditorPage(
+                                saves = remember(saves) { saves.filter { !it.deleted && it.header.valid } },
+                                problemOf = { profile ->
+                                    val parts = lacking[profile] ?: 0
+                                    if (parts == 0) null else "$profile needs $parts more ${if (parts == 1) "part" else "parts"}: see Mods"
+                                },
+                                onEdit = { slot ->
+                                    if (!LauncherWork.busy) onLaunchGame(
+                                        config.copy(activeProfile = slot.header.profile), artSeed, slot.fileName.dropLast(4)
+                                    )
+                                }
                             )
                         }
                         LauncherPage.MODS -> PageDialog(
@@ -660,7 +694,7 @@ private fun MainMenu(
     val art = LocalGameMenuArt.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (maxHeight < 540.dp && maxWidth > maxHeight) {
-            val rowHeight = ((maxHeight - 50.dp) / 7.3f).coerceIn(38.dp, 52.dp)
+            val rowHeight = ((maxHeight - 50.dp) / 8.3f).coerceIn(38.dp, 52.dp)
             Row(Modifier.fillMaxSize()) {
                 Column(
                     Modifier.weight(1f).fillMaxHeight().padding(16.dp),
@@ -719,7 +753,7 @@ private fun MainMenu(
                         .padding(top = unit * 26.5f)
                         .width(unit * 23f)
                 ) {
-                    MenuButtons(intro, focusOn, unit * 4.4f, textSize, onPlay, onOpen, onQuit)
+                    MenuButtons(intro, focusOn, unit * 3.85f, textSize, onPlay, onOpen, onQuit)
                 }
             }
             statusLine(
@@ -763,7 +797,7 @@ private fun MenuButtons(
         Entry(i + 2, item.title, item) { onOpen(item) }
     }
     Spacer(Modifier.height(rowHeight * 0.3f))
-    Entry(7, "Quit", null, onQuit)
+    Entry(LauncherPage.entries.size + 1, "Quit", null, onQuit)
 }
 
 /** Puts the focus on an element when a gamepad is connected; touch users never see a stray highlight. */
