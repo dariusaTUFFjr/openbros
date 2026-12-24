@@ -161,16 +161,28 @@ private fun counted(n: Int, what: String) = "$n $what" + if (n == 1) "" else "s"
 
 /** Whether the mods of a save are there. [lacking]: how many parts each profile still needs. */
 private class EditorMods(private val lacking: Map<String, Int>, private val customIsSet: Boolean, private val inCustom: Set<String>?) {
-    fun problemOf(slot: SaveSlotEntry): EditProblem? {
+    /** With what a save opens. Before Custom was set up, the big mod it was made with is the nearest there is. */
+    fun profileFor(slot: SaveSlotEntry): String {
         val profile = slot.header.profile
+        return if (profile == BBModManager.CUSTOM && !customIsSet) ModPacks.packOf(slot.header.mods)?.name ?: profile else profile
+    }
+
+    private fun without(mods: List<String>, profile: String): EditProblem? {
+        if (mods.isEmpty()) return null
+        val names = mods.take(3).joinToString { ModPacks.nameOfId(it) ?: it } + if (mods.size > 3) " and ${mods.size - 3} more" else ""
+        return EditProblem("Made with mods that $profile does not have on: $names", false)
+    }
+
+    fun problemOf(slot: SaveSlotEntry): EditProblem? {
+        val profile = profileFor(slot)
         val parts = lacking[profile] ?: 0
         if (parts > 0) return EditProblem("$profile needs ${counted(parts, "more part")}: see Mods", true)
+        ModPacks.of(profile)?.let { return without(ModPacks.notIn(it, slot.header.mods), profile) }
         if (profile != BBModManager.CUSTOM) return null
         if (!customIsSet) return EditProblem("Made with other mods than Legends or Reforged have. Choose them in Mods, under Custom.", true)
-        val missing = slot.header.mods.filter { it != "vanilla" && !it.startsWith("dlc_") && it !in (inCustom ?: return null) }
-        if (missing.isEmpty()) return null
-        val names = missing.take(3).joinToString { ModPacks.nameOfId(it) ?: it } + if (missing.size > 3) " and ${missing.size - 3} more" else ""
-        return EditProblem("Made with mods that Custom does not have on: $names", false)
+        val on = inCustom ?: return null
+        val helpers = ModPacks.packOf(slot.header.mods)?.helpers.orEmpty()
+        return without(slot.header.mods.filter { it != "vanilla" && !it.startsWith("dlc_") && it !in on && it !in helpers }.sorted(), profile)
     }
 
     companion object {
@@ -330,7 +342,7 @@ private fun OpenBrosLauncherScreen(
         }
     }
     val saves: List<SaveSlotEntry> by produceState(emptyList(), LauncherWork.changes) {
-        value = withContext(Dispatchers.IO) { SaveManager.listSaves(context.filesDir) }
+        value = withContext(Dispatchers.IO) { SaveManager.listSaves(context.filesDir).filter { !it.header.settings } }
     }
     // The menu pictures come from the player's own game files; reload when those change.
     val artSeed = rememberSaveable { Random.nextInt() }
@@ -629,7 +641,7 @@ private fun OpenBrosLauncherScreen(
                                 problemOf = { slot -> state?.problemOf(slot) },
                                 onEdit = { slot ->
                                     if (!LauncherWork.busy) onLaunchGame(
-                                        config.copy(activeProfile = slot.header.profile), artSeed, slot.fileName.dropLast(4)
+                                        config.copy(activeProfile = state?.profileFor(slot) ?: slot.header.profile), artSeed, slot.fileName.dropLast(4)
                                     )
                                 }
                             )

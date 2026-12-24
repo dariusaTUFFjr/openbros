@@ -137,6 +137,8 @@ class SaveManagerTest {
     @Test
     fun aDamagedHeaderIsNoCrash() {
         val whole = header("days" to "12", "groupname" to "Bears")
+        assertFalse(SaveManager.parseHeaderBytes(whole).settings)
+        assertTrue(SaveManager.parseHeaderBytes(header("version" to "1")).settings)
         for (size in 0 until whole.size - 40) assertFalse(SaveManager.parseHeaderBytes(whole.copyOf(size)).valid)
         assertFalse(SaveManager.parseHeaderBytes(ByteArray(100) { 0x41 }).valid)
     }

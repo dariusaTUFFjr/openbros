@@ -1401,7 +1401,7 @@
 // All that a page shows, in one answer.
 ::OpenBreditor.Ops.all <- function( _r )
 {
-	local O = ::OpenBreditor.Ops, state = O.state(_r), id = _r.id;
+	local O = ::OpenBreditor.Ops, state = O.state(_r), id = "id" in _r ? _r.id : null;
 	local there = false;
 	foreach( b in state.bros ) if (b.id == id) there = true;
 	if (!there) id = state.bros[0].id;

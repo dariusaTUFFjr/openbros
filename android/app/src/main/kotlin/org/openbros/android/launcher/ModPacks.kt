@@ -8,7 +8,11 @@ import java.util.zip.ZipFile
 class PackMod(val name: String, val id: String, val script: String)
 
 /** A big mod with everything that it asks for when the game starts. The first of [mods] is the mod itself. */
-class ModPack(val name: String, val mods: List<PackMod>, val archives: List<String>)
+class ModPack(
+    val name: String, val mods: List<PackMod>, val archives: List<String>,
+    /** What its zips register besides, for themselves. */
+    val helpers: Set<String> = emptySet(),
+)
 
 enum class PartState { ON, OFF, MISSING }
 
@@ -36,6 +40,7 @@ object ModPacks {
             MODERN_HOOKS,
         ),
         EXPANSIONS,
+        setOf("mod_hooks", "mod_legends_compat_check", "mod_legends_load_order_fix"),
     )
 
     val REFORGED = ModPack(
@@ -64,13 +69,19 @@ object ModPacks {
      * to the player's own.
      */
     fun profileOf(ids: Set<String>): String {
-        val mods = ids.filter { it != "vanilla" && !it.startsWith("dlc_") }
-        if (mods.isEmpty()) return "Vanilla"
-        return ALL.firstOrNull { pack ->
-            val main = pack.mods.first().id
-            main in mods && mods.all { id -> pack.mods.any { it.id == id } }
-        }?.name ?: BBModManager.CUSTOM
+        if (ids.all(::isGame)) return "Vanilla"
+        val pack = packOf(ids)
+        return if (pack != null && notIn(pack, ids).isEmpty()) pack.name else BBModManager.CUSTOM
     }
+
+    private fun isGame(id: String) = id == "vanilla" || id.startsWith("dlc_")
+
+    /** The big mod among [ids]. */
+    fun packOf(ids: Set<String>): ModPack? = ALL.firstOrNull { it.mods.first().id in ids }
+
+    /** The mods of [ids] that [pack] does not have. */
+    fun notIn(pack: ModPack, ids: Set<String>): List<String> =
+        ids.filter { id -> !isGame(id) && id !in pack.helpers && pack.mods.none { it.id == id } }.sorted()
 
     fun of(profile: String): ModPack? = ALL.firstOrNull { it.name.equals(profile, ignoreCase = true) }
 

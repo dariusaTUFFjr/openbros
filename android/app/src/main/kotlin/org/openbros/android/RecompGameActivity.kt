@@ -647,6 +647,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private fun endLoading() {
         if (!loading) return
         loading = false
+        // Until the first touch the pointer is nowhere, with which the map's scripts fail in every frame.
+        if (OpenBrosNative.loaded) OpenBrosNative.nativeOnPointerOverPage(rootContainer.width / 2f, rootContainer.height / 2f)
         // Large, and not shown again once it has faded.
         rootContainer.postDelayed({ art = art.copy(background = null) }, 1000)
     }

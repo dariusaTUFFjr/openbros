@@ -24,7 +24,9 @@ data class BBSaveHeaderInfo(
     val difficulty: Int = -1,
     /** The ids of the mods it was made with. */
     val mods: Set<String> = emptySet(),
-    val error: String = ""
+    val error: String = "",
+    /** Not a campaign: mods keep their settings in files like saves. */
+    val settings: Boolean = false
 ) {
     /** The profile that has these mods on. */
     val profile: String get() = ModPacks.profileOf(mods)
@@ -109,7 +111,8 @@ object SaveManager {
             day = values["days"]?.toIntOrNull() ?: 1,
             ironman = values["ironman"] == "1",
             difficulty = values["difficulty"]?.toIntOrNull() ?: -1,
-            mods = mods
+            mods = mods,
+            settings = "groupname" !in values && "days" !in values
         )
     }
 

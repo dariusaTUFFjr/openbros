@@ -941,14 +941,16 @@
             function own(s) { return s && s.company && s.company === S.company; }
             // The save that was loaded, if it is of this company: a new campaign may have begun since.
             var name = saveName && (!saves || own(find(saveName))) ? saveName : clean(S.company) || 'openbreditor';
-            var field = el('input', { value: name, spellcheck: false });
-            sheet('Save the Company', null, el('div', null, el('div.t', { style: 'margin-bottom:.5em' }, 'A save with this name is replaced. If save backups are on in the options of OpenBros, its last three versions stay under Saved Games.'), field), [button('Save', function () {
+            var field = el('input', { value: name, spellcheck: false, onkeydown: function (e) { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); done(); } } });
+            function done() {
                 var name = clean(field.value), there = find(name);
                 if (!name) { toast('The save needs a name.', true); return; }
+                field.blur(); // the phone's keyboard goes
                 closeSheet();
                 if (saves && there && !own(there)) confirm('Replace ' + there.file + '?', 'That save is of ' + (there.company || 'another company') + ', not of ' + S.company + '.', 'Replace', function () { write(name); });
                 else write(name);
-            }, 'main')]);
+            }
+            sheet('Save the Company', null, el('div', null, el('div.t', { style: 'margin-bottom:.5em' }, 'A save with this name is replaced. If save backups are on in the options of OpenBros, its last three versions stay under Saved Games.'), field), [button('Save', done, 'main')]);
         });
     }
     function clean(name) { return String(name || '').replace(/[\\/:*?"<>|]/g, '').trim(); }

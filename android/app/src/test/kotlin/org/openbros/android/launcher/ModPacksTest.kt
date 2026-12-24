@@ -93,7 +93,11 @@ class ModPacksTest {
     fun aSaveBelongsToTheProfileWithJustItsMods() {
         assertEquals("Vanilla", ModPacks.profileOf(setOf("vanilla", "dlc_desert")))
         assertEquals("Legends", ModPacks.profileOf(setOf("mod_legends", "mod_msu", "vanilla")))
-        assertEquals("Custom", ModPacks.profileOf(setOf("mod_legends", "mod_legends_extra")))
+        // As a save of Legends 20.0.10 lists them.
+        val legends = setOf("vanilla", "dlc_desert", "mod_legends", "mod_legends_assets", "mod_legends_compat_check", "mod_legends_load_order_fix", "mod_hooks", "mod_modern_hooks", "mod_msu")
+        assertEquals("Legends", ModPacks.profileOf(legends))
+        assertEquals("Custom", ModPacks.profileOf(legends + "mod_legends_extra"))
+        assertEquals(listOf("mod_legends_extra"), ModPacks.notIn(ModPacks.packOf(legends)!!, legends + "mod_legends_extra"))
     }
 
     @Test
