@@ -128,12 +128,13 @@ fun ScreenKeyboard(
     var full by rememberSaveable { mutableStateOf(true) }
     var atTop by rememberSaveable { mutableStateOf(false) }
     AnimatedVisibility(visible, enter = fadeIn(tween(120)), exit = fadeOut(tween(120))) {
-        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {
+        // As wide as the screen, beside the camera too: a key there can still be pressed.
+        Box(Modifier.fillMaxSize()) {
             Column(
                 Modifier
                     .align(if (atTop) Alignment.TopCenter else Alignment.BottomCenter)
-                    .padding(6.dp)
-                    .widthIn(max = 860.dp)
+                    .padding(4.dp)
+                    .widthIn(max = 1000.dp)
                     .fillMaxWidth()
                     .clip(BoardShape)
                     .plank(LocalGameMenuArt.current.dialog)

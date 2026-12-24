@@ -205,6 +205,27 @@
         box.onscroll = function () { if (at < list.length && box.scrollTop + box.clientHeight * 2 > box.scrollHeight) more(); };
     }
 
+    // Whatever names a mod brings: a line that is too long for its place gets smaller letters, down to three quarters.
+    var fitWaits = 0;
+    function fitSoon() { if (!fitWaits) fitWaits = requestAnimationFrame(fitPage); }
+    function fitPage() {
+        fitWaits = 0;
+        if (!root) return;
+        var lines = [].filter.call(root.querySelectorAll('.card .x>.t:not([data-fit]),.man .n:not([data-fit]),.kind span:not([data-fit]),.b>span:not([data-fit]),h2:not([data-fit])'), function (n) { return n.clientWidth || n.offsetWidth; });
+        var sizes = lines.map(function (n) {
+            var place = n.tagName === 'SPAN' ? n.parentNode : n, room = place.clientWidth, need = n === place ? n.scrollWidth : n.offsetWidth;
+            return need > room + 1 && room > 0 ? Math.max(n.className === 'n' ? .85 : .75, room / need) * parseFloat(getComputedStyle(n).fontSize) : 0;
+        });
+        lines.forEach(function (n, i) { n.setAttribute('data-fit', ''); if (sizes[i]) n.style.fontSize = sizes[i] + 'px'; });
+        markEnds();
+    }
+    // Marks the lists that go on above or below.
+    function markEnds() { [].forEach.call(root.querySelectorAll('.scroll,.roster'), markEnd); }
+    function markEnd(box) {
+        box.classList.toggle('more', box.scrollHeight - box.scrollTop - box.clientHeight > 6);
+        box.classList.toggle('less', box.scrollTop > 6);
+    }
+
     var toastTimer;
     function toast(message, bad) {
         if (!root) return;
@@ -483,6 +504,9 @@
             return man.box;
         });
         if (list.length !== roster.children.length || list.some(function (e, i) { return roster.children[i] !== e; })) { fill(roster, list); roster.scrollTop = top; }
+        // Someone new is at the end of the list.
+        var now = men[S.id] && men[S.id].box;
+        if (now && (now.offsetTop < roster.scrollTop || now.offsetTop + now.offsetHeight > roster.scrollTop + roster.clientHeight + 2)) roster.scrollTop = now.offsetTop;
     }
     function drawTabs() {
         fill(root.querySelector('.tabs'), TABS.map(function (t) {
@@ -518,15 +542,17 @@
     // ---- Gear ----
 
     var SLOT_ART = { Mainhand: 'mainhand', Offhand: 'offhand', Body: 'body', Head: 'helmet', Accessory: 'accessory', Ammo: 'ammo', Bag: 'bag' };
-    // A picture for each kind of item: all of them are the plain game's.
-    var KIND_ART = { Mainhand: 'items/weapons/melee/sword_02_70x70', Offhand: 'items/shields/icon_faction_shield_heater_01_01', Body: 'items/armor/icon_body_armor_33', Head: 'items/helmets/inventory_helmet_151', Accessory: 'items/accessory/orc_trophy', Ammo: 'items/ammo/quiver_01', Bag: 'icons/bag', Other: 'items/loot/inventory_loot_01' };
+    // A picture for each kind of item: all of them are the plain game's, and whole ones (its small ones often are not).
+    var KIND_ART = { Mainhand: 'items/weapons/melee/sword_02_70x70', Offhand: 'items/shields/inventory_faction_shield_heater_01_02', Body: 'items/armor/inventory_body_armor_33', Head: 'items/helmets/inventory_helmet_158', Accessory: 'items/accessory/orc_trophy', Ammo: 'items/ammo/quiver_01', Bag: 'icons/bag', Other: 'icons/asset_supplies' };
     var SLOT_NAMES = { Mainhand: 'Main hand', Offhand: 'Off hand', Body: 'Body', Head: 'Head', Accessory: 'Neck', Ammo: 'Ammunition', Bag: 'Bags' };
     var PLACES = { Mainhand: '1/1/3/2', Accessory: '3/1/4/2', Head: '1/2/2/3', Body: '2/2/4/3', Offhand: '1/4/3/5', Ammo: '3/4/4/5' };
 
     function itemBox(item, click, cls, large) {
         var e = el('div.slot' + (cls ? '.' + cls : '') + (item && item.named ? '.named' : ''), { onclick: click });
         if (!item) return e;
-        var picture = img(ITEMS + (large && item.large || item.icon));
+        // The small pictures of armor and shields end below as if cut off: they get the large ones everywhere.
+        var tall = !large && item.large && /^(Body|Offhand)$/.test(slotName(item.slot));
+        var picture = img(ITEMS + ((large || tall) && item.large || item.icon), tall ? 'tall' : '');
         // Gear that only enemies wear has no picture in the game.
         picture.onerror = function () { picture.remove(); e.appendChild(el('div.name', null, item.name)); };
         e.appendChild(picture);
@@ -550,12 +576,11 @@
         });
         doll.appendChild(el('div.me', null, largeFace(S.bros.filter(function (x) { return x.id === S.id; })[0] || b.brief)));
 
-        var bags = el('div.row', { style: 'justify-content:center;margin-bottom:.4em' }, (b.bags || []).map(function (item) {
+        doll.appendChild(el('div.bags', null, (b.bags || []).map(function (item) {
             var box = itemBox(item, function () { if (item) itemSheet(item, 'bag', 'Bag', choose); else choose('Bag'); }, S.slot === 'Bag' && !item ? 'on' : '');
-            box.style.cssText = 'width:6em;height:6em';
             if (!item) box.appendChild(img(ITEMS + 'slots/inventory_slot_bag.png'));
             return box;
-        }));
+        })));
 
         var armor = b.armor || {};
         var stats = el('div.panel.sums', { onclick: function () { S.tab = 'stats'; drawTabs(); draw(); } },
@@ -570,7 +595,7 @@
             el('div.panel.outfit', null,
                 el('h1', { style: 'text-align:center;overflow:hidden;text-overflow:ellipsis' }, name),
                 el('div.s.dim', { style: 'text-align:center' }, 'Level ' + b.brief.level + (b.story ? ' • ' + b.story.background.replace(/^Background:\s*/, '') : '')),
-                doll, bags,
+                doll,
                 el('div.row', { style: 'justify-content:center' }, button('Heal and repair', function () { edit('heal', { label: 'healing' }, 'Healed and repaired.'); }))),
             finder());
     }
@@ -598,7 +623,7 @@
         fill(head, kinds.map(function (k) {
             var art = KIND_ART[k[0]];
             return el('div.kind' + ((S.slot || '') === k[0] ? '.on' : ''), { title: k[1], onclick: function () { S.slot = k[0] || null; draw(true); } },
-                art ? img(GFX + 'ui/' + art + '.png') : null, el('span', null, k[1]));
+                art ? img(GFX + 'ui/' + art + '.png', k[0] === 'Offhand' || k[0] === 'Body' ? 'tall' : '') : null, el('span', null, k[1]));
         }));
         if (all && !known.items) {
             var note = loadingNote('Looking for the items of the game and your mods...');
@@ -608,7 +633,7 @@
         }
         var search = searchField('Search', 'items', function (q) { query = q; show(); });
         var panel = el('div.panel.grow', { style: 'flex-direction:row;gap:.6em' }, head, el('div.side', null,
-            el('div.row', { style: 'margin-bottom:.5em' },
+            el('div.row.shelves', null,
                 button('Stash', function () { S.shelf = 'stash'; draw(true); }, 'grow' + (all ? '' : '.on')),
                 button('All Items', function () { S.shelf = 'all'; draw(true); }, 'grow' + (all ? '.on' : ''))),
             el('div', { style: 'margin-bottom:.5em' }, search), box));
@@ -800,23 +825,24 @@
                 });
             }
             var tree = [], rows = (b.perkRows || []).map(function (row, i) {
-                return el('div.perks', null, el('div.tier', null, ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'][i] || String(i + 1)), row.map(function (id) {
+                if (!row.length) return null;
+                return el('div.perks.tiered', null, el('div.tier', null, ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'][i] || String(i + 1)), el('div.perks', null, row.map(function (id) {
                     inTree[id] = 1;
                     if (!by[id] || !matches(by[id])) return null;
                     tree.push(by[id]);
                     return perk(by[id]);
-                }));
+                })));
             });
             var others = known.perks.filter(function (p) { return !inTree[p.id] && matches(p); });
-            if (sorted === 'tier') fill(box, rows); else sections(box, tree);
+            if (sorted === 'tier') fill(box, rows.filter(Boolean)); else sections(box, tree);
             sections(rest, others);
-            if (!others.length) fill(rest, loadingNote('Nothing found.'));
+            if (!others.length) fill(rest, loadingNote(query ? 'Nothing found.' : 'Every perk is in the tree.'));
         }
         var learned = Object.keys(mine).length;
         fill(page,
             el('div.panel.tree', null, el('div.row.between', null, el('h2', null, 'Perk Tree'), el('span.s.dim', null, learned + ' learned, ' + (b.progress ? b.progress.perkPoints : 0) + ' points open')), box),
             el('div.panel.grow', null, el('div.row', { style: 'margin-bottom:.5em' }, el('h2', { style: 'white-space:nowrap' }, 'Other Perks'),
-                el('div.grow', null, searchField('Search all perks', 'perks', function (q) { query = q; show(); })), sortButton(show)), rest));
+                el('div.grow', null, searchField('Search', 'perks', function (q) { query = q; show(); })), sortButton(show)), rest));
         if (known.perks) { show(); return; }
         box.appendChild(loadingNote('...'));
         ask('perks').then(function (p) { known.perks = p; show(); }).catch(function (e) { fill(box, loadingNote(e.message)); });
@@ -968,6 +994,11 @@
     function size() {
         root.style.setProperty('--obre-dp', window.__obsDp || 1);
         root.classList.toggle('narrow', root.clientWidth / parseFloat(getComputedStyle(root).fontSize) < 94);
+        // As many whole brothers as there is room for.
+        var em = parseFloat(getComputedStyle(root).fontSize), room = roster.clientHeight, count = Math.max(1, Math.floor((room + .6 * em) / (8.6 * em)));
+        roster.style.setProperty('--man', (room - (count - 1) * .6 * em) / count + 'px');
+        [].forEach.call(root.querySelectorAll('[data-fit]'), function (n) { n.removeAttribute('data-fit'); n.style.fontSize = ''; });
+        fitSoon();
     }
     function open() {
         if (root) return;
@@ -995,6 +1026,8 @@
         document.body.appendChild(root);
         size();
         window.addEventListener('resize', size);
+        root.addEventListener('scroll', function (e) { if (e.target.classList && (e.target === roster || e.target.classList.contains('scroll'))) markEnd(e.target); }, true);
+        new MutationObserver(fitSoon).observe(root, { childList: true, subtree: true });
         if (window.OpenBrosNative && window.OpenBrosNative.editor) window.OpenBrosNative.editor(true);
         drawTabs();
         ask('open').then(function () { return reload(); }).catch(function (e) {
