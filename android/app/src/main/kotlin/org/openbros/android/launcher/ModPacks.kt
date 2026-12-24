@@ -68,7 +68,7 @@ object ModPacks {
         if (mods.isEmpty()) return "Vanilla"
         return ALL.firstOrNull { pack ->
             val main = pack.mods.first().id
-            main in mods && mods.all { id -> id.startsWith(main) || pack.mods.any { it.id == id } }
+            main in mods && mods.all { id -> pack.mods.any { it.id == id } }
         }?.name ?: BBModManager.CUSTOM
     }
 
@@ -91,15 +91,24 @@ object ModPacks {
      * stop the game.
      */
     fun choose(pack: ModPack, zips: Map<File, Set<String>>): Set<String> = pack.mods.mapNotNullTo(HashSet()) { part ->
-        zips.filterValues { part.script in it }.keys
-            .maxWithOrNull(compareBy(VERSIONS) { file: File -> versionOf(file.name) }.thenBy { it.lastModified() }.thenBy { it.name })?.name
+        val files = zips.filterValues { part.script in it }.keys
+        if (files.size < 2) return@mapNotNullTo files.firstOrNull()?.name
+        // What the mods say themselves, or else what their files are called.
+        val own = files.associateWith { ModRulesReader.read(it).ids[part.id] }
+        val byVersion = if (own.values.all { it != null }) {
+            Comparator<File> { a, b -> compareModVersions(own.getValue(a)!!, own.getValue(b)!!) }
+        } else {
+            compareBy(VERSIONS) { versionOf(it.name) }
+        }
+        files.maxWithOrNull(byVersion.thenBy { it.lastModified() }.thenBy { it.name })?.name
     }
 
+    private val NEXUS = Regex("""-\d+-(\d+(?:-\d+)*)-\d{9,}(?: ?\(\d+\))?\.zip$""", RegexOption.IGNORE_CASE)
     private val VERSION = Regex("""[-_ ]v?(\d+(?:[.-]\d+)+)""")
 
     /** The numbers in a file name, as in `mod_msu-1.9.0.zip` and in `MSU-479-1-9-0-1750000000.zip` from Nexus. */
     fun versionOf(fileName: String): List<Long> =
-        VERSION.find(fileName)?.groupValues?.get(1)?.split('.', '-')?.map { it.toLongOrNull() ?: 0L }.orEmpty()
+        (NEXUS.find(fileName) ?: VERSION.find(fileName))?.groupValues?.get(1)?.split('.', '-')?.map { it.toLongOrNull() ?: 0L }.orEmpty()
 
     private val VERSIONS = Comparator<List<Long>> { a, b ->
         (0 until maxOf(a.size, b.size)).map { a.getOrElse(it) { 0L }.compareTo(b.getOrElse(it) { 0L }) }.firstOrNull { it != 0 } ?: 0

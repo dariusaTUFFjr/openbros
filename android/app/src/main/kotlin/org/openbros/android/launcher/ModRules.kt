@@ -1,6 +1,8 @@
 package org.openbros.android.launcher
 
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 
@@ -27,13 +29,16 @@ enum class Trouble {
     ODD,
     /** Already part of the big mod. */
     INCLUDED,
-    /** Needs a patch from elsewhere. */
+    /** Needs a patch from elsewhere, unless the mod [KnownTrouble.patch] is on. */
     NEEDS_PATCH,
+    /** Works in the versions of [KnownTrouble.files] only. */
+    ONLY_VERSIONS,
 }
 
 /** From the list that Legends keeps about other mods. By [id], or by [files] for mods that have no id. */
 class KnownTrouble(
     val kind: Trouble, val id: String, val version: String? = null, val files: List<String> = emptyList(), val advice: String = "",
+    val patch: String? = null,
 )
 
 /** What a mod's scripts say about it. Empty where they are compiled: then nothing is known, and nothing claimed. */
@@ -47,7 +52,14 @@ class ModRules(
     val known: List<KnownTrouble> = emptyList(),
     /** Its scripts without the ending. */
     val scripts: Set<String> = emptySet(),
+    /** Some of what it says could not be read. */
+    val hidden: Boolean = false,
 )
+
+private val NUMBER = Regex("""^\s*(\d+(?:\.\d+)?)""")
+
+/** As the game reads a number: `1.2b` is 1.2. */
+private fun leading(version: String): Float = NUMBER.find(version)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
 
 private val SEMVER = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$""")
 
@@ -58,7 +70,7 @@ fun compareModVersions(a: String, b: String): Int {
     if (x == null || y == null) {
         if (x != null) return -1
         if (y != null) return 1
-        return (a.toFloatOrNull() ?: 0f).compareTo(b.toFloatOrNull() ?: 0f)
+        return leading(a).compareTo(leading(b))
     }
     for (i in 1..3) {
         val c = (x.groupValues[i].toLongOrNull() ?: 0L).compareTo(y.groupValues[i].toLongOrNull() ?: 0L)
@@ -89,60 +101,83 @@ fun compareModVersions(a: String, b: String): Int {
  */
 object ModRulesReader {
     private const val PRELOAD = "scripts/!mods_preload/"
-    private const val MAX_FILE = 400_000L
+    private const val MAX_FILE = 400_000
     private const val MAX_FILES = 60
     private val cache = ConcurrentHashMap<String, ModRules>()
 
     fun read(zip: File): ModRules = cache.getOrPut("${zip.path}|${zip.length()}|${zip.lastModified()}") {
-        runCatching { load(zip) }.getOrDefault(ModRules())
+        runCatching { load(zip) }.getOrElse { ModRules(hidden = true) }
     }
 
     private fun load(zip: File): ModRules = ZipFile(zip).use { z ->
         val names = z.entries().asSequence().filter { !it.isDirectory }.map { it.name }
             .filter { it.endsWith(".nut") || it.endsWith(".cnut") }.toList()
-        fun text(name: String): String? = z.getEntry(name)?.takeIf { it.size in 0..MAX_FILE }
-            ?.let { e -> z.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8) }
-        val first = names.filter { it.endsWith(".nut") && (it.startsWith(PRELOAD) || it.startsWith("scripts/config/")) }.take(MAX_FILES)
+        fun text(name: String): String? = z.getEntry(name)?.let { e -> z.getInputStream(e).use(::limited) }
+        val (preload, config) = names.filter { it.startsWith(PRELOAD) || it.startsWith("scripts/config/") }.partition { it.startsWith(PRELOAD) }
+        val first = (preload + config).filter { it.endsWith(".nut") }.take(MAX_FILES)
         val texts = first.mapNotNull(::text).map(::withoutComments)
         // Their lists of other mods are in files of their own.
         val lists = texts.flatMap { INCLUDE.findAll(it).map { m -> m.groupValues[1].removeSuffix(".nut") + ".nut" } }
             .filter { "conflict" in it.lowercase() || "compat" in it.lowercase() }.distinct().take(MAX_FILES)
             .mapNotNull(::text).map(::withoutComments)
         val scripts = names.filter { it.startsWith("scripts/") }.mapTo(HashSet()) { it.substringBeforeLast('.') }
-        parse(texts + lists, scripts)
+        val rules = parse(texts + lists, scripts)
+        val hidden = rules.ids.isEmpty() && preload.isNotEmpty()
+        ModRules(rules.ids, rules.needs, rules.conflicts, rules.badFiles, rules.known, scripts, hidden)
     }
 
+    /** What a zip says about a size can be wrong. */
+    private fun limited(input: InputStream): String? {
+        val out = ByteArrayOutputStream()
+        val part = ByteArray(1 shl 14)
+        while (true) {
+            val n = input.read(part)
+            if (n < 0) return out.toString("UTF-8")
+            out.write(part, 0, n)
+            if (out.size() > MAX_FILE) return null
+        }
+    }
+
+    /** What a string has between its quotes. */
+    private const val INNER = """[^"\\]*+(?:\\.[^"\\]*+)*+"""
     private val INCLUDE = Regex("""include\s*\(\s*"([^"]+)"""")
     private val REGISTER = Regex("""(?:Hooks\s*\.\s*register|(?<![\w.])(?:::)?mods_registerMod)\s*\(""")
     private val NEEDS = Regex("""\.\s*require\s*\(""")
     private val CONFLICTS = Regex("""\.\s*conflictWith\s*\(""")
     private val QUEUE = Regex("""(?<!\w)mods_queue\s*\(""")
-    private val KNOWN = Regex("""Compat\s*\.\s*(HardIncompat|SoftIncompat|IncompatButPatched|IncompatNotRegistered)\s*\.\s*add\s*\(""")
+    private val KNOWN = Regex("""Compat\s*\.\s*(HardIncompat|SoftIncompat|IncompatButPatched|IncompatNotRegistered|OtherVersionCompat)\s*\.\s*add\s*\(""")
     private val INCLUDED = Regex("""Compat\s*\.\s*Integrated\s*<-\s*\[""")
-    private val TABLE = Regex("""(?:local\s+(\w+)\s*=\s*)?(?:::)?([\w.]+)\s*(?:<-|=)\s*\{""")
-    private val FIELD = Regex("""(?<![\w.])(\w+)\s*=\s*(?:"([^"\\]*)"|([\d.]+))""")
-    private val VALUE = Regex("""(?:::)?([\w.]+)\s*(?:<-|=)\s*(?:"([^"\\]*)"|([\d.]+))""")
-    private val LITERAL = Regex(""""((?:[^"\\]|\\.)*)"""")
-    private val PAIR = Regex(""""((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"""")
-    private val JOINED = Regex(""""\s*\+\s*"""")
+    private val TABLE = Regex("""(?<![\w.:])(?:local\s++(\w++)\s*+=\s*+)?(?:::)?([\w.]++)\s*+(?:<-|=)\s*+\{""")
+    private val FIELD = Regex("""(?<![\w.])(\w++)\s*+=\s*+(?:"([^"\\]*+)"|([\d.]++))""")
+    private val VALUE = Regex("""(?<![\w.:])(local\s++)?(?:::)?([\w.]++)\s*+(?:<-|=)\s*+(?:"([^"\\]*+)"|([\d.]++))""")
+    private val LITERAL = Regex(""""($INNER)"""")
+    private val PAIR = Regex("""(?<!\?\s{0,8})"($INNER)"\s*+:\s*+"($INNER)"""")
+    private val JOINED = Regex(""""\s*+\+\s*+"""")
     private val NEW_RULE = Regex("""^(\w+)(?:\s+(>=|<=|==|!=|=|>|<|!)\s*([^\s\[(]+))?\s*(?:\(.+?\))?\s*(?:\[(.+)\])?$""")
-    private val OLD_RULE = Regex("""^([!<>])?(\w+)(?:\(([<>]=?|=|!=)?([\w.+-]+)\))?$""")
-    private val OPPOSITE = mapOf("" to "!=", "=" to "!=", "!=" to "=", ">=" to "<", ">" to "<=", "<=" to ">", "<" to ">=")
+    private val OLD_RULE = Regex("""^([!<>])?\s*(\w+)\s*(?:\(\s*([<>]=?|==?|!=)?\s*([\w.+-]+)\s*\))?$""")
+    private val OPPOSITE = mapOf("" to "!=", "=" to "!=", "==" to "!=", "!=" to "=", ">=" to "<", ">" to "<=", "<=" to ">", "<" to ">=")
 
     internal fun parse(sources: List<String>, scripts: Set<String> = emptySet()): ModRules {
         val values = HashMap<String, String>()
         val texts = sources.map { it.replace(JOINED, "") }
-        for (t in texts) {
-            for (m in VALUE.findAll(t)) values.putIfAbsent(m.groupValues[1], m.groupValues[2] + m.groupValues[3])
+        // The same local name can stand for something else in the next file.
+        val locals = texts.map { t ->
+            val own = HashMap<String, String>()
+            for (m in VALUE.findAll(t)) {
+                (if (m.groupValues[1].isEmpty()) values else own).putIfAbsent(m.groupValues[2], m.groupValues[3] + m.groupValues[4])
+            }
             for (m in TABLE.findAll(t)) {
                 val body = inside(t, m.range.last) ?: continue
                 for (f in FIELD.findAll(topLevel(body))) {
-                    for (owner in listOf(m.groupValues[2], m.groupValues[1])) if (owner.isNotEmpty()) {
-                        values["$owner.${f.groupValues[1]}"] = f.groupValues[2] + f.groupValues[3]
-                    }
+                    val value = f.groupValues[2] + f.groupValues[3]
+                    values["${m.groupValues[2]}.${f.groupValues[1]}"] = value
+                    own["${m.groupValues[2]}.${f.groupValues[1]}"] = value
+                    if (m.groupValues[1].isNotEmpty()) own["${m.groupValues[1]}.${f.groupValues[1]}"] = value
                 }
             }
+            own
         }
+        var own: Map<String, String> = emptyMap()
         val ids = LinkedHashMap<String, String>()
         val needs = ArrayList<ModRule>()
         val conflicts = ArrayList<ModRule>()
@@ -151,10 +186,11 @@ object ModRulesReader {
 
         fun value(expression: String): String? = expression.split('+').map { part ->
             val p = part.trim()
-            LITERAL.matchEntire(p)?.groupValues?.get(1) ?: values[p.removePrefix("::")] ?: p.takeIf { it.toFloatOrNull() != null } ?: return null
+            LITERAL.matchEntire(p)?.groupValues?.get(1) ?: own[p] ?: values[p.removePrefix("::")] ?: p.takeIf { it.toFloatOrNull() != null } ?: return null
         }.joinToString("")
 
-        for (t in texts) {
+        for ((at, t) in texts.withIndex()) {
+            own = locals[at]
             /** The strings of a call, also where they are in a list with a name. */
             fun strings(argument: String): List<String> {
                 val named = argument.trim().takeIf { Regex("""\w+""").matches(it) }?.let { name ->
@@ -172,7 +208,7 @@ object ModRulesReader {
                 needs += ModRule(if ("mods_registerMod" in m.value) OLD_HOOKS else MODERN_HOOKS)
             }
             fun rules(what: Regex) = calls(what).flatMap { (_, args) -> args.flatMap(::strings) }.mapNotNull { rule ->
-                NEW_RULE.find(rule)?.groupValues?.let { g ->
+                rule.takeIf { it.length < 2000 }?.let(NEW_RULE::find)?.groupValues?.let { g ->
                     ModRule(g[1], g[2].ifEmpty { null }, g[3].ifEmpty { null }, g[4])
                 }
             }
@@ -190,14 +226,17 @@ object ModRulesReader {
                     }
                 }
             }
-            if ("enumerateFiles(\"data" in t) for (m in PAIR.findAll(t)) badFiles[m.groupValues[1]] = plain(m.groupValues[2])
+            if ("enumerateFiles(\"data" in t) for (m in PAIR.findAll(t)) {
+                if (m.groupValues[1].isNotBlank()) badFiles[m.groupValues[1]] = plain(m.groupValues[2])
+            }
             for ((m, args) in calls(KNOWN)) {
                 val id = args.getOrNull(0)?.let(::value) ?: continue
                 fun advice(at: Int) = args.getOrNull(at)?.let(::value)?.let(::plain).orEmpty()
                 known += when (m.groupValues[1]) {
                     "HardIncompat" -> KnownTrouble(Trouble.BREAKS, id, args.getOrNull(1)?.let(::value), advice = advice(2))
                     "SoftIncompat" -> KnownTrouble(Trouble.ODD, id, args.getOrNull(1)?.let(::value), advice = advice(2))
-                    "IncompatButPatched" -> KnownTrouble(Trouble.NEEDS_PATCH, id, args.getOrNull(2)?.let(::value), advice = advice(1))
+                    "IncompatButPatched" -> KnownTrouble(Trouble.NEEDS_PATCH, id, advice = advice(1), patch = args.getOrNull(2)?.let(::value))
+                    "OtherVersionCompat" -> KnownTrouble(Trouble.ONLY_VERSIONS, id, files = strings(args.getOrNull(1) ?: continue))
                     else -> KnownTrouble(Trouble.BREAKS, id, files = strings(args.getOrNull(1) ?: continue).map { it.substringBefore('.') }, advice = advice(2))
                 }
             }

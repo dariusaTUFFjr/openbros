@@ -30,6 +30,18 @@ class HeldKeysTest {
     }
 
     @Test
+    fun aModifierThatIsLetGoIsNoLongerDown() {
+        val down = ArrayList<Set<Int>>()
+        lateinit var held: HeldKeys
+        held = HeldKeys(setOf(CTRL, ALT)) { _, isDown -> if (!isDown) down += held.down }
+        for (key in listOf(CTRL, ALT, P)) {
+            held.press(key)
+            held.release(key)
+        }
+        assertEquals(listOf(setOf(CTRL, ALT), setOf(ALT), emptySet()), down)
+    }
+
+    @Test
     fun aSecondTapLetsAModifierGo() {
         tap(CTRL)
         tap(CTRL)

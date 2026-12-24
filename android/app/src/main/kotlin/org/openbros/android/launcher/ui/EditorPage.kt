@@ -18,12 +18,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import org.openbros.android.launcher.SaveSlotEntry
 
+/** What the player should know before a save is opened. Some of it is a reason not to. */
+class EditProblem(val text: String, val stops: Boolean)
+
 /** All saves by profile. One that is tapped starts the game with the mods it needs, and opens in OpenBreditor. */
 @Composable
 fun EditorPage(
     saves: List<SaveSlotEntry>,
-    /** Why the saves of a profile cannot be opened now, or null. */
-    problemOf: (profile: String) -> String?,
+    problemOf: (SaveSlotEntry) -> EditProblem?,
     onEdit: (SaveSlotEntry) -> Unit
 ) {
     val colors = LocalObsColors.current
@@ -43,7 +45,7 @@ fun EditorPage(
             )
         }
         savesByProfile(saves) { slot ->
-            val problem = problemOf(slot.header.profile)
+            val problem = problemOf(slot)
             MenuCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 8.dp)) {
@@ -56,9 +58,9 @@ fun EditorPage(
                             color = colors.textSecondary,
                             style = MaterialTheme.typography.bodySmall
                         )
-                        if (problem != null) Text(problem, color = colors.danger, style = MaterialTheme.typography.bodySmall)
+                        if (problem != null) Text(problem.text, color = colors.danger, style = MaterialTheme.typography.bodySmall)
                     }
-                    SmallButton("Edit", { onEdit(slot) }, enabled = problem == null)
+                    SmallButton("Edit", { onEdit(slot) }, enabled = problem?.stops != true)
                 }
             }
         }

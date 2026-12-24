@@ -74,6 +74,36 @@ class ModPacksTest {
     }
 
     @Test
+    fun aVersionIsWhatTheModSays() {
+        legends()
+        fun hooks(name: String, version: String) = ZipOutputStream(File(install, "data/$name").outputStream()).use {
+            it.putNextEntry(ZipEntry("scripts/!mods_preload/mod_modern_hooks.nut"))
+            it.write("::Hooks.register(\"mod_modern_hooks\", \"$version\", \"Hooks\");".toByteArray())
+            it.closeEntry()
+        }
+        hooks("mod_modern_hooks.zip", "0.10.0")
+        hooks("hooks-1-9-9-9-1600000000.zip", "0.9.0")
+        assertEquals(setOf("mod_modern_hooks.zip"), on("Legends").filterTo(HashSet()) { "hooks" in it })
+        assertEquals(listOf(1L, 9L, 0L), ModPacks.versionOf("MSU-479-1-9-0-1750000000.zip"))
+        assertEquals("Smart Loot", BBModManager.prettifyModName("mod_smart_loot-1.2.ZIP"))
+        assertEquals("Smart Loot", BBModManager.prettifyModName("mod_smart_loot-1.2 (1).zip"))
+    }
+
+    @Test
+    fun aSaveBelongsToTheProfileWithJustItsMods() {
+        assertEquals("Vanilla", ModPacks.profileOf(setOf("vanilla", "dlc_desert")))
+        assertEquals("Legends", ModPacks.profileOf(setOf("mod_legends", "mod_msu", "vanilla")))
+        assertEquals("Custom", ModPacks.profileOf(setOf("mod_legends", "mod_legends_extra")))
+    }
+
+    @Test
+    fun whatIsOffStaysOffAfterAnUpdate() {
+        BBModManager.saveHiddenMods(files, BBModManager.CUSTOM, setOf("mod_a-1.0.zip"))
+        BBModManager.keepOff(files, setOf("mod_a-1.0.zip", "mod_b-1.0.zip"), setOf("mod_a-1.1.zip", "mod_b-1.1.zip"))
+        assertEquals(setOf("mod_a-1.0.zip", "mod_a-1.1.zip"), BBModManager.loadHiddenMods(files, BBModManager.CUSTOM))
+    }
+
+    @Test
     fun missingPartsAreNamed() {
         legends()
         assertEquals(0, ModPacks.check("Legends", mods("Legends"), allDlcs()).single().problems)
@@ -120,6 +150,31 @@ class ModPacksTest {
         assertFalse(BBModManager.wouldReplaceCustom(files, mods("Legends"), hidden))
         BBModManager.startCustom(files, mods("Reforged"))
         assertEquals(on("Legends"), on("Custom"))
+    }
+
+    @Test
+    fun aProfileThatHadEveryModOnIsKeptOnce() {
+        legends()
+        zip("mod_other.zip", "other.nut")
+        assertEquals("Custom", BBModManager.moveOldChanges(install, files, "Legends"))
+        assertEquals(5, on("Custom").size)
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))
+    }
+
+    @Test
+    fun aNewInstallKeepsItsProfile() {
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends")) // before the import
+        legends()
+        zip("mod_other.zip", "other.nut")
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))
+    }
+
+    @Test
+    fun theOtherPresetIsLookedAtToo() {
+        legends()
+        BBModManager.saveHiddenMods(files, "Legends", setOf("mod_modern_hooks.zip"))
+        assertEquals("Vanilla", BBModManager.moveOldChanges(install, files, "Vanilla"))
+        assertEquals(3, on("Custom").size)
     }
 
     @Test

@@ -74,15 +74,20 @@ internal class GameController(
         devices?.unregisterInputDeviceListener(this)
     }
 
+    /** As if every stick and button was let go. */
+    fun rest() {
+        leftX = 0f; leftY = 0f; rightX = 0f; rightY = 0f
+        hatX = 0; hatY = 0; padX = 0; padY = 0
+        heldX = 0; heldY = 0
+        triggers.fill(false)
+    }
+
     /** A finger, a mouse, or a window of OpenBros has the game now. */
     fun leave() {
         if (!active) return
         active = false
         later.removeCallbacksAndMessages(null)
-        leftX = 0f; leftY = 0f; rightX = 0f; rightY = 0f
-        hatX = 0; hatY = 0; padX = 0; padY = 0
-        heldX = 0; heldY = 0
-        triggers.fill(false)
+        rest()
         cursor.visibility = View.GONE
         bridge.pad("off")
         OpenBrosNative.nativePadLeave()

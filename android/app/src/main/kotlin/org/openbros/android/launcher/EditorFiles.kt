@@ -15,6 +15,9 @@ object EditorFiles {
     /** Ours, not one of the player's mods: no list shows it, and no profile hides it. */
     const val ZIP = "openbreditor.zip"
 
+    /** Copied with the game folder it may be written in another way. */
+    fun isOurs(fileName: String): Boolean = fileName.equals(ZIP, ignoreCase = true)
+
     class Editor(val script: ByteArray, val page: String)
 
     /** Without its files there is only no editor. */

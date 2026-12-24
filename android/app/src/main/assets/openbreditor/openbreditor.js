@@ -81,6 +81,10 @@
     function words(key) { return key.replace(/^Is(?=[A-Z])/, '').replace(/_/g, ' ').replace(/([a-z\d])([A-Z])/g, '$1 $2'); }
     function plain(t) { return String(t || '').replace(/\[[^\]]*\]/g, '').replace(/\s+/g, ' '); }
 
+    // Changes that wait a moment for more taps. Whatever leaves the page sends them first.
+    var waiting = [];
+    function flush() { waiting.splice(0).forEach(function (f) { f(); }); }
+
     // A number with - and +, which repeat while held, and to type into.
     function number(value, set, opt) {
         opt = opt || {};
@@ -90,11 +94,16 @@
         var field = el('input', { type: 'text', inputMode: opt.float ? 'decimal' : 'numeric', value: show(value) });
         function commit(later) {
             clearTimeout(timer);
-            timer = setTimeout(function () {
-                if (value === sent) return;
-                var v = sent = value;
-                set(v);
-            }, later ? 350 : 0);
+            if (waiting.indexOf(send) < 0) waiting.push(send);
+            if (later) timer = setTimeout(send, 350); else send();
+        }
+        function send() {
+            clearTimeout(timer);
+            var i = waiting.indexOf(send);
+            if (i >= 0) waiting.splice(i, 1);
+            if (value === sent) return;
+            sent = value;
+            set(value);
         }
         function change(by) {
             value = Math.min(max, Math.max(min, Math.round((value + by) * 1000) / 1000));
@@ -140,9 +149,15 @@
         if (!area) f.onkeydown = function (e) { if (e.keyCode === 13) f.blur(); };
         return f;
     }
-    function searchField(hint, set) {
-        var f = el('input', { placeholder: hint, spellcheck: false }), timer;
-        f.oninput = function () { clearTimeout(timer); timer = setTimeout(function () { set(f.value.trim().toLowerCase()); }, 150); };
+    // What is searched for stays while the page is drawn again after an edit.
+    function searchText(of) { return (S.searches[of] || '').trim().toLowerCase(); }
+    function searchField(hint, of, set) {
+        var f = el('input', { placeholder: hint, spellcheck: false, value: S.searches[of] || '' }), timer;
+        f.oninput = function () {
+            S.searches[of] = f.value;
+            clearTimeout(timer);
+            timer = setTimeout(function () { set(f.value.trim().toLowerCase()); }, 150);
+        };
         f.onkeydown = function (e) { if (e.keyCode === 13) f.blur(); };
         return f;
     }
@@ -159,10 +174,11 @@
     }
     // The list in order, with a heading wherever another tier or group begins.
     function inSections(list, tierName) {
-        function key(x) { return sorted === 'tier' ? [x.rank === undefined ? x.tier : x.rank, ''] : sorted === 'group' ? [x.group ? 0 : 1, x.group || ''] : [0, '']; }
+        function level(x) { return sorted !== 'group' ? 0 : x.rank === undefined ? x.tier : x.rank; }
+        function key(x) { return sorted === 'tier' ? [x.rank === undefined ? x.tier : x.rank, tierName(x)] : sorted === 'group' ? [x.group ? 0 : 1, x.group || ''] : [0, '']; }
         var order = list.slice().sort(function (a, b) {
             var p = key(a), q = key(b);
-            return p[0] - q[0] || (p[1] < q[1] ? -1 : p[1] > q[1] ? 1 : 0) || (sorted === 'group' ? (a.rank || a.tier || 0) - (b.rank || b.tier || 0) || 0 : 0) || (a.name < b.name ? -1 : 1);
+            return p[0] - q[0] || (p[1] < q[1] ? -1 : p[1] > q[1] ? 1 : 0) || level(a) - level(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         });
         if (sorted === 'name') return order;
         var out = [], last = null;
@@ -180,9 +196,12 @@
         fill(box);
         var at = 0;
         function more() {
-            for (var end = Math.min(list.length, at + 70); at < end; ++at) box.appendChild(draw(list[at]));
+            var part = document.createDocumentFragment();
+            for (var end = Math.min(list.length, at + 60); at < end; ++at) part.appendChild(draw(list[at]));
+            box.appendChild(part);
         }
         more();
+        box.grow = function (height) { while (at < list.length && box.scrollHeight < height) more(); };
         box.onscroll = function () { if (at < list.length && box.scrollTop + box.clientHeight * 2 > box.scrollHeight) more(); };
     }
 
@@ -219,52 +238,69 @@
         toast(e.message, true);
     }
 
-    function loadState() {
-        return ask('state').then(function (s) {
-            S.bros = s.bros; S.company = s.company; S.undo = s.undo; S.slots = s.slots;
-            if (!s.bros.some(function (b) { return b.id === S.id; })) S.id = s.bros[0].id;
-            drawRoster();
-            root.querySelector('.undo').classList.toggle('off', !S.undo);
-        });
-    }
-    function loadBro() {
-        return Promise.all([ask('bro', { id: S.id }), ask('stash')]).then(function (r) {
-            S.bro = r[0]; S.stash = r[1];
-            if (S.bro.problems.length) console.warn('OpenBreditor: ' + S.bro.problems.join('; '));
-        });
-    }
     // After every edit all is asked for again: one number can change others, in ways only the game and its mods know.
     function reload(keep) {
-        return loadState().then(loadBro).then(function () { draw(keep); }).catch(fail);
+        return ask('all', { id: S.id }).then(function (r) {
+            if (!S) return;
+            S.bros = r.state.bros; S.company = r.state.company; S.undo = r.state.undo; S.slots = r.state.slots;
+            if (r.bro.brief.id !== S.id && S.bros.some(function (b) { return b.id === S.id; })) return reload(keep); // changed meanwhile
+            S.bro = r.bro; S.stash = r.stash; S.id = r.bro.brief.id;
+            if (S.bro.problems.length) console.warn('OpenBreditor: ' + S.bro.problems.join('; '));
+            drawRoster();
+            root.querySelector('.undo').classList.toggle('off', !S.undo);
+            draw(keep);
+        });
     }
+    // Always about the brother that the page shows, even if another one was tapped meanwhile. Says whether it worked.
+    var running = 0;
     function edit(op, args, message) {
+        var id = S.bro.brief.id, at = S;
+        args = Object.assign({ id: id }, args);
         S.changed = true;
-        return ask(op, Object.assign({ id: S.id }, args)).then(function (id) {
-            if (typeof id === 'number') S.id = id;
+        ++running;
+        function now(other) {
+            if (typeof other !== 'number' || at !== S) return;
+            if (S.id === id) S.id = other;
+            pictureOf[other] = ++pictures;
+        }
+        pictureOf[id] = ++pictures;
+        return ask(op, args).then(function (other) {
+            now(other);
             if (message) toast(message);
+            return true;
         }, function (e) {
-            if (e.id) S.id = e.id;
+            now(e.id);
             fail(e);
-        }).then(function () { return S && reload(true); });
+            return false;
+        }).then(function (good) {
+            --running;
+            // Several edits in a row are shown once.
+            if (at !== S || !S || running) return good;
+            return reload(true).catch(fail).then(function () { return good; });
+        });
     }
 
     // All items or skills of the game and its mods, a part at a time.
+    var searches = {};
     function catalog(what, progress) {
         if (known[what]) return Promise.resolve(known[what]);
+        var search = searches[what];
+        if (search) { search.progress = progress; return search.promise; }
+        search = searches[what] = { progress: progress };
         var all = [], bad = 0;
         function next(from) {
             return ask('find', { what: what, from: from }).then(function (r) {
                 all = all.concat(r.found); bad += r.bad;
-                if (progress) progress(Math.round(100 * (r.next === null ? 1 : r.next / r.count)));
+                if (search.progress) search.progress(Math.round(100 * (r.next === null ? 1 : r.next / r.count)));
                 return r.next === null ? null : next(r.next);
             });
         }
-        return next(0).then(function () {
+        return search.promise = next(0).then(function () {
             if (bad) console.warn('OpenBreditor: ' + bad + ' scripts of ' + what + ' could not be used');
             all.sort(function (a, b) { return !a.value - !b.value || (a.value || 0) - (b.value || 0) || (a.name < b.name ? -1 : 1); });
             tellApart(all);
             return known[what] = all;
-        });
+        }).catch(function (e) { delete searches[what]; throw e; });
     }
 
     // Entries with the same name get the words of their script that differ: "Assassin (southern)".
@@ -356,71 +392,105 @@
         return r;
     }
 
-    // A canvas with the picture four times as large.
-    function enlarged(picture) {
-        var w = picture.naturalWidth, h = picture.naturalHeight, canvas = document.createElement('canvas');
-        if (!w || !h || w * h > 65536) return null;
-        canvas.width = w; canvas.height = h;
-        var g = canvas.getContext('2d');
-        g.drawImage(picture, 0, 0);
-        var pixels = g.getImageData(0, 0, w, h).data, a = new Float32Array(pixels.length), i, c;
+    // The colours of a picture that is four times as large.
+    function enlarged(pixels, w, h) {
+        var a = new Float32Array(pixels.length), i, c;
         for (i = 0; i < a.length; i += 4) {
             a[i + 3] = pixels[i + 3] / 255;
             for (c = 0; c < 3; ++c) a[i + c] = pixels[i + c] / 255 * a[i + 3];
         }
         a = doubled(doubled(a, w, h), 2 * w, 2 * h);
         w *= 4; h *= 4;
-        var soft = blurred(a, w, h), data = new ImageData(w, h);
+        var soft = blurred(a, w, h), out = new Uint8ClampedArray(a.length);
         for (i = 0; i < a.length; i += 4) {
             var alpha = Math.min(1, Math.max(0, a[i + 3] + .8 * (a[i + 3] - soft[i + 3])));
-            data.data[i + 3] = 255 * alpha;
-            if (alpha > 0) for (c = 0; c < 3; ++c) data.data[i + c] = 255 * Math.min(1, Math.max(0, a[i + c] + .8 * (a[i + c] - soft[i + c])) / alpha);
+            out[i + 3] = 255 * alpha;
+            if (alpha > 0) for (c = 0; c < 3; ++c) out[i + c] = 255 * Math.min(1, Math.max(0, a[i + c] + .8 * (a[i + c] - soft[i + c])) / alpha);
         }
-        canvas.width = w; canvas.height = h;
-        canvas.getContext('2d').putImageData(data, 0, 0);
-        return canvas;
+        return out;
+    }
+    // That takes a moment, so it runs beside the page, which goes on answering the finger.
+    var worker = null, jobs = {}, jobNumber = 0;
+    function enlarge(pixels, w, h) {
+        return new Promise(function (done, failed) {
+            if (worker === null) {
+                try {
+                    worker = new Worker(URL.createObjectURL(new Blob([doubled + blurred + enlarged +
+                        ';onmessage=function(e){var d=e.data,r=enlarged(d.pixels,d.w,d.h);postMessage({n:d.n,pixels:r},[r.buffer])}'], { type: 'text/javascript' })));
+                    worker.onmessage = function (e) { var job = jobs[e.data.n]; delete jobs[e.data.n]; if (job) job(e.data.pixels); };
+                    worker.onerror = function () { worker = false; for (var n in jobs) { jobs[n](null); delete jobs[n]; } };
+                } catch (e) { worker = false; }
+            }
+            if (!worker) { failed(new Error('no worker')); return; }
+            jobs[++jobNumber] = function (r) { if (r) done(r); else failed(new Error('the worker failed')); };
+            worker.postMessage({ n: jobNumber, pixels: pixels, w: w, h: h });
+        });
     }
 
     // ---- Frame ----
 
-    function face(b) {
-        return el('div.face', null, img((window.Path ? window.Path.PROCEDURAL : 'coui://procedural/') + b.image + '?' + S.shot));
-    }
-    // Large, on the page of one brother. Until the new picture is ready, the last one stays.
-    var closeUp = null, closeUpOf = null;
+    // The game draws a brother anew for each new address, so that changes only when he does.
+    var pictureOf = {}, pictures = Date.now() % 1e6, allPictures = pictures;
+    function shot(b) { return b.image + '?' + (pictureOf[b.id] || allPictures); }
+    function face(b) { return el('div.face', null, img((window.Path ? window.Path.PROCEDURAL : 'coui://procedural/') + shot(b))); }
+    // Large, on the page of one brother. Until it is ready, his last one or the small one is there.
+    var closeUp = { image: null, id: null, shot: '' };
     function largeFace(b) {
-        var box = closeUp && closeUpOf === b.name ? el('div.face', null, closeUp) : face(b), picture = new Image();
+        var wanted = shot(b), mine = closeUp.id === b.id && closeUp.image, box = mine ? el('div.face', null, mine) : face(b);
+        if (mine && closeUp.shot === wanted) return box;
+        var picture = new Image();
         picture.onload = function () {
-            var canvas = null;
-            try { canvas = enlarged(picture); } catch (e) { console.warn('OpenBreditor, a large picture: ' + e); }
-            if (!canvas) { if (box.firstChild === closeUp) fill(box, face(b).firstChild); return; }
-            var large = new Image();
-            large.onload = function () {
-                closeUp = large; closeUpOf = b.name;
-                if (box.parentNode) fill(box, large);
-            };
-            large.src = canvas.toDataURL();
+            var w = picture.naturalWidth, h = picture.naturalHeight, canvas = document.createElement('canvas');
+            if (!w || !h || w * h > 65536 || !box.isConnected) return;
+            canvas.width = w; canvas.height = h;
+            var g = canvas.getContext('2d');
+            g.drawImage(picture, 0, 0);
+            enlarge(g.getImageData(0, 0, w, h).data, w, h).then(function (pixels) {
+                canvas.className = 'large';
+                canvas.width = 4 * w; canvas.height = 4 * h;
+                canvas.getContext('2d').putImageData(new ImageData(pixels, 4 * w, 4 * h), 0, 0);
+                if (!S || shot(b) !== wanted) return;
+                closeUp = { image: canvas, id: b.id, shot: wanted };
+                if (box.isConnected) fill(box, canvas);
+            }).catch(function (e) {
+                console.warn('OpenBreditor, a large picture: ' + e);
+                if (box.isConnected) fill(box, face(b).firstChild);
+            });
         };
         // The address of the page itself: only its pictures can be read.
-        picture.src = location.origin + '/procedural/' + b.image + '?' + S.shot;
+        picture.src = location.origin + '/procedural/' + wanted;
         return box;
     }
+    // Only what is different is drawn again: a large company has many pictures.
+    var men = {};
     function drawRoster() {
-        S.shot = (S.shot || 0) + 1; // else the page shows the picture it already has
-        var top = roster.scrollTop;
-        fill(roster, S.bros.map(function (b) {
-            return el('div.man' + (b.id === S.id ? '.on' : ''), { onclick: function () {
-                if (S.id === b.id) return;
-                leaveLook().then(function () { S.id = b.id; S.slot = null; reload(true); });
-            } }, face(b), el('div.n', null, b.name), el('div.l', null, String(b.level)));
-        }));
-        roster.scrollTop = top;
+        var old = men, top = roster.scrollTop;
+        men = {};
+        var list = S.bros.map(function (b) {
+            var key = [b.name, b.level, shot(b)].join('|'), man = old[b.id];
+            if (!man || man.key !== key) {
+                man = { key: key, box: el('div.man', { onclick: function () {
+                    if (S.id === b.id) return;
+                    flush();
+                    leaveLook();
+                    S.id = b.id; S.slot = null;
+                    drawRoster();
+                    reload(true).catch(fail);
+                } }, face(b), el('div.n', null, b.name), el('div.l', null, String(b.level))) };
+            }
+            man.box.classList.toggle('on', b.id === S.id);
+            men[b.id] = man;
+            return man.box;
+        });
+        if (list.length !== roster.children.length || list.some(function (e, i) { return roster.children[i] !== e; })) { fill(roster, list); roster.scrollTop = top; }
     }
     function drawTabs() {
         fill(root.querySelector('.tabs'), TABS.map(function (t) {
             return button(t[1], function () {
                 if (S.tab === t[0]) return;
-                leaveLook().then(function () { S.tab = t[0]; drawTabs(); draw(); });
+                flush();
+                leaveLook();
+                S.tab = t[0]; drawTabs(); draw();
             }, S.tab === t[0] ? 'on' : '');
         }));
     }
@@ -434,14 +504,22 @@
             console.error('OpenBreditor, ' + S.tab + ': ' + (e.stack || e));
             fill(page, el('div.panel.grow', null, el('div.note.t', null, 'This page does not work with your mods: ' + e.message + ' The other pages still do.')));
         }
-        [].forEach.call(page.querySelectorAll('.scroll'), function (s, i) { if (tops[i]) s.scrollTop = tops[i]; });
+        [].forEach.call(page.querySelectorAll('.scroll'), function (s, i) { stay(s, s.wanted = tops[i]); });
         if (!keep) { page.style.animation = 'none'; void page.offsetWidth; page.style.animation = animation === 'none' ? '' : animation; }
+    }
+    // Back to the place in a list. One that is filled later asks for it then.
+    function stay(box, top) {
+        if (!top) return;
+        if (box.grow) box.grow(top + box.clientHeight);
+        box.scrollTop = top;
     }
     function loadingNote(what) { return el('div.note.t.dim', null, what); }
 
     // ---- Gear ----
 
     var SLOT_ART = { Mainhand: 'mainhand', Offhand: 'offhand', Body: 'body', Head: 'helmet', Accessory: 'accessory', Ammo: 'ammo', Bag: 'bag' };
+    // A picture for each kind of item: all of them are the plain game's.
+    var KIND_ART = { Mainhand: 'items/weapons/melee/sword_02_70x70', Offhand: 'items/shields/icon_faction_shield_heater_01_01', Body: 'items/armor/icon_body_armor_33', Head: 'items/helmets/inventory_helmet_151', Accessory: 'items/accessory/orc_trophy', Ammo: 'items/ammo/quiver_01', Bag: 'icons/bag', Other: 'items/loot/inventory_loot_01' };
     var SLOT_NAMES = { Mainhand: 'Main hand', Offhand: 'Off hand', Body: 'Body', Head: 'Head', Accessory: 'Neck', Ammo: 'Ammunition', Bag: 'Bags' };
     var PLACES = { Mainhand: '1/1/3/2', Accessory: '3/1/4/2', Head: '1/2/2/3', Body: '2/2/4/3', Offhand: '1/4/3/5', Ammo: '3/4/4/5' };
 
@@ -498,8 +576,8 @@
     }
 
     function finder() {
-        var box = el('div.grid.scroll'), head = el('div.rail'), all = S.shelf === 'all', query = '';
-        var kinds = [['', 'All'], ['Mainhand', 'Weapons'], ['Offhand', 'Off hand'], ['Body', 'Body'], ['Head', 'Head'], ['Accessory', 'Neck'], ['Ammo', 'Ammo'], ['Bag', 'Bags'], ['Other', 'Other']];
+        var box = el('div.grid.scroll'), head = el('div.rail'), all = S.shelf === 'all', query = searchText('items');
+        var kinds = [['', 'All'], ['Mainhand', 'Weapons'], ['Offhand', 'Shields'], ['Body', 'Armor'], ['Head', 'Helmets'], ['Accessory', 'Neck'], ['Ammo', 'Ammo'], ['Bag', 'For bags'], ['Other', 'Other']];
         function fits(item) {
             if (query && plain(item.name).toLowerCase().indexOf(query) < 0 && (item.script || '').indexOf(query) < 0) return false;
             var want = S.slot;
@@ -518,17 +596,17 @@
             if (!list.length) box.appendChild(el('div.note.t.dim', { style: 'grid-column:1/-1' }, all ? 'Nothing found.' : S.slot || query ? 'Nothing like that in the stash. Look in All Items.' : 'The stash is empty.'));
         }
         fill(head, kinds.map(function (k) {
-            var art = SLOT_ART[k[0]], b = button(art ? '' : k[1], function () { S.slot = k[0] || null; draw(true); }, 'chip' + ((S.slot || '') === k[0] ? '.on' : ''));
-            if (art) { b.className += ' pic'; b.title = k[1]; fill(b, img(ITEMS + 'slots/inventory_slot_' + art + '.png')); }
-            return b;
+            var art = KIND_ART[k[0]];
+            return el('div.kind' + ((S.slot || '') === k[0] ? '.on' : ''), { title: k[1], onclick: function () { S.slot = k[0] || null; draw(true); } },
+                art ? img(GFX + 'ui/' + art + '.png') : null, el('span', null, k[1]));
         }));
         if (all && !known.items) {
             var note = loadingNote('Looking for the items of the game and your mods...');
             note.style.gridColumn = '1/-1';
             box.appendChild(note);
-            catalog('items', function (p) { note.textContent = 'Looking for the items of the game and your mods... ' + p + '%'; }).then(show).catch(function (e) { note.textContent = e.message; });
+            catalog('items', function (p) { note.textContent = 'Looking for the items of the game and your mods... ' + p + '%'; }).then(function () { if (box.isConnected) show(); }).catch(function (e) { note.textContent = e.message; });
         }
-        var search = searchField('Search', function (q) { query = q; show(); });
+        var search = searchField('Search', 'items', function (q) { query = q; show(); });
         var panel = el('div.panel.grow', { style: 'flex-direction:row;gap:.6em' }, head, el('div.side', null,
             el('div.row', { style: 'margin-bottom:.5em' },
                 button('Stash', function () { S.shelf = 'stash'; draw(true); }, 'grow' + (all ? '' : '.on')),
@@ -556,7 +634,7 @@
         }
         if (!fresh) buttons.push(button('Edit', function () { closeSheet(); valueSheet(item, from !== 'stash'); }));
         sheet(item.name, img(ITEMS + item.icon, 'ic'), body, buttons);
-        ask('tooltip', Object.assign({ id: from === 'worn' || from === 'bag' ? S.id : null }, source)).then(function (lines) {
+        ask('tooltip', Object.assign({ id: from === 'worn' || from === 'bag' ? S.bro.brief.id : null }, source)).then(function (lines) {
             fill(body, lines.filter(function (l) { return l.type !== 'title' && l.type !== 'image' && l.type !== 'hint'; }).map(function (l) {
                 return el('div.row.t', { style: 'padding:.18em 0' }, l.icon ? img(GFX + l.icon, 'ic') : null, text(l.text));
             }));
@@ -566,10 +644,13 @@
     function valueSheet(item, worn) {
         var body = el('div', null, loadingNote('...'));
         sheet(item.name, img(ITEMS + item.icon, 'ic'), body, []);
-        ask('itemValues', { id: worn ? S.id : null, item: item.id }).then(function (values) {
+        ask('itemValues', { id: worn ? S.bro.brief.id : null, item: item.id }).then(function (values) {
             fill(body, el('div.s.dim', { style: 'margin-bottom:.4em' }, 'These are the values that the game saves for this item.' + (values.length < 4 ? ' Named items have more.' : '')),
                 values.map(function (v) {
-                    return valueRow(v, function (value) { edit('setItemValue', { id: worn ? S.id : null, item: item.id, key: v.key, value: value, label: item.name }); });
+                    return valueRow(v, function (value) { edit('setItemValue', { id: worn ? S.bro.brief.id : null, item: item.id, key: v.key, value: value, label: item.name }).then(function (good) {
+                        // The item is another one after an edit that was taken back.
+                        if (!good) while (closeSheet());
+                    }); });
                 }));
         }).catch(function (e) { fill(body, loadingNote(e.message)); });
     }
@@ -607,9 +688,9 @@
         ];
         function setText(key) { return function (v) { edit('setText', { key: key, value: v, label: key }); }; }
         fill(page,
-            el('div.panel.grow', null, el('h2', null, 'Attributes and Talents'), el('div.scroll', null, el('div.cards', { style: 'grid-template-columns:repeat(auto-fill,minmax(28em,1fr))' }, cards),
+            el('div.panel.grow', null, el('h2', null, 'Attributes and Talents'), el('div.scroll', null, el('div.cards.talents', null, cards),
                 el('h2', null, 'Story'), textField(plain(b.story ? b.story.text.replace(/^\{|\}$/g, '') : ''), setText('story'), true))),
-            el('div.panel', { style: 'width:37em;flex:none' }, el('div.scroll', null,
+            el('div.panel.side2', null, el('div.scroll', null,
                 el('div.row', { style: 'margin:.2em 0 .6em' }, el('div.grow', null, el('div.s.dim', null, 'Name'), textField(b.brief.name, setText('name'))),
                     el('div.grow', null, el('div.s.dim', null, 'Title'), textField(b.brief.title, setText('title')))), side)));
     }
@@ -623,7 +704,7 @@
             el('div.x', null, el('div.t', null, s.name.replace(/^Background:\s*/, '')), el('div.s.dim', null, plain(s.text))), end);
     }
     function traitsPage() {
-        var b = bro(), kind = S.kind || 'trait', box = el('div.scroll.cards'), query = '';
+        var b = bro(), kind = S.kind || 'trait', box = el('div.scroll.cards'), query = searchText('traits');
         var has = {};
         (b.skills || []).forEach(function (s) { has[s.id] = 1; });
         var own = [];
@@ -658,20 +739,34 @@
         if (!known.skills) {
             var note = loadingNote('Looking for the traits of the game and your mods...');
             box.appendChild(note);
-            catalog('skills', function (p) { note.textContent = 'Looking for the traits of the game and your mods... ' + p + '%'; }).then(show).catch(function (e) { note.textContent = e.message; });
+            catalog('skills', function (p) { note.textContent = 'Looking for the traits of the game and your mods... ' + p + '%'; }).then(function () { if (box.isConnected) show(); }).catch(function (e) { note.textContent = e.message; });
         }
         fill(page, el('div.panel', { style: 'width:33em;flex:none' }, el('div.scroll', null, own)),
             el('div.panel.grow', null,
                 el('div.row.wrap', { style: 'margin-bottom:.5em' }, KINDS.map(function (k) {
                     return button(k[1], function () { S.kind = k[0]; draw(); }, 'chip' + (kind === k[0] ? '.on' : ''));
-                }), el('div.grow.row', { style: 'min-width:20em' }, el('div.grow', null, searchField('Search', function (q) { query = q; show(); })), sortButton(show))), box));
+                }), el('div.grow.row', { style: 'min-width:20em' }, el('div.grow', null, searchField('Search', 'traits', function (q) { query = q; show(); })), sortButton(show))), box));
         show();
     }
 
     // ---- Perks ----
 
+    // Most perks have a round picture with a ring, some a square one. A square one has something near its corner.
+    var shapes = {}, corner = null;
+    function isSquare(picture) {
+        if (shapes[picture.src] !== undefined) return shapes[picture.src];
+        var square = false;
+        try {
+            if (!corner) { corner = document.createElement('canvas'); corner.width = corner.height = 1; corner = corner.getContext('2d', { willReadFrequently: true }); }
+            corner.clearRect(0, 0, 1, 1);
+            corner.drawImage(picture, picture.naturalWidth * .1, picture.naturalHeight * .1, 1, 1, 0, 0, 1, 1);
+            square = corner.getImageData(0, 0, 1, 1).data[3] > 100;
+        } catch (e) { corner = null; }
+        return shapes[picture.src] = square;
+    }
+
     function perksPage() {
-        var b = bro(), query = '', mine = {}, box = el('div.scroll'), rest = el('div.scroll');
+        var b = bro(), query = searchText('perks'), mine = {}, box = el('div.scroll'), rest = el('div.scroll');
         (b.skills || []).forEach(function (s) { if (s.kind === 'perk') mine[s.id] = 1; });
         function perk(p) {
             var on = !!mine[p.id];
@@ -680,7 +775,15 @@
                     closeSheet();
                     edit('setPerk', { perk: p.id, on: !on, label: p.name });
                 }, 'main')]);
-            } }, img(GFX + p.icon));
+            } }, perkPicture(p, on));
+        }
+        // The game has a grey picture of most perks.
+        function perkPicture(p, on) {
+            var own = location.origin + '/gfx/'; // only then its shape can be seen
+            var grey = !on && p.grey && p.grey !== p.icon, picture = img(own + (grey ? p.grey : p.icon), on || grey ? '' : 'grey');
+            if (grey) picture.onerror = function () { picture.onerror = null; picture.className = 'grey'; picture.src = own + p.icon; };
+            picture.onload = function () { picture.classList.toggle('square', isSquare(picture)); };
+            return el('div.round', null, picture);
         }
         function show() {
             var by = {}, inTree = {};
@@ -713,7 +816,7 @@
         fill(page,
             el('div.panel.tree', null, el('div.row.between', null, el('h2', null, 'Perk Tree'), el('span.s.dim', null, learned + ' learned, ' + (b.progress ? b.progress.perkPoints : 0) + ' points open')), box),
             el('div.panel.grow', null, el('div.row', { style: 'margin-bottom:.5em' }, el('h2', { style: 'white-space:nowrap' }, 'Other Perks'),
-                el('div.grow', null, searchField('Search all perks', function (q) { query = q; show(); })), sortButton(show)), rest));
+                el('div.grow', null, searchField('Search all perks', 'perks', function (q) { query = q; show(); })), sortButton(show)), rest));
         if (known.perks) { show(); return; }
         box.appendChild(loadingNote('...'));
         ask('perks').then(function (p) { known.perks = p; show(); }).catch(function (e) { fill(box, loadingNote(e.message)); });
@@ -726,31 +829,41 @@
     function leaveLook() {
         if (!S.bareOn) return Promise.resolve();
         S.bareOn = false;
-        return ask('bare', { id: S.id, on: false }).catch(function () {});
+        var id = S.bro.brief.id;
+        pictureOf[id] = ++pictures;
+        return ask('bare', { id: id, on: false }).catch(function () {});
     }
     function lookPage() {
         var list = el('div.scroll'), helmet = S.helmet === true;
         var portrait = el('div', { style: 'position:relative;flex:1' });
-        function show() {
-            S.shot = (S.shot || 0) + 1;
-            fill(portrait, largeFace(S.bros.filter(function (x) { return x.id === S.id; })[0] || bro().brief));
+        var id = bro().brief.id;
+        function show(fresh) {
+            if (S.tab !== 'look' || bro().brief.id !== id) return;
+            if (fresh) pictureOf[id] = ++pictures;
+            fill(portrait, largeFace(S.bros.filter(function (x) { return x.id === id; })[0] || bro().brief));
         }
+        function bare(on) { S.bareOn = on; ask('bare', { id: id, on: on }).then(function () { show(true); }).catch(fail); }
         function change(look, style, color) { edit('setLook', { key: look.key, style: style, color: color === undefined ? look.color : color, bare: !helmet, label: look.name }); }
         fill(page, el('div.panel', { style: 'width:33em;flex:none' }, portrait,
             el('div.row', { style: 'justify-content:center' }, el('span.t', null, 'Show the helmet'), toggle(helmet, function (v) {
-                S.helmet = v; S.bareOn = !v;
-                ask('bare', { id: S.id, on: !v }).then(show).catch(fail);
+                S.helmet = helmet = v;
+                bare(!v);
             }))), el('div.panel.grow', null, list));
-        S.bareOn = !helmet;
-        ask('bare', { id: S.id, on: !helmet }).then(show).catch(fail);
-        ask('looks', { id: S.id }).then(function (looks) {
+        if (!helmet && !S.bareOn) bare(true); else show(false); // an edit keeps him without it
+        ask('looks', { id: id }).then(function (looks) {
+            if (!list.isConnected) return;
             fill(list, looks.map(function (l) {
                 var options = l.none ? [''].concat(l.options) : l.options, at = options.indexOf(l.style);
-                function go(by) { change(l, options[((at < 0 ? 0 : at) + by + options.length) % options.length]); }
+                var place = el('span.t', { style: 'width:5em;text-align:center' }, (at + 1) + ' / ' + options.length);
+                function go(by) {
+                    at = ((at < 0 ? 0 : at) + by + options.length) % options.length;
+                    place.textContent = (at + 1) + ' / ' + options.length;
+                    change(l, options[at]);
+                }
                 var dye = l.key === 'hair' || l.key === 'beard';
                 return el('div.card', { style: 'margin-bottom:.5em;flex-wrap:wrap;padding:.6em .7em' },
                     el('div.x', null, el('div.t', null, l.name), el('div.s.dim', null, l.style === '' ? 'None' : words(l.style.replace(/^bust_(naked_)?/, '')))),
-                    button('❮', function () { go(-1); }, 'sq'), el('span.t', { style: 'width:5em;text-align:center' }, (at + 1) + ' / ' + options.length), button('❯', function () { go(1); }, 'sq'),
+                    button('❮', function () { go(-1); }, 'sq'), place, button('❯', function () { go(1); }, 'sq'),
                     l.colors.length ? el('div.row.wrap', { style: 'width:100%' }, l.colors.map(function (c) {
                         return button(c, function () { change(l, l.style, c); }, 'chip' + (l.color === c ? '.on' : ''));
                     })) : null,
@@ -758,6 +871,7 @@
                         return el('div.sw', { style: 'background:' + c, onclick: function () { edit('setDye', { key: l.key, value: c, bare: !helmet, label: l.name + ' dye' }); } });
                     })) : null);
             }));
+            stay(list, list.wanted);
         }).catch(function (e) { fill(list, loadingNote(e.message)); });
     }
 
@@ -776,7 +890,7 @@
             el('div.row.wrap', null,
                 button('Copy', function () { edit('copy', {}, 'Copied.'); }),
                 button('Keep', function () {
-                    ask('pack', { id: S.id }).then(function (p) {
+                    ask('pack', { id: S.bro.brief.id }).then(function (p) {
                         p.brief.image = '';
                         if (shelfWrite(shelfRead().concat([{ kinds: p.kinds, list: p.list, looks: p.looks, name: full(p.brief), level: p.brief.level, icon: p.brief.icon, day: new Date().toLocaleDateString() }]))) { toast('Kept. Another company can take this one in.'); draw(true); }
                     }).catch(fail);
@@ -788,7 +902,7 @@
             shelfRead().map(function (k, i) {
                 return el('div.card', { style: 'margin-bottom:.4em' }, img(GFX + k.icon, 'ic'), el('div.x', null, el('div.t', null, k.name), el('div.s.dim', null, 'Level ' + k.level + ' • ' + k.day)),
                     button('Add', function () {
-                        ask('unpack', { kinds: k.kinds, list: k.list, looks: k.looks }).then(function (id) { S.id = id; toast(k.name + ' joined.'); return reload(); })
+                        ask('unpack', { kinds: k.kinds, list: k.list, looks: k.looks }).then(function (id) { S.changed = true; S.id = id; toast(k.name + ' joined.'); return reload(); })
                             .catch(function (e) { fail(new Error('This one does not fit into the company: the mods must be the same as before. (' + e.message + ')')); });
                     }, 'chip'),
                     button('✕', function () { var l = shelfRead(); l.splice(i, 1); shelfWrite(l); draw(true); }, 'chip'));
@@ -802,13 +916,16 @@
                 }, { min: 0, step: c.key === 'Money' ? 100 : 5 }));
             }));
         }).catch(fail);
-        ask('more', { id: S.id }).then(function (r) {
-            S.id = r.id;
+        var id = b.brief.id;
+        ask('more', { id: id }).then(function (r) {
+            if (S && S.id === id) S.id = b.brief.id = r.id;
+            if (!right.isConnected) return;
             fill(right, el('div.s.dim', null, 'Everything else that the save keeps, by its name in the game. Names from mods appear here on their own.'), r.groups.map(function (g) {
                 return el('div', null, el('h2', null, g.name), g.problem ? el('div.t.dim', null, g.problem) : g.values.map(function (v) {
                     return valueRow(v, function (value) { edit('setMore', { group: g.key, key: v.key, value: value, label: words(v.key) }); });
                 }));
             }));
+            stay(right, right.wanted);
         }).catch(function (e) { fill(right, loadingNote(e.message)); });
     }
 
@@ -816,19 +933,33 @@
 
     // ---- Open, save, close ----
 
+    // `saves` is null when the game does not tell.
     function save() {
-        var field = el('input', { value: saveName || 'openbreditor', spellcheck: false });
-        sheet('Save the Company', null, el('div', null, el('div.t', { style: 'margin-bottom:.5em' }, 'The save with this name is replaced. OpenBros keeps the last three versions of it under Saved Games.'), field), [button('Save', function () {
-            var name = field.value.replace(/[\\/:*?"<>|]/g, '').trim();
-            if (!name) { toast('The save needs a name.', true); return; }
-            closeSheet();
-            leaveLook().then(function () { return ask('save', { file: name }); }).then(function () {
-                saveName = name;
-                S.changed = false;
-                toast('Saved as ' + name + '.');
-                if (S.tab === 'look') draw(true);
-            }).catch(function (e) { fail(new Error('Not saved: ' + e.message)); });
-        }, 'main')]);
+        flush();
+        ask('saves').catch(function () { return null; }).then(function (saves) {
+            function find(name) { return (saves || []).filter(function (s) { return s.file.toLowerCase() === name.toLowerCase(); })[0]; }
+            function own(s) { return s && s.company && s.company === S.company; }
+            // The save that was loaded, if it is of this company: a new campaign may have begun since.
+            var name = saveName && (!saves || own(find(saveName))) ? saveName : clean(S.company) || 'openbreditor';
+            var field = el('input', { value: name, spellcheck: false });
+            sheet('Save the Company', null, el('div', null, el('div.t', { style: 'margin-bottom:.5em' }, 'A save with this name is replaced. If save backups are on in the options of OpenBros, its last three versions stay under Saved Games.'), field), [button('Save', function () {
+                var name = clean(field.value), there = find(name);
+                if (!name) { toast('The save needs a name.', true); return; }
+                closeSheet();
+                if (saves && there && !own(there)) confirm('Replace ' + there.file + '?', 'That save is of ' + (there.company || 'another company') + ', not of ' + S.company + '.', 'Replace', function () { write(name); });
+                else write(name);
+            }, 'main')]);
+        });
+    }
+    function clean(name) { return String(name || '').replace(/[\\/:*?"<>|]/g, '').trim(); }
+    function write(name) {
+        leaveLook();
+        S.changed = false; // an edit that comes while it is written counts again
+        ask('save', { file: name }).then(function () {
+            saveName = name;
+            toast('Saved as ' + name + '.');
+            if (S && S.tab === 'look') draw(true);
+        }).catch(function (e) { if (S) S.changed = true; fail(new Error('Not saved: ' + e.message)); });
     }
 
     // In units of the text size: a 16:9 phone has room for 80, a long one for 100.
@@ -838,13 +969,24 @@
     }
     function open() {
         if (root) return;
-        S = { tab: 'gear', shelf: 'stash', shot: Date.now() % 100000 };
+        S = { tab: 'gear', shelf: 'stash', searches: {} };
+        allPictures = ++pictures; pictureOf = {}; men = {};
         roster = el('div.roster');
         page = el('div.page', null, el('div.panel.grow', null, loadingNote('Opening OpenBreditor...')));
         root = el('div', { id: 'openbreditor' },
             el('div.head', null, el('h1', null, 'OpenBreditor'), el('div.tabs'),
                 button('Undo', function () {
-                    ask('undo').then(function (id) { if (typeof id === 'number') S.id = id; toast('Undone: ' + S.undo); return reload(true); }).catch(fail);
+                    flush();
+                    if (!S.undo && !S.changed) return;
+                    S.changed = true;
+                    var what = '';
+                    // An edit that was just made is in the answer, not yet on the page.
+                    ask('state').then(function (s) { what = s.undo; return ask('undo'); }).then(function (id) {
+                        allPictures = ++pictures; pictureOf = {};
+                        if (typeof id === 'number') S.id = id;
+                        toast('Undone: ' + what);
+                        return reload(true);
+                    }).catch(fail);
                 }, 'undo.off'),
                 button('Save', save), button('✕', function () { back(); }, 'sq')),
             el('div.body', null, roster, page));
@@ -853,15 +995,18 @@
         window.addEventListener('resize', size);
         if (window.OpenBrosNative && window.OpenBrosNative.editor) window.OpenBrosNative.editor(true);
         drawTabs();
-        loadState().then(loadBro).then(function () { draw(); }).catch(function (e) {
+        ask('open').then(function () { return reload(); }).catch(function (e) {
             fill(page, el('div.panel.grow', null, el('div.note.t', null, 'OpenBreditor does not work here: ' + e.message), el('div.note.s.dim', null, 'Your save has not been changed.')));
         });
     }
     function close(now) {
         if (!root) return;
-        if (!now && S.bareOn) leaveLook();
-        if (!now) ask('close').catch(function () {});
+        if (!now) { flush(); if (S.bareOn) leaveLook(); ask('close').catch(function () {}); }
+        waiting = [];
         sheets = [];
+        men = {}; closeUp = { image: null, id: null, shot: '' };
+        if (worker) worker.terminate();
+        worker = null; jobs = {};
         window.removeEventListener('resize', size);
         root.remove();
         root = null;
@@ -871,26 +1016,29 @@
     function back() {
         if (!root) return false;
         if (closeSheet()) return true;
+        flush();
         if (!S.changed) { close(); return true; }
         sheet('Keep the Changes?', null, el('div.t', null, 'They are in your running campaign now. Save to keep them for good, or load your save again to lose them.'),
             [button('Save', function () { closeSheet(); save(); }, 'main'), button('Go on without', function () { close(); })]);
         return true;
     }
 
-    // From the launcher: load this save as soon as the main menu is there, then open.
+    // From the launcher: load this save as soon as the main menu is there, then open. It gives up when the save could
+    // not be loaded or the player takes another one, so that it never opens over something else.
     function start(file) {
-        var loading = false, tries = 0;
+        var loading = 0, tries = 0;
+        function shows(name) { return !!document.querySelector('.' + name + '.display-block'); }
         var timer = setInterval(function () {
             if (++tries > 1200) { clearInterval(timer); return; }
-            var menu = window.Screens && window.Screens.MainMenuScreen, world = document.querySelector('.world-screen');
+            var menu = window.Screens && window.Screens.MainMenuScreen, module = menu && menu.mLoadCampaignModule;
             if (!loading) {
-                var module = menu && menu.mLoadCampaignModule, shown = document.querySelector('.main-menu-screen.display-block');
-                if (!shown || !module || module.mSQHandle === null || module.mSQHandle === undefined) return;
-                loading = true;
+                if (!shows('main-menu-screen') || !module || module.mSQHandle === null || module.mSQHandle === undefined) return;
+                loading = tries;
                 module.notifyBackendLoadButtonPressed(file);
-            } else if (world && world.classList.contains('display-block') && !document.querySelector('.loading-screen.display-block')) {
+            } else if (saveName !== file || tries > loading + 40 && shows('main-menu-screen') && !shows('loading-screen')) {
                 clearInterval(timer);
-                saveName = file;
+            } else if (shows('world-screen') && !shows('loading-screen')) {
+                clearInterval(timer);
                 setTimeout(open, 300);
             }
         }, 250);

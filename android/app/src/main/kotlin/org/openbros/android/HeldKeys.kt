@@ -34,8 +34,11 @@ class HeldKeys(private val modifiers: Set<Int>, private val send: (key: Int, dow
         }
         send(key, false)
         if (fingers.none { it !in modifiers }) {
-            latched.toList().forEach { send(it, false) }
-            latched.clear()
+            // One by one: what is still down is asked for while each one is sent.
+            latched.toList().forEach {
+                latched.remove(it)
+                send(it, false)
+            }
         }
     }
 

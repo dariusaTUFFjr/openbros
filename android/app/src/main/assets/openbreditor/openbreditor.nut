@@ -6,6 +6,11 @@
 ::OpenBreditor <- {
 	Handle = null,
 	Undo = [],
+	Place = null, // the stash that `Undo` is about: another campaign has another
+	After = null, // what was in it after the last edit
+	Touched = [], // items of the stash that the running edit took, with their values
+	Trusted = {}, // brothers that could be built again from what a save has of them
+	Broken = null, // the stash of a campaign in which an edit could not be taken back
 	Kept = {},
 	Ops = {},
 	Object = {}
@@ -100,7 +105,7 @@
 ::OpenBreditor.pictures <- function()
 {
 	if (this.Pictures != null) return this.Pictures;
-	local names = [], roster = ::World.getPlayerRoster(), changed = [];
+	local names = [], roster = ::World.getPlayerRoster(), changed = [], whole = false;
 	local b = roster.create("scripts/entity/tactical/player");
 	try
 	{
@@ -114,12 +119,14 @@
 			}
 		}
 		b.onInit();
+		whole = true;
 	}
 	catch( e ) { ::logWarning("OpenBreditor, the list of pictures: " + e); }
 	foreach( c in changed ) { if (c[2] == null) c[0].rawdelete(c[1]); else c[0].rawset(c[1], c[2]); }
 	roster.remove(b);
 	foreach( n in ["body", "head", "hair", "beard", "beard_top", "tattoo_head", "tattoo_body", "scar_head", "scar_body", "injury", "injury_body", "eye_rings", "closed_eyes"] ) if (names.find(n) == null) names.push(n);
-	return this.Pictures = names;
+	if (whole) this.Pictures = names; // else the next one may work
+	return names;
 };
 
 ::OpenBreditor.PictureValues <- ["Visible", "Alpha", "Scale", "Saturation", "Rotation"];
@@ -219,52 +226,124 @@
 	{
 		// What came from the stash goes back there, and must not count as worn.
 		foreach( item in _old.getItems().getAllItems() ) try { this.takeOff(_old, item); } catch( e ) {}
+		local id = _old.getID();
 		roster.remove(_old);
+		foreach( s in this.Undo ) if (s.ID == id) s.ID = b.getID(); // the older steps are about the same man
+		this.Trusted[b.getID()] <- 1;
 	}
 	return b;
 };
 
+// Throws if a save with this brother could not be loaded again.
+::OpenBreditor.tryBrother <- function( _shot )
+{
+	::World.getPlayerRoster().remove(this.build(_shot));
+};
+
+// The same for a new item.
+::OpenBreditor.tryItem <- function( _item )
+{
+	local out = this.record(_item);
+	if (out.Bad.len() != 0) throw "The save cannot hold this item.";
+	local read = this.player(out.List);
+	::new(this.scriptOf(_item)).onDeserialize(read);
+	if (!read.atEnd()) throw "The save cannot hold this item.";
+	return _item;
+};
+
 ::OpenBreditor.step <- function( _what, _bro = null )
 {
-	return { What = _what, ID = _bro == null ? null : _bro.getID(), Bro = _bro == null ? null : this.snapshot(_bro), Stash = clone this.stash().m.Items };
+	this.usable();
+	this.Touched = [];
+	return { What = _what, ID = _bro == null ? null : _bro.getID(), Bro = _bro == null ? null : this.snapshot(_bro), Stash = clone this.stash().m.Items, Items = this.Touched };
+};
+
+// Forgets the steps when the stash is not as the last edit left it: the player went on playing or loaded a save, and
+// an older stash would take away what he found since.
+::OpenBreditor.usable <- function()
+{
+	local stash = this.stash();
+	if (this.Broken != null && this.Broken == stash) throw "An edit could not be taken back. Load your save again, and do not save this one.";
+	this.Broken = null;
+	local same = this.Place == stash && this.After != null && this.After.len() == stash.m.Items.len();
+	if (same) foreach( i, item in stash.m.Items ) if (this.After[i] != item) { same = false; break; }
+	if (!same) { this.Undo.clear(); this.Trusted = {}; }
+	this.mark();
+};
+
+::OpenBreditor.mark <- function()
+{
+	this.Place = this.stash();
+	this.After = clone this.Place.m.Items;
 };
 
 ::OpenBreditor.push <- function( _step )
 {
 	this.Undo.push(_step);
 	if (this.Undo.len() > 15) this.Undo.remove(0);
+	this.mark();
 };
 
 ::OpenBreditor.takeBack <- function( _step )
 {
 	local b = null;
-	if (_step.Bro != null) b = this.build(_step.Bro, this.bro(_step.ID));
-	this.stash().m.Items = _step.Stash;
-	if (b == null) return null;
-	foreach( s in this.Undo ) if (s.ID == _step.ID) s.ID = b.getID(); // the older steps are about the same man
-	return b.getID();
+	try
+	{
+		if (_step.Bro != null) b = this.build(_step.Bro, this.bro(_step.ID));
+	}
+	catch( e )
+	{
+		this.Broken = this.stash();
+		throw "It could not be taken back (" + e + "). Load your save again, and do not save this one.";
+	}
+	foreach( t in _step.Items ) foreach( k, v in t.Values ) try { t.Item.m[k] = v; } catch( e ) {}
+	this.stash().m.Items = clone _step.Stash;
+	try { this.stash().resize(_step.Stash.len()); } catch( e ) {}
+	this.mark();
+	return b == null ? null : b.getID();
 };
 
 // Every edit of a brother goes through here. Returns the brother's id, which is another one after a taken back edit.
-::OpenBreditor.edit <- function( _bro, _what, _do )
+// `_deep` is for edits that bring in something new, which the game must also be able to read from a save.
+::OpenBreditor.edit <- function( _bro, _what, _do, _deep = false )
 {
 	local before = this.recorder();
 	_bro.onSerialize(before);
-	local step = { What = _what, ID = _bro.getID(), Bro = { List = before.List, Looks = this.takeLooks(_bro) }, Stash = clone this.stash().m.Items };
+	local step = this.step(_what, _bro);
+	if (!(_bro.getID() in this.Trusted))
+	{
+		try { this.tryBrother(step.Bro); }
+		catch( e ) { throw "This one cannot be edited safely with your mods (" + e + "). Nothing was changed."; }
+		this.Trusted[_bro.getID()] <- 1;
+	}
 	local problem = null;
 	try
 	{
 		_do();
 		this.refresh(_bro);
-		if (this.record(_bro).Bad.len() > before.Bad.len()) problem = "That number does not fit into a save.";
+		if (this.worse(before.Bad, this.record(_bro).Bad)) problem = "That number does not fit into a save.";
+		else if (_deep) this.tryBrother(this.snapshot(_bro));
 	}
 	catch( e ) { problem = "" + e; }
 	if (problem == null) { this.push(step); return _bro.getID(); }
 
 	local id = null;
 	try { id = this.takeBack(step); }
-	catch( e ) { throw problem + " It could not be taken back (" + e + "): load your save again."; }
+	catch( e ) { throw problem + " " + e; }
 	throw { Text = problem + " Nothing was changed.", ID = id };
+};
+
+// Whether there is a number that does not fit among `_after` that was not there before.
+::OpenBreditor.worse <- function( _before, _after )
+{
+	local left = clone _before;
+	foreach( v in _after )
+	{
+		local i = left.find(v);
+		if (i == null) return true;
+		left.remove(i);
+	}
+	return false;
 };
 
 ::OpenBreditor.scriptOf <- function( _object ) { return ::IO.scriptFilenameByHash(_object.ClassNameHash); };
@@ -310,11 +389,12 @@
 // An item of the stash, of a brother, or a new one, wherever the page found it.
 ::OpenBreditor.takeItem <- function( _r )
 {
-	if ("script" in _r && _r.script != null) return ::new(_r.script);
+	if ("script" in _r && _r.script != null) return this.tryItem(::new(_r.script));
 	foreach( i, item in this.stash().m.Items )
 	{
 		if (item != null && item.getInstanceID() == _r.item)
 		{
+			this.Touched.push({ Item = item, Values = this.plain(item.m) });
 			this.stash().m.Items[i] = null;
 			return item;
 		}
@@ -692,6 +772,7 @@
 ::OpenBreditor.Ops.state <- function( _r )
 {
 	local E = ::OpenBreditor, bros = [];
+	try { E.usable(); } catch( e ) {}
 	foreach( b in ::World.getPlayerRoster().getAll() ) { try { bros.push(E.brief(b)); } catch( e ) { ::logWarning("OpenBreditor, a brother: " + e); } }
 	bros.sort(@( a, b ) a.place <=> b.place);
 	return { slots = ::Const.ItemSlot, bros = bros, company = E.first([function() { return ::World.Assets.getName(); }], ""), undo = E.Undo.len() == 0 ? "" : E.Undo.top().What };
@@ -830,7 +911,7 @@
 	{
 		if (p == null || !("ID" in p) || !("Script" in p) || p.ID in all) return;
 		all[p.ID] <- 1;
-		r.push({ id = p.ID, name = "Name" in p ? "" + p.Name : p.ID, icon = "Icon" in p ? p.Icon : "", text = "Tooltip" in p ? "" + p.Tooltip : "", tier = p.ID in places ? places[p.ID].tier : 99, group = p.ID in places ? places[p.ID].group : "" });
+		r.push({ id = p.ID, name = "Name" in p ? "" + p.Name : p.ID, icon = "Icon" in p ? p.Icon : "", grey = "IconDisabled" in p ? "" + p.IconDisabled : "", text = "Tooltip" in p ? "" + p.Tooltip : "", tier = p.ID in places ? places[p.ID].tier : 99, group = p.ID in places ? places[p.ID].group : "" });
 	};
 	try { foreach( p in ::Const.Perks.LookupMap ) add(p); } catch( e ) {}
 	try { foreach( p in ::Const.Perks.PerkDefObjects ) add(p); } catch( e ) {}
@@ -953,7 +1034,7 @@
 			skills.add(skill);
 		}
 		if (!skills.hasSkill(skill.getID())) throw "The game does not accept this here.";
-	});
+	}, true);
 };
 
 ::OpenBreditor.Ops.removeSkill <- function( _r )
@@ -995,13 +1076,13 @@
 			if (skills.hasSkill(def.ID)) throw "The game does not let this perk be removed.";
 			b.m.PerkPointsSpent = ::Math.max(0, b.m.PerkPointsSpent - 1);
 		}
-	});
+	}, true);
 };
 
 ::OpenBreditor.Ops.equip <- function( _r )
 {
 	local E = ::OpenBreditor, b = E.bro(_r.id);
-	return E.edit(b, _r.label, function() { E.wear(b, E.takeItem(_r), _r.slot); });
+	return E.edit(b, _r.label, function() { E.wear(b, E.takeItem(_r), _r.slot); }, true);
 };
 
 ::OpenBreditor.Ops.unequip <- function( _r )
@@ -1018,7 +1099,7 @@
 ::OpenBreditor.Ops.addToStash <- function( _r )
 {
 	local E = ::OpenBreditor, step = E.step(_r.label);
-	try { for( local i = 0; i < _r.count; ++i ) E.toStash(::new(_r.script)); }
+	try { for( local i = 0; i < _r.count; ++i ) E.toStash(E.tryItem(::new(_r.script))); }
 	catch( e ) { E.takeBack(step); throw e; }
 	E.push(step);
 	return true;
@@ -1048,7 +1129,8 @@
 	local change = function( _item )
 	{
 		E.setValue(_item.m, _r.key, _r.value);
-		if ("Condition" in _item.m && "ConditionMax" in _item.m && _item.m.Condition > _item.m.ConditionMax)
+		local now = E.field(_item, "Condition"), most = E.field(_item, "ConditionMax");
+		if (now != null && most != null && now > most)
 		{
 			if (_r.key == "Condition") _item.m.ConditionMax = _item.m.Condition;
 			else _item.m.Condition = _item.m.ConditionMax;
@@ -1059,14 +1141,17 @@
 	if (_r.id != null)
 	{
 		local b = E.bro(_r.id);
-		return E.edit(b, _r.label, function() { change(E.itemOf(b, _r.item)); b.getItems().updateAppearance(); });
+		return E.edit(b, _r.label, function() { change(E.itemOf(b, _r.item)); b.getItems().updateAppearance(); }, true);
 	}
 	foreach( item in E.stash().m.Items )
 	{
 		if (item == null || item.getInstanceID() != _r.item) continue;
-		local old = E.plain(item.m);
-		try { change(item); return true; }
-		catch( e ) { foreach( k, v in old ) item.m[k] = v; throw e; }
+		local step = E.step(_r.label);
+		E.Touched.push({ Item = item, Values = E.plain(item.m) });
+		try { change(item); E.tryItem(item); }
+		catch( e ) { E.takeBack(step); throw e; }
+		E.push(step);
+		return true;
 	}
 	throw "This item is gone.";
 };
@@ -1168,7 +1253,7 @@
 	{
 		local t = { stats = b.getBaseProperties(), bro = b.m, lifetime = b.m.LifetimeStats, background = b.getBackground().m }[_r.group];
 		E.setValue(t, _r.key, _r.value);
-	});
+	}, true);
 };
 
 ::OpenBreditor.Ops.heal <- function( _r )
@@ -1232,17 +1317,27 @@
 	local E = ::OpenBreditor, b = E.bro(_r.id);
 	if (::World.getPlayerRoster().getSize() < 2) throw "The company needs at least one.";
 	if (E.first([function() { return b.getFlags().get("IsPlayerCharacter"); }], false)) throw "The campaign would end without this one.";
-	foreach( item in b.getItems().getAllItems() ) { E.takeOff(b, item); E.toStash(item); }
+	local step = E.step("", b);
+	try { foreach( item in b.getItems().getAllItems() ) { E.takeOff(b, item); E.toStash(item); } }
+	catch( e )
+	{
+		local text = "" + e;
+		throw { Text = text + " Nothing was changed.", ID = E.takeBack(step) };
+	}
 	::World.getPlayerRoster().remove(b);
 	E.Undo.clear();
+	E.mark();
 	return true;
 };
 
 ::OpenBreditor.Ops.undo <- function( _r )
 {
 	local E = ::OpenBreditor;
+	E.usable();
 	if (E.Undo.len() == 0) throw "There is nothing to undo.";
-	return E.takeBack(E.Undo.pop());
+	local id = E.takeBack(E.Undo.top());
+	E.Undo.pop();
+	return id;
 };
 
 ::OpenBreditor.Assets <- [
@@ -1266,18 +1361,64 @@
 	return a["get" + _r.key]().tointeger();
 };
 
+// Edits of last time are not to be undone any more: who knows what happened since.
+::OpenBreditor.Ops.open <- function( _r )
+{
+	local E = ::OpenBreditor;
+	E.Undo.clear();
+	E.Trusted = {};
+	E.mark();
+	return true;
+};
+
 ::OpenBreditor.Ops.close <- function( _r )
+{
+	::OpenBreditor.Undo.clear();
+	::OpenBreditor.show();
+	return true;
+};
+
+// Lets the game show what was changed.
+::OpenBreditor.show <- function()
 {
 	foreach( b in ::World.getPlayerRoster().getAll() ) try { b.getItems().updateAppearance(); b.setDirty(true); } catch( e ) {}
 	try { ::World.State.get().updateTopbarAssets(); } catch( e ) {}
-	return true;
+};
+
+// The names of all saves with their companies, so that none is replaced by mistake.
+::OpenBreditor.Ops.saves <- function( _r )
+{
+	local r = [];
+	foreach( m in ::PersistenceManager.queryStorages() )
+	{
+		local company = "";
+		try { company = m.getString("groupname"); } catch( e ) {}
+		r.push({ file = m.getFileName(), company = company });
+	}
+	return r;
+};
+
+// All that a page shows, in one answer.
+::OpenBreditor.Ops.all <- function( _r )
+{
+	local O = ::OpenBreditor.Ops, state = O.state(_r), id = _r.id;
+	local there = false;
+	foreach( b in state.bros ) if (b.id == id) there = true;
+	if (!there) id = state.bros[0].id;
+	return { state = state, bro = O.bro({ id = id }), stash = O.stash(_r) };
 };
 
 ::OpenBreditor.Ops.save <- function( _r )
 {
-	::OpenBreditor.Ops.close(_r);
+	local E = ::OpenBreditor;
+	E.usable();
+	E.show();
 	// Everything is written once to nowhere first: what a mod cannot write must not end up as half a save.
-	foreach( b in ::World.getPlayerRoster().getAll() ) ::OpenBreditor.record(b);
+	foreach( b in ::World.getPlayerRoster().getAll() ) E.record(b);
+	foreach( item in E.stash().m.Items )
+	{
+		if (item != null) { try { E.record(item); } catch( e ) { throw item.getName() + ": " + e; } }
+	}
 	::World.State.get().saveCampaign(_r.file, _r.file);
 	return true;
 };

@@ -93,7 +93,7 @@ object BBModManager {
         val hidden = loadHiddenMods(filesDir, profileName)
         val isVanilla = profileName.equals("Vanilla", ignoreCase = true)
         val zips = (dataDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.lowercase().endsWith(".zip") && it.name != EditorFiles.ZIP }
+            .filter { it.isFile && it.name.lowercase().endsWith(".zip") && !EditorFiles.isOurs(it.name) }
             .sortedBy { it.name.lowercase() }
             .associateWith(ModPacks::scriptsIn)
         val chosen = ModPacks.of(profileName)?.let { ModPacks.choose(it, zips) }
@@ -155,22 +155,45 @@ object BBModManager {
      * player's own profile, unless that is in use. Returns the profile to go on with.
      */
     fun moveOldChanges(installDir: File, filesDir: File, profileName: String): String {
-        val old = hiddenModsFile(filesDir, profileName)
-        if (ModPacks.of(profileName) == null || !old.isFile) return profileName
-        val hidden = loadHiddenMods(filesDir, profileName)
-        val mods = scanMods(installDir, filesDir, profileName)
-        if (mods.isEmpty()) return profileName // not imported yet
-        val same = mods.all { it.enabled == (it.fileName.lowercase() !in hidden) }
-        if (!same && hiddenModsFile(filesDir, CUSTOM).isFile) return profileName
-        if (!same) saveHiddenMods(filesDir, CUSTOM, hidden)
-        old.delete()
-        return if (same) profileName else CUSTOM
+        var profile = profileName
+        val done = File(UserStorage.modProfileDir(filesDir, CUSTOM).parentFile, "presets_are_fixed")
+        val mods = scanMods(installDir, filesDir, CUSTOM)
+        val presets = DEFAULT_PROFILES.filter { ModPacks.of(it) != null }.sortedByDescending { it == profileName }
+        for (preset in presets) {
+            val old = hiddenModsFile(filesDir, preset)
+            // Without a file the profile that was in use had every mod on.
+            val used = old.isFile || preset == profileName && !done.exists()
+            if (!used || mods.isEmpty()) continue
+            val hidden = loadHiddenMods(filesDir, preset)
+            val same = scanMods(installDir, filesDir, preset).all { it.enabled == (it.fileName.lowercase() !in hidden) }
+            if (!same) {
+                if (hiddenModsFile(filesDir, CUSTOM).isFile) continue
+                saveHiddenMods(filesDir, CUSTOM, hidden)
+                if (preset == profileName) profile = CUSTOM
+            }
+            old.delete()
+        }
+        runCatching { done.parentFile?.mkdirs(); done.createNewFile() }
+        // Without a file of its own Custom has every mod on. From here on that is the player's choice.
+        if (profile == CUSTOM && mods.isNotEmpty() && !hiddenModsFile(filesDir, CUSTOM).isFile) saveHiddenMods(filesDir, CUSTOM, emptySet())
+        return profile
+    }
+
+    /** What the player has off stays off after an update, which can come with another file name. */
+    fun keepOff(filesDir: File, before: Set<String>, now: Set<String>) {
+        if (!hiddenModsFile(filesDir, CUSTOM).isFile) return
+        val hidden = loadHiddenMods(filesDir, CUSTOM)
+        val gone = before.filter { it !in now && it.lowercase() in hidden }.map(::prettifyModName).toSet()
+        val updated = now.filter { it !in before && prettifyModName(it) in gone }
+        if (updated.isNotEmpty()) saveHiddenMods(filesDir, CUSTOM, hidden + updated)
     }
 
     private val VERSION_AT_END = Regex("""[-_ ]+v?\d+(?:[._-]\d+)*(?:[-_.]?(?:alpha|beta|rc)[-_.]?\d*)?$""", RegexOption.IGNORE_CASE)
 
+    private val ZIP_END = Regex("""(?: ?\(\d+\))?\.zip$""", RegexOption.IGNORE_CASE) // `mod (1).zip`: downloaded twice
+
     internal fun prettifyModName(fileName: String): String =
-        fileName.removeSuffix(".zip")
+        fileName.replace(ZIP_END, "")
             .replace(VERSION_AT_END, "")
             .removePrefix("mod_")
             .replace('_', ' ')

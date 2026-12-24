@@ -15,6 +15,12 @@ class ModCompat(private val mods: List<BBModEntry>, private val rules: Map<Strin
     private fun of(file: String) = rules[file] ?: ModRules()
     private fun name(file: String) = byFile[file]?.displayName ?: file
 
+    /** A mod that is on says nothing readable: it may be the one that seems to be missing. */
+    private val unsure = on.any { of(it).hidden }
+
+    private val big: Set<String> = ModPacks.active(on.mapNotNull(byFile::get)).mapTo(HashSet()) { it.mods.first().script }
+    private fun isBig(file: String) = byFile[file]?.scripts.orEmpty().any { it in big }
+
     /** The big mods that are on, with what they need. */
     private fun mainParts(): Set<String> {
         val scripts = ModPacks.active(on.mapNotNull(byFile::get)).flatMap { it.mods }.map { it.script }
@@ -56,36 +62,41 @@ class ModCompat(private val mods: List<BBModEntry>, private val rules: Map<Strin
                     when {
                         present.isNotEmpty() -> "${name(file)} needs $what. You have ${of(present.first()).ids[need.id]}."
                         spare -> "${name(file)} needs $what, which is switched off."
+                        unsure -> "${name(file)} needs $what. OpenBros did not find it, but cannot read all of your mods."
                         else -> "${name(file)} needs $what, which is missing."
                     },
-                    true, need.id.takeIf { present.isEmpty() },
+                    present.isNotEmpty() || spare || !unsure, need.id.takeIf { present.isEmpty() },
                 )
             }
             for (bad in rule.conflicts) for (other in here[bad.id].orEmpty()) {
                 if (other == file || !bad.matches(of(other).ids.getValue(bad.id))) continue
-                out += clash(file, other, main, bad.reason)
+                out += clash(file, other, bad.reason)
             }
-            for ((start, reason) in rule.badFiles) for (other in on) if (other != file && other.startsWith(start)) out += clash(file, other, main, reason)
-            for (known in rule.known) for (other in on) if (other != file && other !in main) trouble(file, other, known)?.let { out += it }
+            for ((start, reason) in rule.badFiles) for (other in on) if (other != file && other.startsWith(start)) out += clash(file, other, reason)
+            for (known in rule.known) for (other in on) if (other != file && other !in main) trouble(file, other, known, here.keys)?.let { out += it }
         }
         return out.distinctBy { it.text }
     }
 
-    private fun clash(file: String, other: String, main: Set<String>, reason: String): ModIssue {
+    private fun clash(file: String, other: String, reason: String): ModIssue {
         val end = if (reason.isEmpty()) "" else " $reason"
-        if (file in main && other in main) return ModIssue("${name(file)} and ${name(other)} do not work together. Pick the profile of one of them.", true)
+        if (isBig(file) && isBig(other)) return ModIssue("${name(file)} and ${name(other)} do not work together. Pick the profile of one of them.", true)
         return ModIssue("${name(file)} does not work with ${name(other)}.$end", true)
     }
 
-    private fun trouble(file: String, other: String, known: KnownTrouble): ModIssue? {
+    private fun trouble(file: String, other: String, known: KnownTrouble, on: Set<String>): ModIssue? {
         val version = of(other).ids[known.id]
-        val found = if (known.files.isNotEmpty()) of(other).scripts.containsAll(known.files) else version != null
+        val byScripts = known.kind == Trouble.BREAKS && known.files.isNotEmpty()
+        val found = if (byScripts) of(other).scripts.containsAll(known.files) else version != null
         if (!found) return null
         val end = if (known.advice.isEmpty()) "" else " ${known.advice}"
         return when (known.kind) {
             Trouble.INCLUDED -> ModIssue("${name(other)} is already part of ${name(file)}.", true)
             Trouble.ODD -> ModIssue("${name(other)} can behave oddly with ${name(file)}.$end", false)
-            Trouble.NEEDS_PATCH -> ModIssue("${name(other)} needs a patch for ${name(file)}: ${known.advice}", false)
+            Trouble.ONLY_VERSIONS ->
+                if (known.files.any { compareModVersions(full(it), full(version.orEmpty())) == 0 }) null
+                else ModIssue("${name(other)} works with ${name(file)} only in version ${known.files.joinToString(" or ")}.", true)
+            Trouble.NEEDS_PATCH -> if (known.patch != null && known.patch in on) null else ModIssue("${name(other)} needs a patch for ${name(file)}: ${known.advice}", false)
             Trouble.BREAKS ->
                 if (known.version != null && version != null && compareModVersions(full(version), full(known.version)) > 0) {
                     ModIssue("An older ${name(other)} did not work with ${name(file)}. Yours is newer and may work.$end", false)

@@ -107,9 +107,11 @@ import org.openbros.android.launcher.BBConfigCodec
 import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
+import org.openbros.android.launcher.EditorFiles
 import org.openbros.android.launcher.ModCompat
 import org.openbros.android.launcher.ModIssue
 import org.openbros.android.launcher.ModPacks
+import org.openbros.android.launcher.ModRulesReader
 import org.openbros.android.launcher.OpenBrosConfig
 import org.openbros.android.launcher.PackCheck
 import org.openbros.android.launcher.PartState
@@ -119,6 +121,7 @@ import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.SaveManager
 import org.openbros.android.launcher.SaveSlotEntry
 import org.openbros.android.launcher.UserStorage
+import org.openbros.android.launcher.ui.EditProblem
 import org.openbros.android.launcher.ui.EditorPage
 import org.openbros.android.launcher.ui.GameMenuArt
 import org.openbros.android.launcher.ui.LauncherFocusBridge
@@ -154,6 +157,37 @@ private class Confirmation(val title: String, val text: String, val button: Stri
 private enum class LauncherStage { LOADING, SETUP, MENU }
 
 /** The main menu and the pages its buttons open, in menu order. */
+private fun counted(n: Int, what: String) = "$n $what" + if (n == 1) "" else "s"
+
+/** Whether the mods of a save are there. [lacking]: how many parts each profile still needs. */
+private class EditorMods(private val lacking: Map<String, Int>, private val customIsSet: Boolean, private val inCustom: Set<String>?) {
+    fun problemOf(slot: SaveSlotEntry): EditProblem? {
+        val profile = slot.header.profile
+        val parts = lacking[profile] ?: 0
+        if (parts > 0) return EditProblem("$profile needs ${counted(parts, "more part")}: see Mods", true)
+        if (profile != BBModManager.CUSTOM) return null
+        if (!customIsSet) return EditProblem("Made with other mods than Legends or Reforged have. Choose them in Mods, under Custom.", true)
+        val missing = slot.header.mods.filter { it != "vanilla" && !it.startsWith("dlc_") && it !in (inCustom ?: return null) }
+        if (missing.isEmpty()) return null
+        val names = missing.take(3).joinToString { ModPacks.nameOfId(it) ?: it } + if (missing.size > 3) " and ${missing.size - 3} more" else ""
+        return EditProblem("Made with mods that Custom does not have on: $names", false)
+    }
+
+    companion object {
+        fun read(installDir: File, filesDir: File, dlcs: List<BBDlcStatus>): EditorMods {
+            val lacking = BBModManager.DEFAULT_PROFILES.filter { ModPacks.of(it) != null }.associateWith { name ->
+                ModPacks.check(name, BBModManager.scanMods(installDir, filesDir, name), dlcs).sumOf { it.problems }
+            }
+            val rules = BBModManager.scanMods(installDir, filesDir, BBModManager.CUSTOM).filter { it.enabled }
+                .map { ModRulesReader.read(File(installDir, "data/${it.fileName}")) }
+            return EditorMods(
+                lacking, BBModManager.hiddenModsFile(filesDir, BBModManager.CUSTOM).isFile,
+                if (rules.any { it.hidden }) null else rules.flatMapTo(HashSet()) { it.ids.keys },
+            )
+        }
+    }
+}
+
 private enum class LauncherPage(val title: String) {
     MENU(""),
     SAVES("Saved Games"),
@@ -295,8 +329,8 @@ private fun OpenBrosLauncherScreen(
             id == null || listed.isEmpty() || (id !in listed && !id.startsWith("dlc_"))
         }
     }
-    val saves: List<SaveSlotEntry> = remember(LauncherWork.changes) {
-        SaveManager.listSaves(context.filesDir)
+    val saves: List<SaveSlotEntry> by produceState(emptyList(), LauncherWork.changes) {
+        value = withContext(Dispatchers.IO) { SaveManager.listSaves(context.filesDir) }
     }
     // The menu pictures come from the player's own game files; reload when those change.
     val artSeed = rememberSaveable { Random.nextInt() }
@@ -541,7 +575,7 @@ private fun OpenBrosLauncherScreen(
                             StatusLine(modifier, config, activeMods.size, checks, issues.count { it.breaks }, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
                         }
                         LauncherPage.SAVES -> PageDialog(
-                            current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
+                            current, counted(saves.count { !it.deleted }, "save"), { goTo(LauncherPage.MENU) }
                         ) {
                             SaveGamesPage(
                                 saves = saves,
@@ -587,19 +621,12 @@ private fun OpenBrosLauncherScreen(
                         LauncherPage.EDITOR -> PageDialog(
                             current, "Edit the brothers of a save", { goTo(LauncherPage.MENU) }
                         ) {
-                            // How many parts each profile lacks. Custom has what the player chose.
-                            val lacking = remember(installDir, dlcs, LauncherWork.changes) {
-                                BBModManager.DEFAULT_PROFILES.associateWith { name ->
-                                    val its = BBModManager.scanMods(installDir, context.filesDir, name)
-                                    ModPacks.check(name, its, dlcs).sumOf { it.problems }
-                                }
+                            val state by produceState<EditorMods?>(null, installDir, dlcs, LauncherWork.changes) {
+                                value = withContext(Dispatchers.IO) { EditorMods.read(installDir, context.filesDir, dlcs) }
                             }
                             EditorPage(
                                 saves = remember(saves) { saves.filter { !it.deleted && it.header.valid } },
-                                problemOf = { profile ->
-                                    val parts = lacking[profile] ?: 0
-                                    if (parts == 0) null else "$profile needs $parts more ${if (parts == 1) "part" else "parts"}: see Mods"
-                                },
+                                problemOf = { slot -> state?.problemOf(slot) },
                                 onEdit = { slot ->
                                     if (!LauncherWork.busy) onLaunchGame(
                                         config.copy(activeProfile = slot.header.profile), artSeed, slot.fileName.dropLast(4)
@@ -1001,7 +1028,7 @@ private fun ImportSteps(
         Step(
             "2. Translated code",
             when {
-                oldCode -> "Made with an older OpenBros. It works, but the game runs better if you prepare it again."
+                oldCode -> "Made with an older OpenBros. It works, but some mods can crash it until you prepare it again."
                 onPrepareHere != null -> "Prepare the game on this device, or import the openbros-prepared.zip you made on your PC."
                 else -> "Import the openbros-prepared.zip you made on your PC from the same copy of the game."
             },
@@ -1083,6 +1110,7 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
         val name = doc.name.orEmpty()
         when {
             name.endsWith(".dat", ignoreCase = true) -> doc to name.lowercase()
+            EditorFiles.isOurs(name) -> null // each version of the app brings its own
             name.endsWith(".zip", ignoreCase = true) -> doc to name
             else -> null
         }
@@ -1103,6 +1131,7 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
     if (total > destInstallDir.usableSpace) {
         return "Not enough free space: ${(total - destInstallDir.usableSpace) / 1048576 + 1} MB more are needed."
     }
+    val zipsBefore = dataDir.list().orEmpty().filterTo(HashSet()) { it.endsWith(".zip", ignoreCase = true) }
     val unfinished = unfinishedImport(destInstallDir)
     var done = 0L
     var shown = -1L
@@ -1141,10 +1170,12 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
     unfinished.delete()
     // A mod that was updated or removed there: with both versions here, the older one could win.
     val mods = data.map { it.second }.toSet()
-    val gone = dataDir.listFiles().orEmpty().filter { it.name.endsWith(".zip", ignoreCase = true) && it.name !in mods }
+    val zipsNow = dataDir.listFiles().orEmpty().filter { it.name.endsWith(".zip", ignoreCase = true) && !EditorFiles.isOurs(it.name) }
+    BBModManager.keepOff(context.filesDir, zipsBefore, mods.filterTo(HashSet()) { it.endsWith(".zip", ignoreCase = true) })
+    val gone = zipsNow.filter { it.name !in mods }
         .count { it.delete() }
 
-    val copied = "Game folder synced (${todo.size} file(s) copied" + (if (gone > 0) ", $gone old mod(s) removed" else "") + ")."
+    val copied = "Game folder synced (${counted(todo.size, "file")} copied" + (if (gone > 0) ", ${counted(gone, "old mod")} removed" else "") + ")."
     val has = UserStorage.recompSoCacheDir(context.filesDir).listFiles().orEmpty().any { it.name.endsWith(".so") }
     val zip = top.firstOrNull { it.isFile && it.name.equals("openbros-prepared.zip", ignoreCase = true) }
     if (zip == null) {
@@ -1398,7 +1429,7 @@ private fun StoragePage(
             StorageCard("Translated code", megabytes(sizes?.code), "Needed to play", "Remove") {
                 onConfirm(Confirmation(
                     "Remove the translated game code?",
-                    "The game cannot start until you import a prepared zip from the PC again.",
+                    "The game cannot start until you prepare it again in Game Files, or import a prepared zip.",
                     "Remove"
                 ) {
                     UserStorage.clearDirContents(UserStorage.recompSoCacheDir(context.filesDir))

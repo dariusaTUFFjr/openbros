@@ -158,7 +158,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 showKeyboard -> hideKeyboard()
                 coherentBridge.editorOpen -> coherentBridge.editorBack()
                 // Escape closes a dialog of the game or opens its own menu.
-                nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
+                nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(VK_ESCAPE)
                 else -> showQuickOptions = true // still loading: the way out
             }
         }
@@ -305,7 +305,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             rootContainer.setOnApplyWindowInsetsListener { _, insets ->
+                val before = keyboardHeight
                 keyboardHeight = insets.getInsets(WindowInsets.Type.ime()).bottom
+                if (before > 0 && keyboardHeight == 0) softKeyboardAsked = false // put away with Back: the next tap brings it again
                 keepTextFieldVisible()
                 insets
             }
@@ -415,6 +417,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             return
         }
         textFieldY = fieldY
+        if (::controller.isInitialized) controller.rest() // from here on it hears nothing of its sticks
         keepTextFieldVisible()
         if (softKeyboardAsked) return
         softKeyboardAsked = true
@@ -572,7 +575,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         if (down && NativeKeyboardMapper.isLauncherQuickMenuShortcut(
                 event.keyCode, event.isShiftPressed, event.isCtrlPressed, event.isAltPressed
             )) {
-            toggleQuickOptions()
+            if (event.repeatCount == 0) toggleQuickOptions()
             return true
         }
         if (controller.isFrom(event)) {
@@ -580,14 +583,28 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             val typing = coherentBridge.textFieldFocused && !event.isGamepadKey // on Android's keyboard
             if (!typing && OpenBrosNative.loaded && (down || up)) return controller.onKey(event)
         }
+        if (ownWindowOpen) {
+            if (virtualKey(event) != VK_ESCAPE) return super.dispatchKeyEvent(event)
+            if (down && event.repeatCount == 0) onBackPressedDispatcher.onBackPressed()
+            return true
+        }
         return sendKey(event) || super.dispatchKeyEvent(event)
     }
+
+    private fun virtualKey(event: KeyEvent) = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
 
     /** To the text field that is being filled in, or to the game and its page. */
     private fun sendKey(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
         val up = event.action == KeyEvent.ACTION_UP
-        if (coherentBridge.editorOpen && event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+        val vk = virtualKey(event)
+        // The game hears that a key is let go exactly when it heard that it went down, whatever has the focus by then.
+        if (up && OpenBrosNative.loaded && keysDown.remove(vk) != null) {
+            OpenBrosNative.nativeOnKeyEvent(vk, false)
+            coherentBridge.key(vk, false, event.isCtrlPressed, event.isShiftPressed, event.isAltPressed)
+            return true
+        }
+        if (coherentBridge.editorOpen && vk == VK_ESCAPE) {
             if (down && event.repeatCount == 0) coherentBridge.editorBack()
             return true
         }
@@ -598,23 +615,16 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             return true
         }
         // The game under OpenBreditor must not hear any key.
-        if (coherentBridge.editorOpen && (down || up)) return NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk != 0
-        if (OpenBrosNative.loaded && (down || up)) {
-            val vk = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
-            if (vk != 0) {
-                OpenBrosNative.nativeOnKeyEvent(vk, down)
-                if (down) keysDown[vk] = event.metaState else keysDown.remove(vk)
-                // Mods also listen for keys in the game's menus, and look at Ctrl, Shift and Alt when something is clicked.
-                coherentBridge.key(vk, down, event.isCtrlPressed, event.isShiftPressed, event.isAltPressed)
-                if (down) {
-                    for (cp in deadKeyAccumulator.consume(event.unicodeChar)) {
-                        OpenBrosNative.nativeOnCharEvent(cp)
-                    }
-                }
-                return true
-            }
-        }
-        return false
+        if (coherentBridge.editorOpen && (down || up)) return vk != 0
+        if (!OpenBrosNative.loaded || vk == 0 || !(down || up)) return false
+        // The rest of a key that went down for a text field or a window of OpenBros.
+        if (up || event.repeatCount > 0 && vk !in keysDown) return true
+        OpenBrosNative.nativeOnKeyEvent(vk, true)
+        keysDown[vk] = event.metaState
+        // Mods also listen for keys in the game's menus, and look at Ctrl, Shift and Alt when something is clicked.
+        coherentBridge.key(vk, true, event.isCtrlPressed, event.isShiftPressed, event.isAltPressed)
+        for (cp in deadKeyAccumulator.consume(event.unicodeChar)) OpenBrosNative.nativeOnCharEvent(cp)
+        return true
     }
 
     // Before the page sees it: a focused page would scroll with the stick.

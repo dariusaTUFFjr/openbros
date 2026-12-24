@@ -53,11 +53,13 @@ data class SaveSlotEntry(
  */
 object SaveManager {
     private const val HEADER_BYTES = 1 shl 18 // with room for a long list of mods
+    private const val FIRST_READ = 1 shl 13
     private const val MIRROR_PREFS = "openbros_save_mirror_sync"
     private const val MIRROR_TIME = "last copied" // no save has such a name
     private const val MIRROR_FOLDER = "OpenBros_Saves"
     private const val KEPT_BACKUPS = 3
     private const val MAX_SAVE_BYTES = 64 shl 20
+    private const val SPARE_BYTES = 256L shl 20 // the game needs room for its own saves
     private val BACKUP_NAME = Regex("""(.+\.sav)\.bak[1-3]""", RegexOption.IGNORE_CASE)
 
     fun resetMirrorSyncState(context: Context) {
@@ -71,8 +73,9 @@ object SaveManager {
             return BBSaveHeaderInfo(valid = false, error = "Save file is missing or too small.")
         }
         return runCatching {
-            val maxRead = file.length().coerceAtMost(HEADER_BYTES.toLong()).toInt()
-            parseHeaderBytes(file.inputStream().use { it.readUpTo(maxRead) })
+            // Nearly always the first few KB have all of it. This runs for each save whenever the launcher shows.
+            fun read(bytes: Int) = parseHeaderBytes(file.inputStream().use { it.readUpTo(bytes) })
+            read(FIRST_READ).takeIf { it.valid || file.length() <= FIRST_READ } ?: read(HEADER_BYTES)
         }.getOrElse { t ->
             BBSaveHeaderInfo(valid = false, error = t.message ?: "Unable to read save.")
         }
@@ -220,7 +223,7 @@ object SaveManager {
         return try {
             context.contentResolver.openOutputStream(destUri, "wt")?.use { zipSaves(saves, it) }
                 ?: return false to "Could not open destination."
-            true to "Exported ${saves.size} saves in one zip"
+            true to "Exported ${saves.size} ${if (saves.size == 1) "save" else "saves"} in one zip"
         } catch (t: Throwable) {
             false to "Export failed: ${t.message ?: t.javaClass.simpleName}"
         }
@@ -234,22 +237,42 @@ object SaveManager {
         }
     }
 
-    /** The saves of a zip, in whatever folder of it they are. None of them replaces one that is here. */
-    internal fun importZip(filesDir: File, input: InputStream): Pair<Boolean, String> {
+    /**
+     * The saves of a zip, in whatever folder of it they are. None of them replaces one that is here. If the zip turns
+     * out to be damaged, the ones before that place stay.
+     */
+    internal fun importZip(
+        filesDir: File, input: InputStream, freeBytes: () -> Long = { filesDir.usableSpace }
+    ): Pair<Boolean, String> {
         val dir = primarySaveDir(filesDir)
         var added = 0
         val refused = ArrayList<String>()
-        ZipInputStream(input).use { zip ->
-            for (entry in generateSequence { zip.nextEntry }) {
-                val name = entry.name.substringAfterLast('/')
-                if (entry.isDirectory || !name.endsWith(".sav", ignoreCase = true)) continue
-                val bytes = zip.readUpTo(MAX_SAVE_BYTES + 1)
-                val good = bytes.size <= MAX_SAVE_BYTES && parseHeaderBytes(bytes).valid
-                if (good && writeAtomicWithBackup(File(dir, freeName(dir, name)), bytes)) ++added else refused += name
+        var stopped = ""
+        try {
+            // Names that are not UTF-8 say so by lacking a mark. Any bytes are a name in this character set.
+            ZipInputStream(input, Charsets.ISO_8859_1).use { zip ->
+                for (entry in generateSequence { zip.nextEntry }) {
+                    val name = entry.name.substringAfterLast('/')
+                    if (entry.isDirectory || !name.endsWith(".sav", ignoreCase = true)) continue
+                    val bytes = zip.readUpTo(MAX_SAVE_BYTES + 1)
+                    if (freeBytes() < bytes.size + SPARE_BYTES) {
+                        stopped = " The storage is nearly full, so the rest was left out."
+                        break
+                    }
+                    val dest = File(dir, freeName(dir, name))
+                    if (bytes.size in 16..MAX_SAVE_BYTES && writeAtomicWithBackup(dest, bytes)) {
+                        if (entry.time > 0L) dest.setLastModified(entry.time)
+                        ++added
+                    } else {
+                        refused += name
+                    }
+                }
             }
+        } catch (t: Exception) {
+            stopped = " The rest of the zip cannot be read: ${t.message ?: t.javaClass.simpleName}."
         }
-        val bad = if (refused.isEmpty()) "" else " Refused: ${refused.joinToString()}."
-        return (added > 0) to (if (added > 0) "Imported $added saves.$bad" else "There is no save in this zip.$bad")
+        val bad = (if (refused.isEmpty()) "" else " Refused: ${refused.joinToString()}.") + stopped
+        return (added > 0) to (if (added > 0) "Imported $added ${if (added == 1) "save" else "saves"}.$bad" else "No save was imported from this zip.$bad")
     }
 
     fun importSaveFromUri(
@@ -344,7 +367,7 @@ object SaveManager {
             copied, failed.size,
             when {
                 failed.isNotEmpty() -> "Could not copy ${failed.joinToString()} to your folder. Is it full?"
-                copied > 0 -> "Copied $copied save(s) to your folder."
+                copied > 0 -> "Copied $copied ${if (copied == 1) "save" else "saves"} to your folder."
                 else -> "All saves are already in your folder."
             }
         )

@@ -176,6 +176,50 @@ class ModCompatTest {
     }
 
     @Test
+    fun whatCannotBeReadMakesItUnsure() {
+        hooks(); reforged()
+        assertTrue(compat().issues().single().breaks)
+        zip("secret.zip", "$pre/s.cnut" to "\u0001")
+        val issue = compat().issues().single()
+        assertFalse(issue.breaks)
+        assertEquals("mod_msu", issue.missing)
+    }
+
+    @Test
+    fun localNamesBelongToTheirFile() {
+        val rules = ModRulesReader.parse(listOf(
+            "local ID = \"mod_a\"; ::Hooks.register(ID, \"1.0.0\", \"A\");",
+            "local ID = \"mod_b\"; ::Hooks.register(ID, \"2.0.0\", \"B\"); ::mods_queue(ID, \"mod_c( == 1.2b ), !mod_d\", null);",
+        ))
+        assertEquals(mapOf("mod_a" to "1.0.0", "mod_b" to "2.0.0"), rules.ids)
+        assertTrue(rules.needs.any { it.id == "mod_c" && it.version == "1.2b" })
+        assertEquals(listOf("mod_d"), rules.conflicts.map { it.id })
+        assertEquals(0, compareModVersions("1.2b", "1.2"))
+    }
+
+    @Test
+    fun aPatchedModOrTheRightVersionIsFine() {
+        hooks(); msu("1.9.0"); legends()
+        zip("list.zip", "$pre/list.nut" to small("mod_list", "1.0.0", """
+            ::Legends.Compat.IncompatButPatched.add("mod_p", "on their page", "mod_p_patch");
+            ::Legends.Compat.OtherVersionCompat.add("mod_v", ["1.2", "1.3.0"]);
+        """))
+        zip("p.zip", "$pre/p.nut" to small("mod_p", "1.0.0"))
+        zip("v.zip", "$pre/v.nut" to small("mod_v", "1.4.0"))
+        assertEquals(listOf(false, true), compat().issues().map { it.breaks })
+        zip("p2.zip", "$pre/p2.nut" to small("mod_p_patch", "1.0.0"))
+        zip("v.zip", "$pre/v.nut" to small("mod_v", "1.2.0", "// changed"))
+        assertEquals(emptyList<String>(), compat().issues().map { it.text })
+    }
+
+    @Test
+    fun aHugeOddScriptIsReadQuickly() {
+        val start = System.nanoTime()
+        ModRulesReader.parse(listOf("a".repeat(200_000), "\"" + "\\\"".repeat(100_000), " ".repeat(200_000) + "=", "a = ".repeat(50_000)))
+        assertTrue((System.nanoTime() - start) / 1_000_000_000 < 5)
+    }
+
+    @Test
     fun compiledOrStrangeModsClaimNothing() {
         zip("a.zip", "$pre/a.cnut" to "\u0001\u0002")
         zip("b.zip", "$pre/b.nut" to "::Hooks.register(getId(), \"1.0.0\", \"x\"); \" ( [ {")

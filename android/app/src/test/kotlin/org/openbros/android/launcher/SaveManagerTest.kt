@@ -162,13 +162,53 @@ class SaveManagerTest {
         ZipOutputStream(zip).use {
             for (name in listOf("../../evil.sav", "folder/good.sav", "readme.txt", "bad.sav")) {
                 it.putNextEntry(ZipEntry(name))
-                it.write(if (name == "bad.sav") ByteArray(100) else header("days" to "3"))
+                it.write(if (name == "bad.sav") ByteArray(5) else header("days" to "3"))
             }
         }
         val (ok, text) = SaveManager.importZip(folder.root, zip.toByteArray().inputStream())
         assertTrue(ok)
         assertTrue(text, text.contains("bad.sav"))
         assertEquals(setOf("evil.sav", "good.sav"), dir.list()!!.toSet())
+    }
+
+    @Test
+    fun importedSavesKeepTheirDates() {
+        save("a.sav").writeBytes(header("days" to "1"))
+        save("a.sav").setLastModified(1_600_000_000_000)
+        val zip = ByteArrayOutputStream()
+        SaveManager.zipSaves(listOf(save("a.sav")), zip)
+        save("a.sav").delete()
+        assertTrue(SaveManager.importZip(folder.root, zip.toByteArray().inputStream()).first)
+        assertEquals(1_600_000_000_000, save("a.sav").lastModified())
+    }
+
+    @Test
+    fun aDamagedZipKeepsWhatCameBefore() {
+        val noise = ByteArray(200_000).also { java.util.Random(1).nextBytes(it) }
+        for (name in listOf("a.sav", "b.sav")) save(name).writeBytes(header("days" to "1") + noise)
+        val zip = ByteArrayOutputStream()
+        SaveManager.zipSaves(listOf(save("a.sav"), save("b.sav")), zip)
+        save("a.sav").delete()
+        save("b.sav").delete()
+        val (ok, text) = SaveManager.importZip(folder.root, zip.toByteArray().copyOf(zip.size() - 100_000).inputStream())
+        assertTrue(ok)
+        assertTrue(text, text.contains("Imported 1 save. The rest"))
+        assertEquals(listOf("a.sav"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun aZipDoesNotFillTheStorage() {
+        save("a.sav").writeBytes(header("days" to "1"))
+        val zip = ByteArrayOutputStream()
+        SaveManager.zipSaves(listOf(save("a.sav")), zip)
+        assertFalse(SaveManager.importZip(folder.root, zip.toByteArray().inputStream()) { 1000L }.first)
+        assertEquals(listOf("a.sav"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun aVeryLongListOfModsIsReadToo() {
+        save("long.sav").writeBytes(header("MSU.SavedModIDs" to (1..3000).joinToString(",") { "mod_$it" }, "days" to "7"))
+        assertEquals(7, SaveManager.inspectSaveFile(save("long.sav")).day)
     }
 
     @Test

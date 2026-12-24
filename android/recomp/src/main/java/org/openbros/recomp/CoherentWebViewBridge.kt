@@ -145,9 +145,15 @@ class CoherentWebViewBridge(
         webView.post {
             pageReady = false
             worldPointer = WorldPointer.ON
-            textFieldFocused = false
             waiting.clear()
-            editorOpen = false
+            if (textFieldFocused) {
+                textFieldFocused = false
+                onTextFocus(false, 0f)
+            }
+            if (editorOpen) {
+                editorOpen = false
+                onEditor(false)
+            }
             webView.loadUrl("https://$VIRTUAL_HOST/$cleaned")
         }
     }
@@ -172,7 +178,7 @@ class CoherentWebViewBridge(
                 "window.__obsDp = ${pageWidth() * webView.resources.displayMetrics.density / webView.width.coerceAtLeast(1)};" +
                 "document.documentElement.style.setProperty('--obs-large', '${largeFactor()}');" +
                 "document.documentElement.style.setProperty('--obs-wide', '${wideFactor()}');" +
-                "window.__obsSetWidth(${pageWidth()}, $logicalWidth);",
+                "window.__obsSetWidth('${viewport()}', $logicalWidth);",
             null
         )
     }
@@ -186,7 +192,9 @@ class CoherentWebViewBridge(
         val w = webView.width
         val h = webView.height
         // The widest menus need 1040: a screen that is almost square gets more lines instead.
-        return if (!scaled || w <= 0 || h <= 0) logicalWidth else (796f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
+        if (w <= 0 || h <= 0) return logicalWidth
+        val whole = 796f * w / h
+        return (if (scaled) whole / uiScale else maxOf(whole, logicalWidth.toFloat())).coerceAtLeast(1040f).roundToInt()
     }
 
     /** What fits the one dialog that is wider than most screens, 1800 lines, into the page. */
@@ -197,12 +205,22 @@ class CoherentWebViewBridge(
         phoneFactor(webView.height / webView.resources.displayMetrics.density) *
             ((pageWidth() - 1040f) / 300f).coerceIn(0f, 1f)
 
+    /**
+     * The page always fills the view. Without both limits Android enlarges it when a text field is tapped, and leaves it
+     * so: its edges are then outside the screen.
+     */
+    private fun viewport(): String {
+        val fit = webView.width / webView.resources.displayMetrics.density / pageWidth()
+        val limits = if (fit <= 0f) "" else String.format(Locale.ROOT, ", initial-scale=%1$.5f, minimum-scale=%1$.5f, maximum-scale=%1$.5f", fit)
+        return "width=${pageWidth()}$limits, user-scalable=no"
+    }
+
     /** Puts the bridge in front of the page's own scripts, which call `engine` while they load. */
     private fun injectBridge(html: ByteArray): ByteArray {
         val text = html.toString(Charsets.UTF_8)
         val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(text)
         val at = head?.range?.last?.plus(1) ?: 0
-        val inject = "<meta name=\"viewport\" content=\"width=${pageWidth()}\"/>" +
+        val inject = "<meta name=\"viewport\" content=\"${viewport()}\"/>" +
             "<style>$PAGE_CSS${ControllerPage.CSS}</style>" +
             "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>" +
             "<script>${ControllerPage.JS}</script>" + editorPage()
@@ -712,7 +730,7 @@ class CoherentWebViewBridge(
                 var append = Node.prototype.appendChild;
                 var loading = {};
                 Node.prototype.appendChild = function(node) {
-                    var script = node && node.tagName === 'SCRIPT' && !node.isConnected;
+                    var script = node && node.tagName === 'SCRIPT' && !node.isConnected && this.isConnected; // else it does not load yet
                     var src = script && (!node.type || /javascript/i.test(node.type)) && node.src; // jQuery runs some itself
                     if (src) {
                         node.async = false;
@@ -780,7 +798,7 @@ class CoherentWebViewBridge(
                     return el;
                 };
                 Node.prototype.appendChild = function(node) {
-                    if (!node || node.tagName !== 'SCRIPT' || !node.src) return appendChild.call(this, node);
+                    if (!node || node.tagName !== 'SCRIPT' || !node.src || !this.isConnected) return appendChild.call(this, node);
                     heldScripts.push({ parent: this, script: node, nextCall: nextCallId });
                     releaseScripts();
                     return node;
@@ -792,10 +810,10 @@ class CoherentWebViewBridge(
                 };
                 // The game sends positions in its own pixels, `gameWidth` to a screen.
                 var gameWidth = 0;
-                window.__obsSetWidth = function(width, game) {
+                window.__obsSetWidth = function(viewport, game) {
                     gameWidth = game;
                     var meta = document.querySelector('meta[name=viewport]');
-                    if (meta && meta.content !== 'width=' + width) meta.content = 'width=' + width;
+                    if (meta && meta.content !== viewport) meta.content = viewport;
                 };
                 function toPage(owner, method, index, keys) {
                     var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
