@@ -277,7 +277,7 @@ private fun SkinnedButton(
 }
 
 /** Ends keep their shape, the middle stretches. */
-private fun DrawScope.drawButton(picture: ImageBitmap?, plain: Color, alpha: Float) {
+internal fun DrawScope.drawButton(picture: ImageBitmap?, plain: Color, alpha: Float) {
     if (picture == null) {
         val inset = 3.dp.toPx()
         val area = Size(size.width - 2 * inset, size.height - 2 * inset)
@@ -366,6 +366,18 @@ private fun DrawScope.drawDialog(picture: ImageBitmap?) {
     part(78, 122, plank, strip)
     part(122, 706, plank + strip, h - plank - strip - foot)
     part(706, 768, h - foot, foot)
+}
+
+/** Only the boards of the dialog, as large as asked for. */
+internal fun DrawScope.drawBoards(picture: ImageBitmap?) {
+    if (picture == null) return drawRect(Color(0xFF1D130B))
+    val top = 122 * picture.height / 768
+    drawImage(
+        picture,
+        srcOffset = IntOffset(0, top),
+        srcSize = IntSize(picture.width, 706 * picture.height / 768 - top),
+        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+    )
 }
 
 /** Translucent dark box, as the game uses for text over a picture. */

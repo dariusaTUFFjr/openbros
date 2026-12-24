@@ -1018,7 +1018,8 @@ class CoherentWebViewBridge(
                     if (click && pressTarget && pressTarget.isConnected) {
                         if (button === 2) fireMouse(pressTarget, 'contextmenu', x, y, 2);
                         else {
-                            pressTarget.click();
+                            // click() has no way to say that Ctrl, Shift or Alt is held.
+                            if (ctrl || shift || alt) fireMouse(pressTarget, 'click', x, y); else pressTarget.click();
                             // The browser opens a list only for its own events.
                             if (pressTarget.tagName === 'SELECT' && pressTarget.showPicker) {
                                 try { pressTarget.showPicker(); } catch (e) { console.warn(String(e)); }
