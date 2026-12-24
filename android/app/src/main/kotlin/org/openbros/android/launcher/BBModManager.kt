@@ -161,8 +161,8 @@ object BBModManager {
         val presets = DEFAULT_PROFILES.filter { ModPacks.of(it) != null }.sortedByDescending { it == profileName }
         for (preset in presets) {
             val old = hiddenModsFile(filesDir, preset)
-            // Without a file the profile that was in use had every mod on.
-            val used = old.isFile || preset == profileName && !done.exists()
+            // Without a file the profile that was in use had every mod on. With both big mods that never ran.
+            val used = old.isFile || preset == profileName && !done.exists() && ModPacks.active(mods).size < 2
             if (!used || mods.isEmpty()) continue
             val hidden = loadHiddenMods(filesDir, preset)
             val same = scanMods(installDir, filesDir, preset).all { it.enabled == (it.fileName.lowercase() !in hidden) }

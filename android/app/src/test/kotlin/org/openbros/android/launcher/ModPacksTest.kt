@@ -162,6 +162,14 @@ class ModPacksTest {
     }
 
     @Test
+    fun bothBigModsAreNeverPutTogether() {
+        legends()
+        zip("mod_reforged_core.zip", "mod_reforged.nut")
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))
+        assertFalse(BBModManager.hiddenModsFile(files, BBModManager.CUSTOM).isFile)
+    }
+
+    @Test
     fun aNewInstallKeepsItsProfile() {
         assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends")) // before the import
         legends()

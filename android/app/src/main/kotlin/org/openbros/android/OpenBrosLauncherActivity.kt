@@ -670,7 +670,7 @@ private fun OpenBrosLauncherScreen(
                             OptionsPage(config, ::updateConfig) { pickMirrorFolder.launch(null) }
                         }
                         LauncherPage.FILES -> PageDialog(
-                            current, "Ready to play", { goTo(LauncherPage.MENU) }
+                            current, "Import and prepare the game", { goTo(LauncherPage.MENU) }
                         ) {
                             PageList { item(key = "steps") { importSteps() } }
                         }
