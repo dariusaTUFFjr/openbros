@@ -56,6 +56,11 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.FirstBaseline
@@ -377,7 +382,7 @@ fun MenuCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() 
     )
 }
 
-/** Label, value and a gold handle on a dark rail. */
+/** Label, value and a gold handle on a dark rail. Left and right move it with a controller or a keyboard. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MenuSlider(
@@ -402,7 +407,20 @@ fun MenuSlider(
             onValueChangeFinished = onDone,
             valueRange = range,
             interactionSource = source,
-            modifier = Modifier.height(36.dp),
+            modifier = Modifier.height(36.dp).onPreviewKeyEvent { event ->
+                val way = when (event.key) {
+                    Key.DirectionLeft -> -1
+                    Key.DirectionRight -> 1
+                    else -> return@onPreviewKeyEvent false
+                }
+                if (event.type == KeyEventType.KeyDown) {
+                    val step = (range.endInclusive - range.start) / 20f
+                    onChange((value + way * step).coerceIn(range))
+                } else {
+                    onDone?.invoke()
+                }
+                true
+            },
             thumb = {
                 Box(
                     Modifier
