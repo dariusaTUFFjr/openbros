@@ -170,7 +170,7 @@
 	local count = {};
 	foreach( i, v in _a )
 	{
-		if (_b[i] == v) continue;
+		if (typeof _b[i] == typeof v && _b[i] == v) continue; // 1 and 1.0 are equal, but not as keys
 		count[v] <- (v in count ? count[v] : 0) + 1;
 		count[_b[i]] <- (_b[i] in count ? count[_b[i]] : 0) - 1;
 	}
@@ -214,6 +214,7 @@
 		b.onDeserialize(read);
 		if (!read.atEnd()) throw "not all of the brother was read";
 		this.putLooks(b, _shot.Looks);
+		this.relink(b, _old == null ? [b] : roster.getAll());
 		if (place != null) b.setPlaceInFormation(place);
 		this.refresh(b);
 	}
@@ -232,6 +233,26 @@
 		this.Trusted[b.getID()] <- 1;
 	}
 	return b;
+};
+
+// Legends remembers what everyone wears in each formation by the items' numbers, and new items have new ones.
+::OpenBreditor.relink <- function( _bro, _men )
+{
+	local now = {};
+	foreach( item in _bro.getItems().getAllItems() ) try { now[item.m.OldID] <- item.getInstanceID(); } catch( e ) {}
+	if (now.len() == 0) return;
+	foreach( man in _men )
+	{
+		try
+		{
+			local worn = man.m.Formations.m;
+			foreach( lists in [worn.Items, worn.Bags] )
+			{
+				foreach( list in lists ) foreach( i, id in list ) if (id in now) list[i] = now[id];
+			}
+		}
+		catch( e ) {}
+	}
 };
 
 // Throws if a save with this brother could not be loaded again.
@@ -479,10 +500,13 @@
 		local differs = false;
 		try { _table[k] = other; differs = !this.same(first, this.record(_owner).List); } catch( e ) {}
 		_table[k] = v;
-		if (differs) names.push(k);
+		if (!differs) continue;
+		// A mod's script may do more with a value than write it. Such a one is not offered, the others are.
+		local now = this.record(_owner).List;
+		if (this.same(first, now)) names.push(k);
+		else first = now;
 	}
 	names.sort();
-	if (!this.same(first, this.record(_owner).List)) throw "These values cannot be read with your mods.";
 	this.Kept[_key] <- names;
 	return names;
 };
@@ -1308,6 +1332,7 @@
 	foreach( o in ::World.getPlayerRoster().getAll() ) taken[o.getPlaceInFormation()] <- 1;
 	while( place in taken ) ++place;
 	local b = this.build(_shot);
+	b.getFlags().remove("IsPlayerCharacter"); // the campaign ends with the one who began it, not with his copy
 	b.setPlaceInFormation(place);
 	return b.getID();
 };
