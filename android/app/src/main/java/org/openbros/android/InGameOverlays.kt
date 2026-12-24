@@ -64,11 +64,13 @@ import kotlin.math.roundToInt
 /** What the player can change without leaving the game. */
 data class QuickOptionsState(
     val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
+    val scaledUi: Boolean = true,               // off: the game's menus as small as on a PC
     val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 for no limit
     val hoverHoldMs: Int = 400,                 // 250 .. 700 ms long-press hover tooltip delay
     val masterVolume: Float = 1.0f,
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
+    val keyboardButton: Boolean = false,        // opens the on-screen keyboard
 )
 
 /** Options over the running game, on the wooden dialog of the launcher. The game stays visible beside it. */
@@ -79,6 +81,7 @@ fun QuickOptionsOverlay(
     state: QuickOptionsState,
     onUpdate: (QuickOptionsState) -> Unit,
     onDismiss: () -> Unit,
+    onShowKeyboard: () -> Unit,
     onExitToLauncher: () -> Unit,
 ) {
     AnimatedVisibility(visible, enter = fadeIn(tween(160)), exit = fadeOut(tween(160))) {
@@ -130,7 +133,7 @@ fun QuickOptionsOverlay(
                             )
                         }
                     } else {
-                        QuickOptions(state, onUpdate)
+                        QuickOptions(state, onUpdate, onShowKeyboard)
                     }
                 }
             }
@@ -139,14 +142,20 @@ fun QuickOptionsOverlay(
 }
 
 @Composable
-private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState) -> Unit) {
+private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState) -> Unit, onShowKeyboard: () -> Unit) {
     val colors = LocalObsColors.current
     MenuCard(Modifier.fillMaxWidth()) {
         CardTitle("Picture")
-        MenuSlider(
-            "Game menu size", "${(state.uiScale * 100).roundToInt()}%", state.uiScale, 0.6f..1f,
-            { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
+        SwitchRow(
+            "Scaled menus", state.scaledUi, { onUpdate(state.copy(scaledUi = it)) },
+            "The game's menus fit this screen. Off: the size they have on a PC",
         )
+        if (state.scaledUi) {
+            MenuSlider(
+                "Game menu size", "${(state.uiScale * 100).roundToInt()}%", state.uiScale, 0.6f..1f,
+                { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
+            )
+        }
         Text("Frames per second", color = colors.textPrimary)
         val context = LocalContext.current
         val rates = remember { ScreenRates.choices(context) }
@@ -181,6 +190,16 @@ private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState)
             "Hold for a tooltip", "%.2f s".format(state.hoverHoldMs / 1000f), state.hoverHoldMs.toFloat(), 250f..700f,
             { onUpdate(state.copy(hoverHoldMs = (it / 10f).roundToInt() * 10)) },
         )
+    }
+    MenuCard(Modifier.fillMaxWidth()) {
+        CardTitle("Keyboard")
+        Text(
+            "For mods that use keys. Tap Ctrl, Alt or Shift and then another key, or something in the game.",
+            color = colors.textSecondary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        SmallButton("Show Keyboard", onShowKeyboard, Modifier.fillMaxWidth())
+        SwitchRow("Button on the screen", state.keyboardButton, { onUpdate(state.copy(keyboardButton = it)) })
     }
 }
 

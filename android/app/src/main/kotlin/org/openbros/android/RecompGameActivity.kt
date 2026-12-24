@@ -9,11 +9,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -85,6 +87,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
+    private var showKeyboard by mutableStateOf(false)
+    private var keyboardDown by mutableStateOf(emptySet<Int>())
+    private val heldKeys = HeldKeys(KEYBOARD_MODIFIERS, ::sendKeyboardKey)
     private var stopReason by mutableStateOf<String?>(null)
     private var loading by mutableStateOf(true)
     private var art by mutableStateOf(GameMenuArt())
@@ -114,6 +119,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         activeProfile = intent.getStringExtra("profile").orEmpty().ifBlank { "Vanilla" }
         quickOptionsState = (QuickOptionsStore.load(filesDir) ?: QuickOptionsState()).copy(
             uiScale = intent.getIntExtra("ui_scale_percent", 100).coerceIn(60, 100) / 100f,
+            scaledUi = intent.getBooleanExtra("scaled_ui", true),
             fpsCap = requestedFpsCap,
             hapticsEnabled = intent.getBooleanExtra("combat_haptics", true)
         )
@@ -141,6 +147,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             when {
                 stopReason != null -> finish()
                 showQuickOptions -> toggleQuickOptions()
+                showKeyboard -> hideKeyboard()
                 // Escape closes a dialog of the game or opens its own menu.
                 nativeSession != 0 && coherentBridge.pageReady -> sendSyntheticKeyTap(0x1B)
                 else -> showQuickOptions = true // still loading: the way out
@@ -242,11 +249,23 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 OpenBrosTheme(art) {
                     GameLoadingOverlay(visible = loading && stopReason == null)
                     stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
+                    val gameInFront = !loading && !showQuickOptions && stopReason == null
+                    ScreenKeyboardButton(gameInFront && quickOptionsState.keyboardButton && !showKeyboard) { showKeyboard = true }
+                    ScreenKeyboard(
+                        visible = gameInFront && showKeyboard,
+                        down = keyboardDown,
+                        onKey = ::onKeyboardKey,
+                        onHide = { hideKeyboard() },
+                    )
                     QuickOptionsOverlay(
                         visible = showQuickOptions && stopReason == null,
                         state = quickOptionsState,
                         onUpdate = ::applyQuickOptions,
                         onDismiss = { if (showQuickOptions) toggleQuickOptions() },
+                        onShowKeyboard = {
+                            showKeyboard = true
+                            if (showQuickOptions) toggleQuickOptions()
+                        },
                         onExitToLauncher = { finish() }
                     )
                 }
@@ -302,6 +321,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         super.onWindowFocusChanged(hasFocus)
         // Without the input focus the page never says that one of its text fields got it.
         if (hasFocus && ::coherentWebView.isInitialized) coherentWebView.requestFocus()
+        if (!hasFocus && ::controller.isInitialized && OpenBrosNative.loaded) letKeysGo()
     }
 
     private fun applyQuickOptions(next: QuickOptionsState) {
@@ -309,7 +329,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         requestedFpsCap = next.fpsCap
         ScreenRates.apply(this, next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
-        coherentBridge.setPageSettings(next.uiScale, next.hoverHoldMs)
+        coherentBridge.setPageSettings(next.scaledUi, next.uiScale, next.hoverHoldMs)
         coherentBridge.touchFeedback = next.hapticsEnabled
         if (OpenBrosNative.loaded) {
             OpenBrosNative.nativeUpdateRuntimeSettings(
@@ -326,6 +346,47 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         OpenBrosNative.nativeOnKeyEvent(vk, true)
         OpenBrosNative.nativeOnKeyEvent(vk, false)
     }
+
+    private fun onKeyboardKey(code: Int, down: Boolean) {
+        if (down) heldKeys.press(code) else heldKeys.release(code)
+        keyboardDown = heldKeys.down
+    }
+
+    private fun hideKeyboard() {
+        showKeyboard = false
+        if (OpenBrosNative.loaded) letKeysGo()
+    }
+
+    private fun letKeysGo() {
+        heldKeys.releaseAll()
+        keyboardDown = emptySet()
+        // The same for a real keyboard: what is let go in another window is never reported here.
+        for ((vk, meta) in keysDown.toList()) {
+            OpenBrosNative.nativeOnKeyEvent(vk, false)
+            coherentBridge.key(vk, false, meta and KeyEvent.META_CTRL_ON != 0, meta and KeyEvent.META_SHIFT_ON != 0, meta and KeyEvent.META_ALT_ON != 0)
+        }
+        keysDown.clear()
+        coherentBridge.releaseModifiers()
+    }
+
+    /** A key of the on-screen keyboard, sent on as if a real keyboard had it. */
+    private fun sendKeyboardKey(code: Int, down: Boolean) {
+        val held = heldKeys.down
+        var meta = 0
+        if (KeyEvent.KEYCODE_CTRL_LEFT in held) meta = meta or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        if (KeyEvent.KEYCODE_ALT_LEFT in held) meta = meta or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        if (KeyEvent.KEYCODE_SHIFT_LEFT in held) meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        val now = SystemClock.uptimeMillis()
+        sendKey(
+            KeyEvent(
+                now, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, code, 0, meta,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_SOFT_KEYBOARD, InputDevice.SOURCE_KEYBOARD
+            )
+        )
+    }
+
+    /** What is down for the game, with the modifiers it went down with. */
+    private val keysDown = HashMap<Int, Int>()
 
     /** Follows the focus of the game's text fields, for example a company name. */
     private fun showSoftKeyboard(show: Boolean, fieldY: Float) {
@@ -353,7 +414,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun onPause() {
         super.onPause()
-        if (::controller.isInitialized) controller.leave() // what is held now is let go somewhere else
+        if (::controller.isInitialized) { // what is held now is let go somewhere else
+            controller.leave()
+            if (OpenBrosNative.loaded) letKeysGo()
+        }
         QuickOptionsStore.save(filesDir, quickOptionsState)
         if (OpenBrosNative.loaded) OpenBrosNative.nativeSetAudioPaused(true)
     }
@@ -475,15 +539,26 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             val typing = coherentBridge.textFieldFocused && !event.isGamepadKey // on Android's keyboard
             if (!typing && OpenBrosNative.loaded && (down || up)) return controller.onKey(event)
         }
+        return sendKey(event) || super.dispatchKeyEvent(event)
+    }
+
+    /** To the text field that is being filled in, or to the game and its page. */
+    private fun sendKey(event: KeyEvent): Boolean {
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val up = event.action == KeyEvent.ACTION_UP
         // Typing into a text field of the game's HTML UI, for example a company name.
         if (coherentBridge.textFieldFocused && !KeyEvent.isGamepadButton(event.keyCode)) {
             coherentWebView.requestFocus()
-            return super.dispatchKeyEvent(event)
+            super.dispatchKeyEvent(event)
+            return true
         }
         if (OpenBrosNative.loaded && (down || up)) {
             val vk = NativeKeyboardMapper.mapKey(event.keyCode, event.scanCode).vk
             if (vk != 0) {
                 OpenBrosNative.nativeOnKeyEvent(vk, down)
+                if (down) keysDown[vk] = event.metaState else keysDown.remove(vk)
+                // Mods also listen for keys in the game's menus, and look at Ctrl, Shift and Alt when something is clicked.
+                coherentBridge.key(vk, down, event.isCtrlPressed, event.isShiftPressed, event.isAltPressed)
                 if (down) {
                     for (cp in deadKeyAccumulator.consume(event.unicodeChar)) {
                         OpenBrosNative.nativeOnCharEvent(cp)
@@ -492,7 +567,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 return true
             }
         }
-        return super.dispatchKeyEvent(event)
+        return false
     }
 
     // Before the page sees it: a focused page would scroll with the stick.
@@ -521,6 +596,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private fun toggleQuickOptions() {
         if (stopReason != null) return // the game is gone, there is nothing to change
         showQuickOptions = !showQuickOptions
+        if (OpenBrosNative.loaded) letKeysGo()
         if (showQuickOptions) {
             controller.leave()
             composeHud.requestFocus()

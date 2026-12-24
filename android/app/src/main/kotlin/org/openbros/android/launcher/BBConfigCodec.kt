@@ -14,6 +14,7 @@ data class OpenBrosConfig(
     val activeProfile: String = "Vanilla",
     val aspectMode: String = "auto_widescreen", // "auto_widescreen", "fit_16_9"
     val uiScalePercent: Int = 100,              // 60..100: 100 is the largest that fits the screen
+    val scaledUi: Boolean = true,               // the game's menus sized for the screen, not as on a PC
     val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 (uncapped)
     val combatHaptics: Boolean = true,
     val ironmanCrashBackup: Boolean = true,
@@ -32,6 +33,7 @@ object BBConfigCodec {
             activeProfile = p.getString("active_profile", "Vanilla").orEmpty().ifBlank { "Vanilla" },
             aspectMode = p.getString("aspect_mode", "auto_widescreen").orEmpty(),
             uiScalePercent = p.getInt("ui_scale_percent", 100).coerceIn(60, 100),
+            scaledUi = p.getBoolean("scaled_ui", true),
             fpsCap = p.getInt("fps_cap", 60),
             combatHaptics = p.getBoolean("combat_haptics", true),
             ironmanCrashBackup = p.getBoolean("ironman_crash_backup", true),
@@ -47,6 +49,7 @@ object BBConfigCodec {
             .putString("active_profile", cfg.activeProfile)
             .putString("aspect_mode", cfg.aspectMode)
             .putInt("ui_scale_percent", cfg.uiScalePercent.coerceIn(60, 100))
+            .putBoolean("scaled_ui", cfg.scaledUi)
             .putInt("fps_cap", cfg.fpsCap)
             .putBoolean("combat_haptics", cfg.combatHaptics)
             .putBoolean("ironman_crash_backup", cfg.ironmanCrashBackup)

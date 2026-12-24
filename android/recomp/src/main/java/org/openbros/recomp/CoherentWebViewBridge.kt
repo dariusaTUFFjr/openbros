@@ -56,6 +56,7 @@ class CoherentWebViewBridge(
     private val waiting = ArrayDeque<String>()
     @Volatile
     private var uiScale = 1f
+    private var scaled = true
     private var hoverHoldMs = 400
 
     /** A short vibration when a button is pressed or a tooltip is held open. */
@@ -182,14 +183,14 @@ class CoherentWebViewBridge(
         val w = webView.width
         val h = webView.height
         // The widest menus need 1040: a screen that is almost square gets more lines instead.
-        return if (w <= 0 || h <= 0) logicalWidth else (796f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
+        return if (!scaled || w <= 0 || h <= 0) logicalWidth else (796f / uiScale * w / h).coerceAtLeast(1040f).roundToInt()
     }
 
     /** What fits the one dialog that is wider than most screens, 1800 lines, into the page. */
     private fun wideFactor(): Float = ((pageWidth() - 14f) / 1800f).coerceAtMost(1f)
 
     /** How much larger the controls are, where the screen is wide enough for them. */
-    private fun largeFactor(): Float =
+    private fun largeFactor(): Float = if (!scaled) 0f else
         phoneFactor(webView.height / webView.resources.displayMetrics.density) *
             ((pageWidth() - 1040f) / 300f).coerceIn(0f, 1f)
 
@@ -218,8 +219,12 @@ class CoherentWebViewBridge(
         runScript(js)
     }
 
-    /** Main thread. [scale] is the size of the game's menus: 1 is the largest that fits the screen. */
-    fun setPageSettings(scale: Float, hoverHoldMs: Int) {
+    /**
+     * Main thread. [scaled]: the game's menus are sized for this screen, and [scale] is how large: 1 is the largest that
+     * fits. Otherwise a pixel of the page is one of the game, as on a PC.
+     */
+    fun setPageSettings(scaled: Boolean, scale: Float, hoverHoldMs: Int) {
+        this.scaled = scaled
         uiScale = scale.coerceIn(0.6f, 1f)
         this.hoverHoldMs = hoverHoldMs
         applyPageSettings()
@@ -240,6 +245,15 @@ class CoherentWebViewBridge(
     /** Gamepad cursor on the page. [type] is `move`, `down`, `up` or `wheel` ([value] = notches up). */
     fun pointer(type: String, fx: Float, fy: Float, value: Int) {
         if (pageReady) webView.evaluateJavascript("window.__obsPointer('$type', $fx, $fy, $value)", null)
+    }
+
+    /** Main thread. A key for the page's own scripts; [code] is the Windows key code, which `keyCode` is too. */
+    fun key(code: Int, down: Boolean, ctrl: Boolean, shift: Boolean, alt: Boolean) {
+        if (pageReady) webView.evaluateJavascript("window.__obsKey($code, $down, $ctrl, $shift, $alt)", null)
+    }
+
+    fun releaseModifiers() {
+        if (pageReady) webView.evaluateJavascript("window.__obsReleaseModifiers()", null)
     }
 
     /** Main thread. Where the finger or the mouse is: the tooltips of the map depend on it. */
@@ -902,6 +916,17 @@ class CoherentWebViewBridge(
 
                 // 3. Mouse events
                 var hovered = null;
+                var ctrl = false, shift = false, alt = false;
+                window.__obsReleaseModifiers = function() { ctrl = shift = alt = false; };
+                window.__obsKey = function(code, down, withCtrl, withShift, withAlt) {
+                    ctrl = code === 17 ? down : withCtrl;
+                    shift = code === 16 ? down : withShift;
+                    alt = code === 18 ? down : withAlt;
+                    var ev = new KeyboardEvent(down ? 'keydown' : 'keyup', { bubbles: true, cancelable: true, view: window,
+                        keyCode: code, which: code, ctrlKey: ctrl, shiftKey: shift, altKey: alt });
+                    if (ev.keyCode !== code) Object.defineProperty(ev, 'keyCode', { value: code });
+                    (document.activeElement || document.body || document).dispatchEvent(ev);
+                };
                 function fireMouse(target, type, x, y, button, related) {
                     if (!target) return;
                     var held = type === 'mousedown' || (type === 'mousemove' && pressed);
@@ -909,6 +934,7 @@ class CoherentWebViewBridge(
                         bubbles: true, cancelable: true, view: window,
                         clientX: x, clientY: y, screenX: x, screenY: y,
                         button: button || 0, buttons: held ? (button === 2 ? 2 : 1) : 0,
+                        ctrlKey: ctrl, shiftKey: shift, altKey: alt,
                         relatedTarget: related || null
                     }));
                 }

@@ -1,0 +1,100 @@
+package org.openbros.android.launcher
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class ModPacksTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private val files: File by lazy { File(folder.root, "files").apply { mkdirs() } }
+    private val install: File by lazy { File(folder.root, "install").apply { File(this, "data").mkdirs() } }
+
+    private fun zip(name: String, script: String) {
+        ZipOutputStream(File(install, "data/$name").outputStream()).use {
+            it.putNextEntry(ZipEntry("scripts/!mods_preload/$script"))
+            it.closeEntry()
+        }
+    }
+
+    private fun legends() {
+        zip("mod_legends-20.0.10.zip", "register_legends.nut")
+        zip("mod_legends-assets.zip", "mod_legends_assets.nut")
+        zip("MSU-479-1-9-0-1750000000.zip", "msu.nut") // as Nexus names it
+        zip("mod_modern_hooks.zip", "mod_modern_hooks.nut")
+    }
+
+    private fun mods(profile: String) = BBModManager.scanMods(install, files, profile)
+    private fun on(profile: String) = mods(profile).filter { it.enabled }.map { it.fileName }.toSet()
+    private fun allDlcs() = (1..10).map { BBDlcStatus("data_%03d.dat".format(it), "$it", true, 1) }
+
+    @Test
+    fun aPresetHasJustItsOwnModsOn() {
+        legends()
+        zip("mod_reforged_core.zip", "mod_reforged.nut")
+        zip("mod_other.zip", "other.nut")
+        assertEquals(
+            setOf("mod_legends-20.0.10.zip", "mod_legends-assets.zip", "MSU-479-1-9-0-1750000000.zip", "mod_modern_hooks.zip"),
+            on("Legends"),
+        )
+        assertEquals(setOf("mod_reforged_core.zip", "MSU-479-1-9-0-1750000000.zip", "mod_modern_hooks.zip"), on("Reforged"))
+        assertEquals(emptySet<String>(), on("Vanilla"))
+        assertEquals(6, on("Custom").size)
+        assertTrue(ModPacks.clash(mods("Custom")))
+        assertFalse(ModPacks.clash(mods("Legends")))
+    }
+
+    @Test
+    fun missingPartsAreNamed() {
+        legends()
+        assertEquals(0, ModPacks.check("Legends", mods("Legends"), allDlcs()).single().problems)
+        val reforged = ModPacks.check("Reforged", mods("Reforged"), allDlcs()).single()
+        assertEquals(8, reforged.parts.count { it.state == PartState.MISSING })
+        val noDesert = allDlcs().map { if (it.archiveName == "data_008.dat") it.copy(installed = false) else it }
+        assertEquals(listOf("8"), ModPacks.check("Legends", mods("Legends"), noDesert).single().parts
+            .filter { it.state == PartState.MISSING }.map { it.name })
+        assertEquals(emptyList<PackCheck>(), ModPacks.check("Vanilla", mods("Vanilla"), allDlcs()))
+    }
+
+    @Test
+    fun aRequiredModThatIsOffShowsInCustom() {
+        legends()
+        BBModManager.saveHiddenMods(files, BBModManager.CUSTOM, setOf("mod_modern_hooks.zip"))
+        val check = ModPacks.check("Custom", mods("Custom"), allDlcs()).single()
+        assertEquals(listOf("Modern Hooks"), check.parts.filter { it.state == PartState.OFF }.map { it.name })
+    }
+
+    @Test
+    fun aChangeInAPresetGoesIntoCustom() {
+        legends()
+        zip("mod_other.zip", "other.nut")
+        val before = on("Legends")
+        val hidden = BBModManager.hiddenAfterToggle(mods("Legends"), "mod_other.zip", true)
+        assertFalse(BBModManager.wouldReplaceCustom(files, mods("Legends"), hidden))
+        BBModManager.saveHiddenMods(files, BBModManager.CUSTOM, hidden)
+        assertEquals(before + "mod_other.zip", on("Custom"))
+        assertEquals(before, on("Legends"))
+        // Another change from Legends would lose the first.
+        val next = BBModManager.hiddenAfterToggle(mods("Legends"), "mod_legends-assets.zip", false)
+        assertTrue(BBModManager.wouldReplaceCustom(files, mods("Legends"), next))
+        assertFalse(BBModManager.wouldReplaceCustom(files, mods("Legends"), hidden))
+    }
+
+    @Test
+    fun oldChangesToAPresetMoveToCustom() {
+        legends()
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))
+        zip("mod_other.zip", "other.nut")
+        BBModManager.saveHiddenMods(files, "Legends", setOf("mod_modern_hooks.zip"))
+        assertEquals("Custom", BBModManager.moveOldChanges(install, files, "Legends"))
+        assertEquals(4, on("Custom").size)
+        assertEquals("Legends", BBModManager.moveOldChanges(install, files, "Legends"))
+    }
+}

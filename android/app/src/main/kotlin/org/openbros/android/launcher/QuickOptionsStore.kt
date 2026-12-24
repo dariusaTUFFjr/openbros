@@ -16,11 +16,13 @@ object QuickOptionsStore {
         val d = QuickOptionsState()
         QuickOptionsState(
             uiScale = o.optDouble("uiScale", d.uiScale.toDouble()).toFloat().coerceIn(0.6f, 1f),
+            scaledUi = o.optBoolean("scaledUi", d.scaledUi),
             fpsCap = o.optInt("fpsCap", d.fpsCap),
             hoverHoldMs = o.optInt("holdMs", d.hoverHoldMs).coerceIn(250, 700),
             masterVolume = o.optDouble("masterVolume", d.masterVolume.toDouble()).toFloat().coerceIn(0f, 1f),
             hapticsEnabled = o.optBoolean("hapticsEnabled", d.hapticsEnabled),
-            hapticsStrength = o.optInt("hapticsStrength", d.hapticsStrength).coerceIn(10, 100)
+            hapticsStrength = o.optInt("hapticsStrength", d.hapticsStrength).coerceIn(10, 100),
+            keyboardButton = o.optBoolean("keyboardButton", d.keyboardButton)
         )
     }.getOrNull()
 
@@ -32,11 +34,13 @@ object QuickOptionsStore {
             tmp.writeText(
                 JSONObject()
                     .put("uiScale", s.uiScale.toDouble())
+                    .put("scaledUi", s.scaledUi)
                     .put("fpsCap", s.fpsCap)
                     .put("holdMs", s.hoverHoldMs)
                     .put("masterVolume", s.masterVolume.toDouble())
                     .put("hapticsEnabled", s.hapticsEnabled)
                     .put("hapticsStrength", s.hapticsStrength)
+                    .put("keyboardButton", s.keyboardButton)
                     .toString()
             )
             tmp.renameTo(target)
@@ -48,6 +52,7 @@ object QuickOptionsStore {
         val s = load(filesDir) ?: return cfg
         return cfg.copy(
             uiScalePercent = Math.round(s.uiScale * 100f).coerceIn(60, 100),
+            scaledUi = s.scaledUi,
             fpsCap = s.fpsCap,
             combatHaptics = s.hapticsEnabled
         )

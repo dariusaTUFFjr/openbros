@@ -20,15 +20,9 @@ data class BBModEntry(
     val displayName: String,
     val sizeBytes: Long,
     val enabled: Boolean,
-    val isFramework: Boolean
-)
-
-/**
- * Named Battle Brothers Mod Profile (*Vanilla*, *Legends*, *Reforged*, *Custom*).
- */
-data class BBModProfile(
-    val name: String,
-    val disabledMods: Set<String>
+    val isFramework: Boolean,
+    /** Which of the scripts that `ModPacks` knows it has. */
+    val scripts: Set<String> = emptySet()
 )
 
 /**
@@ -52,7 +46,9 @@ object BBModManager {
         "data_010.dat" to "Of Flesh and Faith (Free DLC)"
     )
 
-    val DEFAULT_PROFILES: List<String> = listOf("Vanilla", "Legends", "Reforged", "Custom")
+    /** The player's own profile. What the others have on is fixed. */
+    const val CUSTOM = "Custom"
+    val DEFAULT_PROFILES: List<String> = listOf("Vanilla", ModPacks.LEGENDS.name, ModPacks.REFORGED.name, CUSTOM)
 
     fun detectOfficialDlcs(installDir: File): List<BBDlcStatus> {
         val dataDir = File(installDir, "data")
@@ -96,6 +92,7 @@ object BBModManager {
         if (!dataDir.isDirectory) return emptyList()
         val hidden = loadHiddenMods(filesDir, profileName)
         val isVanilla = profileName.equals("Vanilla", ignoreCase = true)
+        val pack = ModPacks.of(profileName)?.mods?.map { it.script }
         return (dataDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.name.lowercase().endsWith(".zip") }
             .sortedBy { it.name.lowercase() }
@@ -103,13 +100,19 @@ object BBModManager {
                 val lower = file.name.lowercase()
                 val isFramework = lower.contains("mod_hooks") || lower.contains("msu") ||
                     lower.contains("modern_hooks") || lower.contains("stdlib")
-                val enabled = if (isVanilla) false else !hidden.contains(lower)
+                val scripts = ModPacks.scriptsIn(file)
+                val enabled = when {
+                    isVanilla -> false
+                    pack != null -> scripts.any { it in pack }
+                    else -> !hidden.contains(lower)
+                }
                 BBModEntry(
                     fileName = file.name,
                     displayName = prettifyModName(file.name),
                     sizeBytes = file.length(),
                     enabled = enabled,
-                    isFramework = isFramework
+                    isFramework = isFramework,
+                    scripts = scripts
                 )
             }
     }
@@ -123,17 +126,32 @@ object BBModManager {
         return mods.filter { !it.enabled }.map { "data/${it.fileName}" }
     }
 
-    fun toggleMod(
-        filesDir: File,
-        profileName: String,
-        fileName: String,
-        enabled: Boolean
-    ): Set<String> {
-        val next = loadHiddenMods(filesDir, profileName).toMutableSet()
-        val key = fileName.trim().lowercase()
-        if (enabled) next.remove(key) else next.add(key)
-        saveHiddenMods(filesDir, profileName, next)
-        return next
+    /** What is off after the player switched one of [mods], the list of the profile that is shown. */
+    fun hiddenAfterToggle(mods: List<BBModEntry>, fileName: String, enabled: Boolean): Set<String> =
+        mods.filter { if (it.fileName == fileName) !enabled else !it.enabled }.mapTo(HashSet()) { it.fileName.lowercase() }
+
+    /** Whether the player's own profile has other mods on than it would with [hidden]: it would be replaced. */
+    fun wouldReplaceCustom(filesDir: File, mods: List<BBModEntry>, hidden: Set<String>): Boolean {
+        if (!hiddenModsFile(filesDir, CUSTOM).isFile) return false
+        val now = loadHiddenMods(filesDir, CUSTOM)
+        return mods.any { (it.fileName.lowercase() in now) != (it.fileName.lowercase() in hidden) }
+    }
+
+    /**
+     * Legends and Reforged could be changed by the player once. A set that has other mods on than theirs moves to the
+     * player's own profile, unless that is in use. Returns the profile to go on with.
+     */
+    fun moveOldChanges(installDir: File, filesDir: File, profileName: String): String {
+        val old = hiddenModsFile(filesDir, profileName)
+        if (ModPacks.of(profileName) == null || !old.isFile) return profileName
+        val hidden = loadHiddenMods(filesDir, profileName)
+        val mods = scanMods(installDir, filesDir, profileName)
+        if (mods.isEmpty()) return profileName // not imported yet
+        val same = mods.all { it.enabled == (it.fileName.lowercase() !in hidden) }
+        if (!same && hiddenModsFile(filesDir, CUSTOM).isFile) return profileName
+        if (!same) saveHiddenMods(filesDir, CUSTOM, hidden)
+        old.delete()
+        return if (same) profileName else CUSTOM
     }
 
     private fun prettifyModName(fileName: String): String =

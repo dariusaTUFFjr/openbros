@@ -106,7 +106,10 @@ import org.openbros.android.launcher.BBConfigCodec
 import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
+import org.openbros.android.launcher.ModPacks
 import org.openbros.android.launcher.OpenBrosConfig
+import org.openbros.android.launcher.PackCheck
+import org.openbros.android.launcher.PartState
 import org.openbros.android.launcher.PhoneTranslator
 import org.openbros.android.launcher.PreparedZipVerifier
 import org.openbros.android.launcher.QuickOptionsStore
@@ -214,6 +217,7 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                         putExtra("profile", cfg.activeProfile)
                         putExtra("art_seed", artSeed)
                         putExtra("ui_scale_percent", cfg.uiScalePercent)
+                        putExtra("scaled_ui", cfg.scaledUi)
                         putExtra("aspect_mode", cfg.aspectMode)
                         putExtra("fps_cap", cfg.fpsCap)
                         putExtra("combat_haptics", cfg.combatHaptics)
@@ -242,7 +246,13 @@ private fun OpenBrosLauncherScreen(
     var page by rememberSaveable { mutableStateOf(LauncherPage.MENU) }
     // Where the gamepad focus returns to when a page closes.
     var lastPage by rememberSaveable { mutableStateOf(LauncherPage.MENU) }
-    var config by remember { mutableStateOf(BBConfigCodec.load(context)) }
+    var config by remember {
+        val saved = BBConfigCodec.load(context)
+        val profile = BBModManager.moveOldChanges(File(context.filesDir, "bb/install"), context.filesDir, saved.activeProfile)
+        val now = saved.copy(activeProfile = profile)
+        if (now != saved) BBConfigCodec.save(context, now)
+        mutableStateOf(now)
+    }
     // Saveable: Android may recreate the launcher while the file picker is open.
     var exportPendingSave by rememberSaveable { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<Confirmation?>(null) }
@@ -268,6 +278,7 @@ private fun OpenBrosLauncherScreen(
     val mods: List<BBModEntry> = remember(installDir, config.activeProfile, LauncherWork.changes) {
         BBModManager.scanMods(installDir, context.filesDir, config.activeProfile)
     }
+    val checks: List<PackCheck> = remember(mods, dlcs) { ModPacks.check(config.activeProfile, mods, dlcs) }
     val saves: List<SaveSlotEntry> = remember(LauncherWork.changes) {
         SaveManager.listSaves(context.filesDir)
     }
@@ -407,6 +418,7 @@ private fun OpenBrosLauncherScreen(
             context.filesDir,
             (QuickOptionsStore.load(context.filesDir) ?: QuickOptionsState()).copy(
                 uiScale = next.uiScalePercent / 100f,
+                scaledUi = next.scaledUi,
                 fpsCap = next.fpsCap,
                 hapticsEnabled = next.combatHaptics
             )
@@ -493,7 +505,7 @@ private fun OpenBrosLauncherScreen(
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
-                            StatusLine(modifier, config, activeMods.size, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
+                            StatusLine(modifier, config, activeMods.size, checks, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
                         }
                         LauncherPage.SAVES -> PageDialog(
                             current, "${saves.count { !it.deleted }} saves", { goTo(LauncherPage.MENU) }
@@ -545,13 +557,31 @@ private fun OpenBrosLauncherScreen(
                                 config = config,
                                 dlcs = dlcs,
                                 mods = mods,
+                                checks = checks,
                                 onSelectProfile = { profile ->
                                     updateConfig(config.copy(activeProfile = profile))
                                     ++LauncherWork.changes
                                 },
                                 onToggleMod = { mod, enabled ->
-                                    BBModManager.toggleMod(context.filesDir, config.activeProfile, mod.fileName, enabled)
-                                    ++LauncherWork.changes
+                                    // Only the player's own profile changes. The others hand their mods over to it.
+                                    val hidden = BBModManager.hiddenAfterToggle(mods, mod.fileName, enabled)
+                                    val from = config.activeProfile
+                                    val custom = from.equals(BBModManager.CUSTOM, ignoreCase = true)
+                                    fun change() {
+                                        BBModManager.saveHiddenMods(context.filesDir, BBModManager.CUSTOM, hidden)
+                                        if (!custom) updateConfig(config.copy(activeProfile = BBModManager.CUSTOM))
+                                        ++LauncherWork.changes
+                                    }
+                                    if (!custom && BBModManager.wouldReplaceCustom(context.filesDir, mods, hidden)) {
+                                        confirm = Confirmation(
+                                            "Replace your Custom profile?",
+                                            "$from itself stays as it is, so this change goes into Custom. " +
+                                                "Custom has other mods on now, and that choice would be lost.",
+                                            "Replace", ::change
+                                        )
+                                    } else {
+                                        change()
+                                    }
                                 }
                             )
                         }
@@ -751,6 +781,7 @@ private fun StatusLine(
     modifier: Modifier,
     config: OpenBrosConfig,
     enabledMods: Int,
+    checks: List<PackCheck>,
     busy: Boolean,
     progress: Float,
     status: String
@@ -773,6 +804,13 @@ private fun StatusLine(
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodySmall.copy(shadow = TextShadow)
         )
+        checks.firstOrNull { it.problems > 0 }?.takeIf { !busy }?.let { check ->
+            Text(
+                "${check.pack.name} needs ${check.problems} more ${if (check.problems == 1) "part" else "parts"}: see Mods",
+                color = LocalObsColors.current.danger,
+                style = MaterialTheme.typography.bodySmall.copy(shadow = TextShadow)
+            )
+        }
         if (busy) BusyBar(progress)
     }
 }
@@ -1077,11 +1115,13 @@ private fun ModsPage(
     config: OpenBrosConfig,
     dlcs: List<BBDlcStatus>,
     mods: List<BBModEntry>,
+    checks: List<PackCheck>,
     onSelectProfile: (String) -> Unit,
     onToggleMod: (BBModEntry, Boolean) -> Unit
 ) {
     val colors = LocalObsColors.current
     val vanilla = config.activeProfile.equals("Vanilla", ignoreCase = true)
+    val preset = ModPacks.of(config.activeProfile) != null
     PageList {
         item(key = "profiles") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1095,8 +1135,12 @@ private fun ModsPage(
                     }
                 }
                 Text(
-                    if (vanilla) "Vanilla plays without mods. Pick another profile to switch mods on."
-                    else "Each profile remembers which mods are on. Turning one off never deletes it.",
+                    when {
+                        vanilla -> "Vanilla plays without mods. Pick another profile to switch mods on."
+                        preset -> "${config.activeProfile} has just the mods that it needs on. If you switch one, your " +
+                            "change goes into Custom and this profile stays as it is."
+                        else -> "Your own choice of mods. Turning one off never deletes it."
+                    },
                     color = colors.textSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -1108,6 +1152,12 @@ private fun ModsPage(
                     "No mods found. Put mod .zip files into the game's data folder and sync it in Game Files.",
                     color = colors.textSecondary
                 )
+            }
+        }
+        items(checks, key = { "pack/${it.pack.name}" }) { PackCard(it) }
+        if (ModPacks.clash(mods)) {
+            item(key = "clash") {
+                Text("Legends and Reforged do not work together. Switch one of them off.", color = colors.danger)
             }
         }
         items(mods, key = { "mod/${it.fileName}" }) { mod ->
@@ -1140,6 +1190,42 @@ private fun ModsPage(
     }
 }
 
+/** What a big mod needs, and what of it is missing. */
+@Composable
+private fun PackCard(check: PackCheck) {
+    val colors = LocalObsColors.current
+    val missing = check.parts.count { it.state == PartState.MISSING }
+    val off = check.parts.count { it.state == PartState.OFF }
+    MenuCard(Modifier.fillMaxWidth()) {
+        Text(
+            when {
+                missing > 0 -> "${check.pack.name}: $missing of ${check.parts.size} required parts missing"
+                off > 0 -> "${check.pack.name}: $off required ${if (off == 1) "mod is" else "mods are"} off"
+                else -> "${check.pack.name}: everything it needs is there"
+            },
+            color = if (check.problems > 0) colors.danger else colors.ok,
+            style = MaterialTheme.typography.titleMedium
+        )
+        if (check.problems > 0) {
+            check.parts.forEach { part ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(part.name, color = colors.textPrimary)
+                    Text(
+                        when (part.state) { PartState.ON -> "Found"; PartState.OFF -> "Off"; PartState.MISSING -> "Missing" },
+                        color = if (part.state == PartState.ON) colors.ok else colors.danger
+                    )
+                }
+            }
+            Text(
+                if (missing > 0) "Put the missing mod zips into the game's data folder, then use Sync Again in Game Files."
+                else "Switch them on below.",
+                color = colors.textSecondary,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
+
 @Composable
 private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig) -> Unit, onPickMirror: () -> Unit) {
     val colors = LocalObsColors.current
@@ -1149,10 +1235,16 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                 Text("Display", color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 // Saved when the finger lifts, so dragging stays smooth.
                 var scale by remember(config.uiScalePercent) { mutableFloatStateOf(config.uiScalePercent.toFloat()) }
-                MenuSlider(
-                    "Game menu size", "${scale.roundToInt()}%", scale, 60f..100f, { scale = it },
-                    onDone = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) }
+                SwitchRow(
+                    "Scaled menus", config.scaledUi, { onConfigChange(config.copy(scaledUi = it)) },
+                    "The game's menus fit this screen. Off: the size they have on a PC"
                 )
+                if (config.scaledUi) {
+                    MenuSlider(
+                        "Game menu size", "${scale.roundToInt()}%", scale, 60f..100f, { scale = it },
+                        onDone = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) }
+                    )
+                }
                 Text("Frame rate", color = colors.textPrimary)
                 val screen = LocalContext.current
                 val rates = remember { ScreenRates.choices(screen) + 0 }

@@ -49,9 +49,11 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
 | **Storage** | See and clear caches and old save backups. |
 
-**Mod profiles.** *Vanilla*, *Legends*, *Reforged* and *Custom* each remember their own set of enabled
-mods. Switching a mod off hides it from the game and never deletes the file. The profiles do not
-include any mods: add mod zips to the `data` folder of your game, then use **Sync Again** in **Game Files**.
+**Mod profiles.** *Vanilla* plays without mods. *Legends* and *Reforged* have exactly the mods on that they
+need, and tell you if a required one is missing. *Custom* is your own choice: if you switch a mod in Legends
+or Reforged, the change goes into Custom and the profile itself stays as it is. Switching a mod off never
+deletes the file. The profiles do not include any mods: add mod zips to the `data` folder of your game, then
+use **Sync Again** in **Game Files**.
 
 **Save backups.** Before the game overwrites a save, the old version is kept as a backup, up to three per
 save, also for Ironman. You can restore the latest one in **Saved Games**, or copy all saves to a folder
@@ -65,6 +67,13 @@ of your choice.
 fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
 field. **OpenBros Options** in the game's menu opens a panel for menu size, frame rate, volume and vibration.
 Holding View (Select) on a gamepad or pressing F11 opens it too.
+
+**Keyboard.** A real keyboard works as on a PC, also for the keys that mods add. Without one, **Show Keyboard** in
+**OpenBros Options** puts a PC keyboard on the screen. Tap Ctrl, Alt or Shift and then another key for a
+combination, or tap something in the game while one of them is lit.
+
+**Menu size.** The game's menus are sized for your screen. Switch **Scaled menus** off in the options to have them as
+small as on a PC.
 
 ## Trying it out
 
