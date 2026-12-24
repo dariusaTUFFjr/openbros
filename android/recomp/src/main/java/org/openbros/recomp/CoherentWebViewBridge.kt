@@ -256,6 +256,9 @@ class CoherentWebViewBridge(
     var onPadFocus: (fx: Float, fy: Float) -> Unit = { _, _ -> }
     var onPadBack: () -> Unit = {}
 
+    /** The first of the game's own screens fades in: until then there is only black. */
+    var onFirstScreen: () -> Unit = {}
+
     /** "OpenBros Options" in the game's own menu. */
     var onOpenOptions: () -> Unit = {}
     var onPadTick: (strength: Int) -> Unit = {}
@@ -279,6 +282,11 @@ class CoherentWebViewBridge(
         @JavascriptInterface
         fun padBack() {
             webView.post { onPadBack() }
+        }
+
+        @JavascriptInterface
+        fun firstScreen() {
+            webView.post { onFirstScreen() }
         }
 
         @JavascriptInterface
@@ -660,6 +668,7 @@ class CoherentWebViewBridge(
                 window.__obsDp = 2; // CSS pixels of the page in one dp of the screen
                 var nextCallId = 1;
                 var pendingCalls = {};
+                var screenSeen = false;
 
                 // 1. `ui/coherent.js` assigns `window.engine`: connect it at that moment, so that the
                 // calls the page makes while it loads already reach the game.
@@ -675,6 +684,10 @@ class CoherentWebViewBridge(
                         engine.call = function(name) {
                             var args = Array.prototype.slice.call(arguments, 1);
                             var id = nextCallId++;
+                            if (!screenSeen && args[1] === 'onModuleAnimating') {
+                                screenSeen = true;
+                                window.OpenBrosNative.firstScreen();
+                            }
                             var promise = new Promise(function(resolve) { pendingCalls[id] = resolve; });
                             window.OpenBrosNative.call(id, String(name), JSON.stringify(args));
                             return promise;

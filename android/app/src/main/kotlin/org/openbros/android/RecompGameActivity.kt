@@ -178,8 +178,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 GameKeepAliveService.stop(this)
             },
             onReady = {
-                loading = false
-                art = art.copy(background = null) // large, and not shown again
+                // `endLoading` normally comes with the main menu. This is for a page that never says it is there.
+                rootContainer.postDelayed(::endLoading, 180_000)
                 // The window may have changed its size while the game started.
                 coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(currentSurfaceWidth, currentSurfaceHeight)
             }
@@ -233,13 +233,14 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             screen = { currentSurfaceWidth to currentSurfaceHeight },
         )
 
+        coherentBridge.onFirstScreen = ::endLoading
         coherentBridge.onOpenOptions = { if (!showQuickOptions) toggleQuickOptions() }
 
         overlayContainer = FrameLayout(this)
         composeHud = ComposeView(this).apply {
             setContent {
                 OpenBrosTheme(art) {
-                    if (loading && stopReason == null) GameLoadingOverlay()
+                    GameLoadingOverlay(visible = loading && stopReason == null)
                     stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                     QuickOptionsOverlay(
                         visible = showQuickOptions && stopReason == null,
@@ -509,6 +510,13 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     }
 
     private val ownWindowOpen get() = showQuickOptions || stopReason != null
+
+    private fun endLoading() {
+        if (!loading) return
+        loading = false
+        // Large, and not shown again once it has faded.
+        rootContainer.postDelayed({ art = art.copy(background = null) }, 1000)
+    }
 
     private fun toggleQuickOptions() {
         if (stopReason != null) return // the game is gone, there is nothing to change

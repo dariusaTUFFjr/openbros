@@ -2,6 +2,7 @@ package org.openbros.android
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -188,9 +189,14 @@ private fun CardTitle(text: String) {
     Text(text, color = LocalObsColors.current.accent, style = MaterialTheme.typography.titleMedium)
 }
 
-/** Until the game's first page is there, which takes several seconds: the painting that the launcher showed. */
+/** Until the game's main menu fades in, which takes a while with mods: the painting that the launcher showed. */
 @Composable
-fun GameLoadingOverlay() {
+fun GameLoadingOverlay(visible: Boolean) {
+    AnimatedVisibility(visible, enter = EnterTransition.None, exit = fadeOut(tween(500))) { LoadingPicture() }
+}
+
+@Composable
+private fun LoadingPicture() {
     val art = LocalGameMenuArt.current
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AnimatedVisibility(art.background != null, enter = fadeIn(tween(400)), exit = fadeOut(tween(0))) {
