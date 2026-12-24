@@ -684,6 +684,28 @@ class CoherentWebViewBridge(
                 var pendingCalls = {};
                 var screenSeen = false;
 
+                // 0. Mods add their scripts to the page while it runs. The game's own browser reads them one by one, and
+                // one that is added twice only once while it loads, with both copies run before anything after them.
+                // Here they would run in any order, and a second copy would undo what the scripts in between have set.
+                var append = Node.prototype.appendChild;
+                var loading = {};
+                Node.prototype.appendChild = function(node) {
+                    var script = node && node.tagName === 'SCRIPT' && !node.isConnected;
+                    var src = script && (!node.type || /javascript/i.test(node.type)) && node.src; // jQuery runs some itself
+                    if (src) {
+                        node.async = false;
+                        if (loading[src]) {
+                            node.src = 'data:text/javascript,'; // still tells that it has loaded, in its turn
+                        } else {
+                            loading[src] = true;
+                            var done = function() { delete loading[src]; };
+                            node.addEventListener('load', done);
+                            node.addEventListener('error', done);
+                        }
+                    }
+                    return append.call(this, node);
+                };
+
                 // 1. `ui/coherent.js` assigns `window.engine`: connect it at that moment, so that the
                 // calls the page makes while it loads already reach the game.
                 var engine;
