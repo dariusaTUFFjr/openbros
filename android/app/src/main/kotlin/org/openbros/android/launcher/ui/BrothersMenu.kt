@@ -32,7 +32,9 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -374,6 +376,59 @@ fun MenuCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() 
         content = content
     )
 }
+
+/** Label, value and a gold handle on a dark rail. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MenuSlider(
+    label: String,
+    shown: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+    onDone: (() -> Unit)? = null
+) {
+    val colors = LocalObsColors.current
+    val source = remember { MutableInteractionSource() }
+    val focused by source.collectIsFocusedAsState()
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = colors.textPrimary)
+            Text(shown, color = colors.accent)
+        }
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            onValueChangeFinished = onDone,
+            valueRange = range,
+            interactionSource = source,
+            modifier = Modifier.height(36.dp),
+            thumb = {
+                Box(
+                    Modifier
+                        .size(width = 16.dp, height = 26.dp)
+                        .clip(CardShape)
+                        .background(HandleMetal)
+                        .border(if (focused) 2.dp else 1.dp, if (focused) Color(0xFFFFF6DF) else Color(0xFF3A2410), CardShape)
+                )
+            },
+            track = {
+                val part = ((value - range.start) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(CardShape)
+                        .background(Color(0xFF120C08))
+                        .drawBehind { drawRect(Color(0xFF813218), size = Size(size.width * part, size.height)) }
+                        .border(1.dp, colors.accentDim, CardShape)
+                )
+            }
+        )
+    }
+}
+
+private val HandleMetal = Brush.verticalGradient(listOf(Color(0xFFF0CE7C), Color(0xFFDDA21F), Color(0xFF7E5413)))
 
 /** Label with a switch; the whole row reacts. */
 @Composable

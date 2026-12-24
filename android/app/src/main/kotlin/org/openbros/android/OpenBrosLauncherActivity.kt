@@ -66,8 +66,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -124,6 +122,7 @@ import org.openbros.android.launcher.ui.MenuButton
 import org.openbros.android.launcher.ui.MenuCard
 import org.openbros.android.launcher.ui.MenuDialog
 import org.openbros.android.launcher.ui.MenuIntro
+import org.openbros.android.launcher.ui.MenuSlider
 import org.openbros.android.launcher.ui.OpenBrosLogo
 import org.openbros.android.launcher.ui.OpenBrosTheme
 import org.openbros.android.launcher.ui.ProgressiveDisclosureCard
@@ -209,9 +208,10 @@ class OpenBrosLauncherActivity : ComponentActivity() {
         setContent {
             OpenBrosLauncherScreen(
                 context = this,
-                onLaunchGame = { cfg ->
+                onLaunchGame = { cfg, artSeed ->
                     val intent = Intent(this, RecompGameActivity::class.java).apply {
                         putExtra("profile", cfg.activeProfile)
+                        putExtra("art_seed", artSeed)
                         putExtra("ui_scale_percent", cfg.uiScalePercent)
                         putExtra("aspect_mode", cfg.aspectMode)
                         putExtra("fps_cap", cfg.fpsCap)
@@ -235,7 +235,7 @@ class OpenBrosLauncherActivity : ComponentActivity() {
 @Composable
 private fun OpenBrosLauncherScreen(
     context: Context,
-    onLaunchGame: (OpenBrosConfig) -> Unit,
+    onLaunchGame: (config: OpenBrosConfig, artSeed: Int) -> Unit,
     onQuit: () -> Unit
 ) {
     var page by rememberSaveable { mutableStateOf(LauncherPage.MENU) }
@@ -481,7 +481,7 @@ private fun OpenBrosLauncherScreen(
                         LauncherPage.MENU -> MainMenu(
                             intro = intro,
                             focusOn = lastPage,
-                            onPlay = { if (!LauncherWork.busy) onLaunchGame(config) }, // not with half a game
+                            onPlay = { if (!LauncherWork.busy) onLaunchGame(config, artSeed) }, // not with half a game
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
@@ -1094,17 +1094,9 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                 Text("Display", color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 // Saved when the finger lifts, so dragging stays smooth.
                 var scale by remember(config.uiScalePercent) { mutableFloatStateOf(config.uiScalePercent.toFloat()) }
-                Text("Game menu size: ${scale.roundToInt()}%", color = colors.textPrimary)
-                Slider(
-                    value = scale,
-                    onValueChange = { scale = it },
-                    onValueChangeFinished = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) },
-                    valueRange = 60f..100f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accentDim,
-                        inactiveTrackColor = colors.border
-                    )
+                MenuSlider(
+                    "Game menu size", "${scale.roundToInt()}%", scale, 60f..100f, { scale = it },
+                    onDone = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) }
                 )
                 Text("Frame rate", color = colors.textPrimary)
                 val screen = LocalContext.current

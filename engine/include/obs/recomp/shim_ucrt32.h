@@ -363,7 +363,8 @@ public:
     std::function<void()> files_changed;  // after a file was opened for writing: it may be new
     std::function<std::string(const std::string&)> map_path;
     // Optional callback invoked when guest calls `exit`/`_exit`/`abort`.
-    std::function<void(int)> on_exit;
+    // `callers`: only for an error, see `callers()`.
+    std::function<void(int code, const std::string& callers)> on_exit;
     // Optional callback invoked when guest calls `_beginthreadex`.
     std::function<std::uint32_t(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out)> on_spawn_thread;
 
@@ -496,7 +497,7 @@ public:
             name == "_invalid_parameter_noinfo" || name == "_invalid_parameter_noinfo_noreturn") {
             return reg([this, name](CpuState& s, GuestArena&) {
                 const int code = (name == "abort" || name == "terminate") ? 3 : static_cast<int>(rt_.stack_arg32(s, 0U));
-                if (on_exit) on_exit(code);
+                if (on_exit) on_exit(code, code != 0 ? callers(s) : std::string());
                 rt_.return_from_import(s);
             });
         }
@@ -1251,6 +1252,26 @@ private:
     GuestAddr lc_locale_names_va_ = 0U;
     GuestAddr strerror_va_ = 0U;
     std::mt19937 rng_{std::random_device{}()};
+
+    // Where the game called from, innermost first, for bug reports: the words on the stack that follow a call.
+    [[nodiscard]] std::string callers(const CpuState& s) const {
+        std::string out;
+        int found = 0;
+        for (std::uint32_t i = 0U; i < 2048U && found < 24; ++i) {
+            const GuestAddr at = s.gpr[4] + i * 4U;
+            if ((i == 0U || (at & 0xFFFU) == 0U) && !arena_.is_committed(at, 4U)) break;
+            const auto v = arena_.read<std::uint32_t>(at);
+            if (v < 0x00401000U || v >= 0x70000000U || rt_.find(v) != nullptr || !arena_.is_committed(v - 6U, 6U)) continue;
+            const auto byte = [&](std::uint32_t back) { return arena_.read<std::uint8_t>(v - back); };
+            const auto calls = [&](std::uint32_t back) { return byte(back) == 0xFFU && ((byte(back - 1U) >> 3U) & 7U) == 2U; };
+            if (byte(5U) != 0xE8U && !calls(6U) && !calls(3U) && !calls(2U)) continue;
+            char text[16];
+            std::snprintf(text, sizeof(text), "%s%x", found == 0 ? "" : " ", v);
+            out += text;
+            ++found;
+        }
+        return out;
+    }
 
     // What Windows keeps for each thread.
     struct CrtThread {

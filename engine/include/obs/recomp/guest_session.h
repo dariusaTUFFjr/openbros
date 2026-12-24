@@ -260,8 +260,8 @@ public:
         };
         ucrt_->files_changed = [this] { win32_->files_changed(); };
         ucrt_->save_writes = saves_;
-        ucrt_->on_exit = [this](int code) {
-            trigger_stop("Guest exited with code " + std::to_string(code));
+        ucrt_->on_exit = [this](int code, const std::string& callers) {
+            trigger_stop("Guest exited with code " + std::to_string(code) + (callers.empty() ? "" : " from " + callers));
         };
 
         // 6. Wire EVERY IAT import slot across all 3 binaries.

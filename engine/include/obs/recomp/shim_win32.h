@@ -456,13 +456,15 @@ public:
                 return reg_std(1, [this](CpuState& s) {
                     const auto m = find_mutex(rt_.stack_arg32(s, 0U));
                     if (m == nullptr) return 1U;
+                    bool in_multi_wait = false;
                     {
                         std::lock_guard<std::mutex> lock(m->mu);
                         if (m->depth == 0U || m->owner != std::this_thread::get_id()) return 0U;
                         if (--m->depth != 0U) return 1U;
+                        in_multi_wait = m->multi_waits != 0U;
                     }
                     m->cv.notify_one();
-                    wake_multi_waits();
+                    if (in_multi_wait) wake_multi_waits();
                     return 1U;
                 });
             }
@@ -505,11 +507,29 @@ public:
                         std::shared_ptr<EventObj> ev;
                         std::shared_ptr<MutexObj> mutex;
                         std::uint32_t pulses = 0U;
+
+                        void count(std::uint32_t change) const {
+                            if (ev) {
+                                std::lock_guard<std::mutex> el(ev->mu);
+                                ev->multi_waits += change;
+                            }
+                            if (mutex) {
+                                std::lock_guard<std::mutex> ml(mutex->mu);
+                                mutex->multi_waits += change;
+                            }
+                        }
                     };
-                    std::vector<Waited> all(handles_va != 0U ? count : 0U);
+                    struct AllWaited : std::vector<Waited> {
+                        using std::vector<Waited>::vector;
+                        ~AllWaited() {
+                            for (const Waited& w : *this) w.count(~0U);  // one less
+                        }
+                    };
+                    AllWaited all(handles_va != 0U ? count : 0U);
                     for (std::uint32_t i = 0; i < all.size(); ++i) {
                         const auto h = arena_.read<std::uint32_t>(handles_va + i * 4U);
                         all[i] = {find_event(h), find_mutex(h), 0U};
+                        all[i].count(1U);  // from here on, a signal wakes this thread
                         if (!all[i].ev) continue;
                         std::lock_guard<std::mutex> el(all[i].ev->mu);
                         all[i].pulses = all[i].ev->pulses;
@@ -1643,6 +1663,7 @@ private:
         bool manual_reset = false;
         bool signaled = false;
         std::uint32_t pulses = 0U;  // manual events: `SetEvent` also frees who waits if `ResetEvent` follows at once
+        std::uint32_t multi_waits = 0U;  // how many `WaitForMultipleObjects` include it
     };
 
     struct MutexObj {
@@ -1650,6 +1671,7 @@ private:
         std::condition_variable cv;
         std::thread::id owner{};
         std::uint32_t depth = 0U;  // how often its owner has it
+        std::uint32_t multi_waits = 0U;  // as above
 
         // With `mu` held: whether the calling thread has it now.
         [[nodiscard]] bool take() {
@@ -1681,16 +1703,19 @@ private:
     }
 
     void signal(EventObj& ev) {
+        bool in_multi_wait = false;
         {
             std::lock_guard<std::mutex> el(ev.mu);
             ev.signaled = true;
             if (ev.manual_reset) ++ev.pulses;
             ev.cv.notify_all();
+            in_multi_wait = ev.multi_waits != 0U;
         }
-        wake_multi_waits();
+        if (in_multi_wait) wake_multi_waits();
     }
 
-    // Has every `WaitForMultipleObjects` look at its events again.
+    // Has every `WaitForMultipleObjects` look at its events again. Only for one that it waits for: the game releases
+    // a mutex thousands of times a second while it starts, and waking three threads each time took 10 s of that.
     void wake_multi_waits() {
         {
             std::lock_guard<std::mutex> lock(multi_mu_);

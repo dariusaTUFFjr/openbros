@@ -58,8 +58,8 @@ data class GameMenuArt(
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
         }
 
-        /** Slow (opens archives, decodes pictures): call it off the main thread. Never throws. */
-        fun load(installDir: File, mods: List<BBModEntry>, fontCacheDir: File, seed: Int): GameMenuArt {
+        /** [inGame] leaves out what only the launcher shows. Slow (opens archives, decodes pictures): call it off the main thread. Never throws. */
+        fun load(installDir: File, mods: List<BBModEntry>, fontCacheDir: File, seed: Int, inGame: Boolean = false): GameMenuArt {
             val dataDir = File(installDir, "data")
             // Like the game: a mod's file replaces the original.
             val archives = (mods.filter { it.enabled }.map { it.fileName }.reversed() + "data_001.dat")
@@ -94,9 +94,9 @@ data class GameMenuArt(
 
                 return GameMenuArt(
                     background = picture(BACKGROUNDS[Math.floorMod(seed, BACKGROUNDS.size)]),
-                    banner = picture("$SKIN/main_menu_banner.png"),
+                    banner = if (inGame) null else picture("$SKIN/main_menu_banner.png"),
                     dialog = picture("$SKIN/dialog_background_01.png"),
-                    menuButton = ButtonArt(
+                    menuButton = if (inGame) ButtonArt(null, null) else ButtonArt(
                         picture("$SKIN/button_04_default.png"), picture("$SKIN/button_04_hovered.png"), 2f / 43f
                     ),
                     smallButton = ButtonArt(

@@ -156,6 +156,30 @@ void test_heap_and_ucrt_and_seh() {
     CHECK(arena.read_cstr(buf_va) == "[Bat|0007]");
 
     CHECK(ucrt.bind(0x0060000CU, "__stdio_common_vsscanf"));
+    {   // An abort says where it came from: only what follows a call counts.
+        CHECK(ucrt.bind(0x00600010U, "abort"));
+        std::string from;
+        int code = 0;
+        ucrt.on_exit = [&](int c, const std::string& callers) {
+            code = c;
+            from = callers;
+        };
+        const std::uint32_t text = arena.alloc_region(0x1000U);
+        arena.write<std::uint8_t>(text + 0x10U, 0xE8U);  // call rel32
+        arena.write<std::uint8_t>(text + 0x20U, 0xFFU);  // call [address]
+        arena.write<std::uint8_t>(text + 0x21U, 0x15U);
+        const std::uint32_t before = cpu.gpr[4];
+        cpu.gpr[4] -= 12U;
+        arena.write<std::uint32_t>(cpu.gpr[4], text + 0x26U);
+        arena.write<std::uint32_t>(cpu.gpr[4] + 4U, text + 0x40U);
+        arena.write<std::uint32_t>(cpu.gpr[4] + 8U, text + 0x15U);
+        call_import(rt, cpu, 0x00600010U, {});
+        char want[32];
+        std::snprintf(want, sizeof(want), "%x %x", text + 0x26U, text + 0x15U);
+        CHECK(code == 3 && from.find(want) != std::string::npos);
+        ucrt.on_exit = nullptr;
+        cpu.gpr[4] = before;
+    }
     const auto num_va = heap.alloc(8U, true);
     const auto word_va = heap.alloc(32U, true);
     arena.write<std::uint32_t>(va_list + 0U, num_va);
@@ -431,6 +455,19 @@ void test_guest_threads_and_waits() {
     call_import(rt, cpu, 0x0060401CU, {mutex});
     rival.join();
     CHECK(inside == 1);
+    // Whoever gives it back also wakes a wait for several things that includes it.
+    call_import(rt, cpu, 0x00604014U, {mutex, 0U});
+    std::thread several([&] {
+        const std::uint32_t both = heap.alloc(8U, true);
+        arena.write<std::uint32_t>(both, first);
+        arena.write<std::uint32_t>(both + 4U, mutex);
+        call_import(rt, other, 0x00604008U, {2U, both, 0U, 5000U});
+        CHECK(other.gpr[0] == 1U);
+        call_import(rt, other, 0x0060401CU, {mutex});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    call_import(rt, cpu, 0x0060401CU, {mutex});
+    several.join();
 
     for (int i = 0; i < 5; ++i) call_import(rt, cpu, 0x0060400CU, {0U});  // the game's `while (busy) Sleep(0)`
 

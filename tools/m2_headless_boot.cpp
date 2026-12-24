@@ -662,8 +662,8 @@ int main(int argc, char** argv) {
     };
     win32.on_wgl_create_context = on_wgl;
     gl_shim.on_wgl_create_context = on_wgl;
-    ucrt.on_exit = [&](int code) {
-        stop_now("Guest exited with code " + std::to_string(code));
+    ucrt.on_exit = [&](int code, const std::string& callers) {
+        stop_now("Guest exited with code " + std::to_string(code) + (callers.empty() ? "" : " from " + callers));
     };
     rt.on_fault = [&](const obs::recomp::Fault& f) {
         char msg[512];

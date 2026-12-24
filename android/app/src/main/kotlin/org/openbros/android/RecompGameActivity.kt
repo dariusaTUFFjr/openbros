@@ -37,11 +37,14 @@ import androidx.compose.ui.platform.ComposeView
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.UserStorage
+import org.openbros.android.launcher.ui.GameMenuArt
 import org.openbros.android.launcher.ui.LauncherGamepadKeys
+import org.openbros.android.launcher.ui.OpenBrosTheme
 import org.openbros.recomp.CoherentWebViewBridge
 import org.openbros.recomp.CoherentWebViewBridge.WorldPointer
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
@@ -84,6 +87,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var showQuickOptions by mutableStateOf(false)
     private var stopReason by mutableStateOf<String?>(null)
     private var loading by mutableStateOf(true)
+    private var art by mutableStateOf(GameMenuArt())
 
     internal companion object {
         /** Game screens that exist in this process. */
@@ -123,6 +127,12 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         if (OpenBrosNative.loaded) {
             val hidden = BBModManager.computeEffectiveHideList(installDir, filesDir, activeProfile)
             OpenBrosNative.nativeSetHiddenMods(hidden.toTypedArray())
+        }
+
+        thread(name = "MenuArt") {
+            val mods = BBModManager.scanMods(installDir, filesDir, activeProfile)
+            val loaded = GameMenuArt.load(installDir, mods, File(cacheDir, "menu_fonts"), intent.getIntExtra("art_seed", 0), inGame = true)
+            runOnUiThread { art = if (loading) loaded else loaded.copy(background = null) }
         }
 
         rootContainer = AspectFrameLayout(this, intent.getStringExtra("aspect_mode") == "fit_16_9")
@@ -169,6 +179,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             },
             onReady = {
                 loading = false
+                art = art.copy(background = null) // large, and not shown again
                 // The window may have changed its size while the game started.
                 coherentBridge.logicalWidth = OpenBrosNative.nativeLogicalWidth(currentSurfaceWidth, currentSurfaceHeight)
             }
@@ -225,10 +236,11 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         overlayContainer = FrameLayout(this)
         composeHud = ComposeView(this).apply {
             setContent {
-                if (loading && stopReason == null) GameLoadingOverlay()
-                stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
-                if (showQuickOptions) {
+                OpenBrosTheme(art) {
+                    if (loading && stopReason == null) GameLoadingOverlay()
+                    stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                     QuickOptionsOverlay(
+                        visible = showQuickOptions,
                         state = quickOptionsState,
                         onUpdate = ::applyQuickOptions,
                         onDismiss = { if (showQuickOptions) toggleQuickOptions() },
