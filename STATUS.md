@@ -40,6 +40,8 @@ which automated checks it passed; they do not mean that everything works well in
   need them; every hit in the GOG 1.5.1.8 files was reviewed (data tables, crash reports). Other files with hits
   keep the slower form. **Needs a newly prepared zip**; an old one keeps working.
 - `prepare_for_phone.ps1` translates several parts at once (`-Jobs`).
+- `native_archive.h`: the search for a file in the game's archives is native code (a start with Legends on the PC took
+  87 s instead of 101, one run each, with the same log). **Needs a newly prepared zip**; not measured on the phone yet.
 
 ## Current Milestone: **M0–M7 Complete** (Full OpenBros Host, Recompiler, GLES 3.2, CoherentUIGT, Audio/Input, Launcher/Mods/Saves, & Performance/Release Architecture Verified)
 

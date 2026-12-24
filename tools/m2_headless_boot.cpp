@@ -39,6 +39,7 @@
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
@@ -520,6 +521,7 @@ int main(int argc, char** argv) {
             // The Squirrel script engine, from the values that it counts the users of. Only one thread at a time runs scripts: a worker does while a save
             // loads, and the main thread waits for it (0x51eab0) on a flag. The flag and the locks are read and
             // written by code outside this range, which keeps x86's order and so hands over all of the engine's memory.
+            info.replaceable.push_back(obs::recomp::kFindArchiveEntry);
             info.single_thread.emplace_back(lp.content_hash == obs::recomp::kGame1523 ? 0x005845B0U : 0x005857D0U, 0x005AC440U);
         }
 
@@ -625,6 +627,7 @@ int main(int argc, char** argv) {
     std::printf("[runtime] registered %zu translated functions across 3 images\n", rt.function_count());
     std::fflush(stdout);
 
+    std::printf("[native] archive search: %s\n", obs::recomp::native_archive::install(rt, arena) ? "native" : "translated");
     std::printf("[native] PNG loader: %s\n", obs::recomp::native_image::install(rt, arena, heap) ? "native" : "translated");
     rt.link();
 

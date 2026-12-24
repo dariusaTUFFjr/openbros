@@ -27,6 +27,7 @@
 #include "obs/recomp/guest_critical_section.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/seh32.h"
@@ -998,6 +999,92 @@ void game_pixels(std::vector<std::uint8_t>& d, int w, int h, std::uint32_t flags
     }
 }
 
+// The search for a file in an archive, against a plain look at every name.
+void test_archive_search() {
+    using namespace obs::recomp;
+    GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    GuestHeap heap(arena);
+    Runtime rt(arena);
+    CHECK(arena.commit_range(0x00428000U, 0x7000U, &err));
+    static std::uint32_t errors = 0U;
+    static std::uint32_t error_text = 0U;
+    errors = 0U;
+    const FnRow rows[2] = {{0x004280C0U, 0U,
+                            [](CpuState* s) {
+                                ++errors;
+                                std::memcpy(&error_text, reinterpret_cast<const char*>(static_cast<std::uintptr_t>(s->arena_base)) + s->gpr[4] + 4U, 4U);
+                                s->gpr[0] = 77U;
+                                s->gpr[4] += 4U;
+                            }},
+                           {0x0042EBF0U, 0U, [](CpuState*) {}}};
+    rt.add_table(rows, 2U);
+    CHECK(!native_archive::install(rt, arena));  // other code is there
+    const std::uint8_t start[21] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x42, 0x08, 0x53, 0x56,
+                                    0x89, 0x45, 0xF4, 0x8B, 0x45, 0x08, 0x57, 0x8D, 0x70, 0x01};
+    const std::uint8_t error[10] = {0x68, 0x28, 0x2D, 0x61, 0x00, 0xE8, 0x8C, 0x94, 0xFF, 0xFF};
+    const std::uint8_t entry_code[11] = {0x8D, 0x04, 0x76, 0x5F, 0xC1, 0xE0, 0x04, 0x03, 0x45, 0xF4, 0x5E};
+    std::memcpy(arena.guest_ptr(0x0042EBF0U), start, sizeof(start));
+    std::memcpy(arena.guest_ptr(0x0042EC2AU), error, sizeof(error));
+    std::memcpy(arena.guest_ptr(0x0042ECB1U), entry_code, sizeof(entry_code));
+    CHECK(native_archive::install(rt, arena));
+
+    std::vector<std::string> names;
+    for (const char* folder : {"brushes/", "gfx/", "gfx/ui/", "scripts/ai/", "scripts/ai-old/", "sounds/"}) {
+        for (int i = 0; i < 40; ++i) names.push_back(std::string(folder) + "file_" + std::to_string(i * 7) + ".cnut");
+    }
+    names.emplace_back("readme");
+    names.emplace_back("readme.txt");
+    std::sort(names.begin(), names.end());
+    const GuestAddr stack = heap.alloc(4096U) + 2048U;
+    const GuestAddr info = heap.alloc(32U, true);
+    const GuestAddr path = heap.alloc(256U);
+    const GuestAddr folder = heap.alloc(4U);
+    CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{2}, names.size()}) {
+        const GuestAddr entries = heap.alloc(count * 48U + 48U, true);
+        for (std::size_t i = 0; i < count; ++i) {
+            const GuestAddr name = heap.alloc(names[i].size() + 1U);
+            std::memcpy(arena.guest_ptr(name), names[i].c_str(), names[i].size() + 1U);
+            std::memcpy(arena.guest_ptr(entries + static_cast<std::uint32_t>(i) * 48U), &name, 4U);
+        }
+        const std::uint32_t about[3] = {0U, 0xABCD0000U | static_cast<std::uint32_t>(count), entries};
+        std::memcpy(arena.guest_ptr(info), about, sizeof(about));
+        std::vector<std::string> asked = names;
+        for (const char* more : {"gfx", "gfx/ui", "scripts", "scripts/ai", "scripts/a", "read", "zzz", "a", "gfx/ui/file_7.cnut.x"}) {
+            asked.emplace_back(more);
+        }
+        for (const std::string& what : asked) {
+            for (const bool ask_folder : {true, false}) {
+                std::uint32_t expected = 0U;
+                std::uint32_t is_folder = 0U;
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (names[i] == what) expected = entries + static_cast<std::uint32_t>(i) * 48U;
+                    if (names[i].compare(0U, what.size() + 1U, what + "/") == 0) is_folder = 1U;
+                }
+                std::memcpy(arena.guest_ptr(path), what.c_str(), what.size() + 1U);
+                std::memset(arena.guest_ptr(folder), 0xEE, 4U);
+                const std::uint32_t words[3] = {0x0040DEADU, path, ask_folder ? folder : 0U};
+                std::memcpy(arena.guest_ptr(stack), words, sizeof(words));
+                cpu.gpr[4] = stack;
+                cpu.gpr[2] = info;
+                errors = 0U;
+                rt.hooks()->dispatch(&cpu, 0x0042EBF0U);
+                std::uint32_t told = 0U;
+                std::memcpy(&told, arena.guest_ptr(folder), 4U);
+                CHECK(cpu.gpr[0] == expected);
+                CHECK(cpu.gpr[4] == stack + 4U && cpu.eip == 0x0040DEADU);
+                CHECK(told == (ask_folder ? is_folder : 0xEEEEEEEEU));
+                CHECK(errors == (expected != 0U || (ask_folder && is_folder != 0U) ? 0U : 1U));
+                if (errors != 0U) CHECK(error_text == 0x00612D28U);
+            }
+        }
+    }
+}
+
 void test_picture_pixels() {
     std::mt19937 rng(7U);
     for (int round = 0; round < 200; ++round) {
@@ -1026,6 +1113,7 @@ void test_picture_pixels() {
 int main() {
 #if defined(OBS_HAS_ZLIB)
     test_native_png();
+    test_archive_search();
     test_picture_pixels();
 #endif
     test_critical_section();

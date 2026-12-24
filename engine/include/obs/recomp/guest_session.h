@@ -42,6 +42,7 @@
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/native_crt.h"
+#include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
@@ -324,6 +325,7 @@ public:
             }
             (void)native_image::install(*rt_, arena_, *heap_);
             if (known_game()) {
+                (void)native_archive::install(*rt_, arena_);
                 hide_cursor_before_drawing();
                 nap_while_loading();
                 mark_no_tile_while_dragging(input_hub);

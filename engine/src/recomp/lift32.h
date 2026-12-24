@@ -52,6 +52,8 @@ struct ImageInfo32 {
     // [begin, end) of functions that only one thread runs at a time: their memory needs no ordering of its
     // own, the lock or the call that hands their data to another thread has it.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> single_thread;
+    // Functions that the runtime may replace: calls to them go through a link cell even inside their module.
+    std::vector<std::uint32_t> replaceable;
 };
 
 struct LiftReport32 {

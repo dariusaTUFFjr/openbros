@@ -568,6 +568,13 @@ struct Pe32Translator::Impl {
         B.SetInsertPoint(done);
     }
 
+    // The function in this module that a call may go to directly, or null.
+    llvm::Function* direct_target(std::uint32_t va) const {
+        if (std::find(image.replaceable.begin(), image.replaceable.end(), va) != image.replaceable.end()) return nullptr;
+        const auto it = declared.find(va);
+        return it != declared.end() ? it->second : nullptr;
+    }
+
     llvm::Function* get_or_declare(std::uint32_t va) {
         auto it = declared.find(va);
         if (it != declared.end()) return it->second;
@@ -743,9 +750,8 @@ struct Pe32Translator::Impl {
                         ZyanU64 t = 0;
                         ZydisCalcAbsoluteAddress(&d.ins, &d.ops[0], d.va, &t);
                         const std::uint32_t target = static_cast<std::uint32_t>(t);
-                        auto dit = declared.find(target);
-                        if (dit != declared.end()) {
-                            B.CreateCall(dit->second, {c.state});
+                        if (llvm::Function* const f = direct_target(target)) {
+                            B.CreateCall(f, {c.state});
                         } else {
                             call_linked(c, target, false);
                         }
@@ -797,10 +803,9 @@ struct Pe32Translator::Impl {
                         if (bit != blocks.end()) {
                             B.CreateBr(bit->second);
                         } else {
-                            auto dit = declared.find(tgt);
-                            if (dit != declared.end()) {
+                            if (llvm::Function* const f = direct_target(tgt)) {
                                 c.flush();
-                                B.CreateCall(dit->second, {c.state});
+                                B.CreateCall(f, {c.state});
                             } else {
                                 c.flush();
                                 call_linked(c, tgt, false);
