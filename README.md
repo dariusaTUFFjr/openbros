@@ -4,7 +4,7 @@
 
 OpenBros aims to run the original PC game, using your own DRM-free GOG copy, on 64-bit Android phones
 and tablets. No streaming, and no Windows emulator running underneath: the game's code is translated
-to ARM64 ahead of time on your PC, then started from a launcher built for touch screens.
+to ARM64 once, on the phone itself or on your PC, then started from a launcher built for touch screens.
 
 > [!WARNING]
 > **Early development.** Campaigns and battles can be played on a real phone, also with the Legends mod, but
@@ -46,7 +46,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Saved Games** | Import, export, delete and restore saves. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
 | **Options** | Game menu size, frame rate, screen shape, vibration and save backups. |
-| **Game Files** | Import your GOG folder and the prepared zip, and see whether both are in place. |
+| **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
 | **Storage** | See and clear caches and old save backups. |
 
 **Mod profiles.** *Vanilla*, *Legends*, *Reforged* and *Custom* each remember their own set of enabled
@@ -73,10 +73,33 @@ This is for testers and developers. Expect problems, and export saves you care a
 **You need**
 
 - An ARM64 device with Android 10 or newer, with room for a second copy of the game's data
-- A Windows PC with Python and WSL2 (Ubuntu, with LLVM/LLD 18, Clang 18, CMake and Mesa GLES)
-- The DRM-free GOG version of Battle Brothers
+- The DRM-free GOG version of Battle Brothers, installed on a PC or copied from one
 
-**1. Prepare the game on your PC**
+**1. Install the launcher**
+
+Download the APK from the [latest release](https://github.com/dariusaTUFFjr/openbros/releases/latest) and
+install it. For newer test builds, signed-in GitHub users can download `openbros-arm64-debug-apk` from a
+successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can build the
+project in `android/`.
+
+**2. Import and play**
+
+1. Copy the Battle Brothers folder to your device. Add mod zips to its `data` folder if you want any.
+2. Open the launcher, tap **Choose Folder** and pick the folder that contains `win32` and `data`.
+3. OpenBros copies the game and prepares it for your device. This is needed only once and took about five minutes on the test phone.
+   You can stop it and go on later with **Prepare Here**.
+4. When the menu appears, tap **Play**.
+
+After a game update, sync the folder again in **Game Files**. If OpenBros says that the code was made with an
+older version, tap **Prepare Here**.
+
+The first release and the apps from CI runs are test builds called **OpenBros Test**. A later signed version
+will install as a separate app with its own data, so export your saves before you switch.
+
+### Preparing on a PC instead
+
+This makes the same files. It helps if your device has little memory, or if you set up several devices. You need
+Windows with WSL2 (Ubuntu, with LLVM/LLD 18, Clang 18, CMake and Mesa GLES).
 
 From the repository folder, build the translator. The script expects WSL to run as root and builds in
 `/root/openbros/build-recomp`:
@@ -91,27 +114,9 @@ Then translate your copy of the game:
 .\tools\prepare_for_phone.ps1 -GameDir "C:\GOG Games\Battle Brothers" -RunWslCrossCompile
 ```
 
-This creates `openbros-prepared.zip` in the game folder. Don't leave out `-RunWslCrossCompile`,
-or the zip will contain no translated code.
-
-**2. Install the launcher**
-
-Download the APK from the [latest release](https://github.com/dariusaTUFFjr/openbros/releases/latest) and
-install it. For newer test builds, signed-in GitHub users can download `openbros-arm64-debug-apk` from a
-successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can build the
-project in `android/`.
-
-**3. Import and launch**
-
-1. Copy the Battle Brothers folder and `openbros-prepared.zip` to your device.
-2. Open the launcher, tap **Choose Folder** and pick the folder that contains `win32` and `data`. If the zip
-   is in that folder, it is imported too. Otherwise, tap **Import Zip** and choose it.
-3. When the menu appears, tap **Play**.
-
-After a game update, prepare a new zip, then sync the folder again in **Game Files**.
-
-The first release and the apps from CI runs are test builds called **OpenBros Test**. A later signed version
-will install as a separate app with its own data, so export your saves before you switch.
+This creates `openbros-prepared.zip` in the game folder. Don't leave out `-RunWslCrossCompile`, or the zip will
+contain no translated code. If the zip is in the folder that you choose in the launcher, it is imported and
+nothing is prepared on the device. Otherwise, tap **Import Zip** and choose it.
 
 > [!CAUTION]
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
@@ -124,6 +129,7 @@ Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3 and 
 | Area | State |
 | --- | --- |
 | Launcher, importing the game, mod switches, save manager | Usable |
+| Preparing the game on the device | Works; about five minutes on the test phone, and the same code as made on a PC |
 | Starting the game | Works; about 18 seconds to the main menu with Legends |
 | New campaign | Works; creating a world with Legends takes about a minute |
 | World map, towns and trading | Work on the test phone |
@@ -141,7 +147,8 @@ Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3 and 
 
 ## How it works
 
-1. **Translate.** A PC tool converts the game's 32-bit Windows code to ARM64 using LLVM.
+1. **Translate.** A tool in the app, also available for the PC, converts the game's 32-bit Windows code to
+   ARM64 using LLVM.
 2. **Replace Windows.** OpenBros supplies its own versions of the Windows, OpenGL and audio functions
    the game calls, backed by Android and OpenGL ES 3.2.
 3. **Show the UI.** The game's menus are web pages, so an Android WebView takes the place of the
