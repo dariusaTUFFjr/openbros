@@ -390,15 +390,30 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     /** Follows the focus of the game's text fields, for example a company name. */
     private fun showSoftKeyboard(show: Boolean, fieldY: Float) {
+        rootContainer.removeCallbacks(hideSoftKeyboard)
+        if (!show) {
+            // Asking for the keyboard takes the focus from the field for a moment. Answered each time, that
+            // never ends, and the game selects the text again and again, so that each letter replaces the last.
+            rootContainer.postDelayed(hideSoftKeyboard, 150)
+            return
+        }
         textFieldY = fieldY
         keepTextFieldVisible()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        if (show) {
-            coherentWebView.requestFocus()
-            imm.showSoftInput(coherentWebView, 0)
-        } else {
-            imm.hideSoftInputFromWindow(coherentWebView.windowToken, 0)
-        }
+        if (softKeyboardAsked) return
+        softKeyboardAsked = true
+        focusPage()
+        getSystemService(InputMethodManager::class.java)?.showSoftInput(coherentWebView, 0)
+    }
+
+    private var softKeyboardAsked = false
+    private val hideSoftKeyboard = Runnable {
+        softKeyboardAsked = false
+        keepTextFieldVisible()
+        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(coherentWebView.windowToken, 0)
+    }
+
+    private fun focusPage() {
+        if (!coherentWebView.isFocused) coherentWebView.requestFocus()
     }
 
     /** Moves the picture up while the keyboard would cover the text field. */
@@ -548,7 +563,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         val up = event.action == KeyEvent.ACTION_UP
         // Typing into a text field of the game's HTML UI, for example a company name.
         if (coherentBridge.textFieldFocused && !KeyEvent.isGamepadButton(event.keyCode)) {
-            coherentWebView.requestFocus()
+            focusPage()
             super.dispatchKeyEvent(event)
             return true
         }

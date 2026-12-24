@@ -397,8 +397,8 @@ class CoherentWebViewBridge(
             ".options-menu-module .video-panel>.column:first-child," +
             ".options-menu-module .video-panel>.column+.column>.row:first-child," +
             ".options-menu-module .controls-panel>.column+.column{display:none}" +
-            ".paused-spacebar-label>div{font-size:0}.paused-spacebar-label>div:after{" +
-            "content:'(Tap a speed button)';font-size:calc(1.4rem + .12rem*var(--obs-large))}" +
+            ".paused-spacebar-label,.paused-spacebar-label>div{font-size:0!important}.paused-spacebar-label:after{" +
+            "content:'(Tap a speed button)';font-size:calc(1.4rem + .12rem*var(--obs-large))!important}" +
             ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
 
         /** 1 for a phone, 0 for a tablet, by the height of the screen in dp. */
