@@ -1122,6 +1122,8 @@ private fun ModsPage(
     val colors = LocalObsColors.current
     val vanilla = config.activeProfile.equals("Vanilla", ignoreCase = true)
     val preset = ModPacks.of(config.activeProfile) != null
+    val custom = !vanilla && !preset // where two versions of a mod are told apart
+    val context = LocalContext.current
     PageList {
         item(key = "profiles") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1166,7 +1168,7 @@ private fun ModsPage(
                     label = mod.displayName + if (mod.isFramework) " (framework)" else "",
                     checked = mod.enabled,
                     onChange = { onToggleMod(mod, it) },
-                    detail = "${mod.fileName} • ${mod.sizeBytes / 1024} KB",
+                    detail = (if (custom) "${mod.fileName} • " else "") + Formatter.formatShortFileSize(context, mod.sizeBytes),
                     enabled = !vanilla
                 )
             }

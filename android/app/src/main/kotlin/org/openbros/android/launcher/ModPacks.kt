@@ -70,6 +70,28 @@ object ModPacks {
         }.getOrDefault(emptySet())
     }
 
+    /** Without a version, so that it reads the same after an update. */
+    fun nameOf(scripts: Set<String>): String? = ALL.flatMap { it.mods }.firstOrNull { it.script in scripts }?.name
+
+    /**
+     * The zips that a pack plays with, by their names. Of two versions of a mod only the newer one: together they
+     * stop the game.
+     */
+    fun choose(pack: ModPack, zips: Map<File, Set<String>>): Set<String> = pack.mods.mapNotNullTo(HashSet()) { part ->
+        zips.filterValues { part.script in it }.keys
+            .maxWithOrNull(compareBy(VERSIONS) { file: File -> versionOf(file.name) }.thenBy { it.lastModified() }.thenBy { it.name })?.name
+    }
+
+    private val VERSION = Regex("""[-_ ]v?(\d+(?:[.-]\d+)+)""")
+
+    /** The numbers in a file name, as in `mod_msu-1.9.0.zip` and in `MSU-479-1-9-0-1750000000.zip` from Nexus. */
+    fun versionOf(fileName: String): List<Long> =
+        VERSION.find(fileName)?.groupValues?.get(1)?.split('.', '-')?.map { it.toLongOrNull() ?: 0L }.orEmpty()
+
+    private val VERSIONS = Comparator<List<Long>> { a, b ->
+        (0 until maxOf(a.size, b.size)).map { a.getOrElse(it) { 0L }.compareTo(b.getOrElse(it) { 0L }) }.firstOrNull { it != 0 } ?: 0
+    }
+
     /**
      * What the profile's pack needs and what of it is there. In the player's own profile this is about each big mod
      * that is on there.

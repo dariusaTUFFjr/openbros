@@ -92,23 +92,23 @@ object BBModManager {
         if (!dataDir.isDirectory) return emptyList()
         val hidden = loadHiddenMods(filesDir, profileName)
         val isVanilla = profileName.equals("Vanilla", ignoreCase = true)
-        val pack = ModPacks.of(profileName)?.mods?.map { it.script }
-        return (dataDir.listFiles() ?: emptyArray())
+        val zips = (dataDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.name.lowercase().endsWith(".zip") }
             .sortedBy { it.name.lowercase() }
-            .map { file ->
+            .associateWith(ModPacks::scriptsIn)
+        val chosen = ModPacks.of(profileName)?.let { ModPacks.choose(it, zips) }
+        return zips.map { (file, scripts) ->
                 val lower = file.name.lowercase()
                 val isFramework = lower.contains("mod_hooks") || lower.contains("msu") ||
                     lower.contains("modern_hooks") || lower.contains("stdlib")
-                val scripts = ModPacks.scriptsIn(file)
                 val enabled = when {
                     isVanilla -> false
-                    pack != null -> scripts.any { it in pack }
+                    chosen != null -> file.name in chosen
                     else -> !hidden.contains(lower)
                 }
                 BBModEntry(
                     fileName = file.name,
-                    displayName = prettifyModName(file.name),
+                    displayName = ModPacks.nameOf(scripts) ?: prettifyModName(file.name),
                     sizeBytes = file.length(),
                     enabled = enabled,
                     isFramework = isFramework,
@@ -154,8 +154,11 @@ object BBModManager {
         return if (same) profileName else CUSTOM
     }
 
-    private fun prettifyModName(fileName: String): String =
+    private val VERSION_AT_END = Regex("""[-_ ]+v?\d+(?:[._-]\d+)*(?:[-_.]?(?:alpha|beta|rc)[-_.]?\d*)?$""", RegexOption.IGNORE_CASE)
+
+    internal fun prettifyModName(fileName: String): String =
         fileName.removeSuffix(".zip")
+            .replace(VERSION_AT_END, "")
             .removePrefix("mod_")
             .replace('_', ' ')
             .replace('-', ' ')

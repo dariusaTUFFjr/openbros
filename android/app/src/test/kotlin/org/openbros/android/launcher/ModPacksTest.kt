@@ -52,11 +52,34 @@ class ModPacksTest {
     }
 
     @Test
+    fun namesHaveNoVersions() {
+        legends()
+        assertEquals(
+            setOf("Legends", "Legends Assets", "Modding Standards & Utilities (MSU)", "Modern Hooks"),
+            mods("Legends").map { it.displayName }.toSet(),
+        )
+        assertEquals("Smart Loot", BBModManager.prettifyModName("mod_smart_loot-1.2.3.zip"))
+        assertEquals("Smart Loot", BBModManager.prettifyModName("mod_smart_loot_v2.zip"))
+        assertEquals("Smart Loot", BBModManager.prettifyModName("mod_smart_loot.zip"))
+        assertEquals("End EIMO", BBModManager.prettifyModName("end-EIMO-239-14-2-1700000000.zip"))
+    }
+
+    @Test
+    fun ofTwoVersionsAPresetTakesTheNewer() {
+        legends()
+        zip("mod_modern_hooks-0.9.0.zip", "mod_modern_hooks.nut")
+        zip("mod_modern_hooks-0.10.0.zip", "mod_modern_hooks.nut")
+        val hooks = on("Legends").filter { "hooks" in it }
+        assertEquals(listOf("mod_modern_hooks-0.10.0.zip"), hooks)
+        assertEquals(0, ModPacks.check("Legends", mods("Legends"), allDlcs()).single().problems)
+    }
+
+    @Test
     fun missingPartsAreNamed() {
         legends()
         assertEquals(0, ModPacks.check("Legends", mods("Legends"), allDlcs()).single().problems)
         val reforged = ModPacks.check("Reforged", mods("Reforged"), allDlcs()).single()
-        assertEquals(8, reforged.parts.count { it.state == PartState.MISSING })
+        assertEquals(9, reforged.parts.count { it.state == PartState.MISSING })
         val noDesert = allDlcs().map { if (it.archiveName == "data_008.dat") it.copy(installed = false) else it }
         assertEquals(listOf("8"), ModPacks.check("Legends", mods("Legends"), noDesert).single().parts
             .filter { it.state == PartState.MISSING }.map { it.name })
