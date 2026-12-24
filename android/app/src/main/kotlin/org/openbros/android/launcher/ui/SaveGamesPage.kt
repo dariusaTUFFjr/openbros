@@ -1,5 +1,6 @@
 package org.openbros.android.launcher.ui
 
+import android.text.format.DateUtils
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -16,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import org.openbros.android.launcher.SaveBackupEntry
 import org.openbros.android.launcher.SaveSlotEntry
@@ -27,6 +29,7 @@ fun SaveGamesPage(
     saves: List<SaveSlotEntry>,
     statusMessage: String,
     mirrorConfigured: Boolean,
+    lastCopiedMs: Long,
     onImportSave: () -> Unit,
     onExportSave: (SaveSlotEntry) -> Unit,
     onRestoreBackup: (SaveSlotEntry, SaveBackupEntry) -> Unit,
@@ -34,6 +37,10 @@ fun SaveGamesPage(
     onSyncMirror: () -> Unit
 ) {
     val colors = LocalObsColors.current
+    val context = LocalContext.current
+    fun date(ms: Long) = DateUtils.formatDateTime(
+        context, ms, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_ALL
+    )
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = 12.dp),
@@ -43,11 +50,21 @@ fun SaveGamesPage(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SmallButton("Import Save", onImportSave)
-                    if (mirrorConfigured) SmallButton("Sync Copy Now", onSyncMirror)
+                    if (mirrorConfigured) SmallButton("Copy To My Folder", onSyncMirror)
                 }
                 if (statusMessage.isNotBlank()) {
                     Text(statusMessage, color = colors.ok, style = MaterialTheme.typography.bodySmall)
                 }
+                Text(
+                    when {
+                        !mirrorConfigured -> "Saves are kept inside the app: uninstalling OpenBros deletes them. " +
+                            "Options can copy them to a folder of yours."
+                        lastCopiedMs == 0L -> "Not copied to your folder yet."
+                        else -> "Last copied to your folder: ${date(lastCopiedMs)}"
+                    },
+                    color = colors.textSecondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
                 if (saves.isEmpty()) {
                     Text("No saves yet. Import one from your PC or start a campaign.", color = colors.textSecondary)
                 }
@@ -68,7 +85,7 @@ fun SaveGamesPage(
                 }
                 Text(
                     text = (if (slot.header.companyName.isBlank()) "" else "${slot.fileName} • Day ${slot.header.day} • ") +
-                        "${slot.sizeBytes / 1024} KB",
+                        (if (slot.deleted) "" else "${slot.sizeBytes / 1024} KB • ") + date(slot.lastModifiedMs),
                     color = colors.textSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -77,8 +94,8 @@ fun SaveGamesPage(
                         SmallButton("Export", { onExportSave(slot) })
                         SmallButton("Delete", { onDeleteSlot(slot) })
                     }
-                    slot.backups.firstOrNull()?.let { backup ->
-                        SmallButton("Restore Backup ${backup.backupIndex}", { onRestoreBackup(slot, backup) })
+                    slot.backups.forEach { backup ->
+                        SmallButton("Restore ${date(backup.lastModifiedMs)}", { onRestoreBackup(slot, backup) })
                     }
                 }
             }

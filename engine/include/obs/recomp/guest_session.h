@@ -37,6 +37,7 @@
 #include "obs/recomp/code_loader.h"
 #include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/cpu_state.h"
+#include "obs/recomp/game_versions.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
@@ -50,8 +51,12 @@
 #include "obs/recomp/shim_ucrt32.h"
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
-#include "obs/platform/save_inspector.h"
+#include "obs/platform/save_writes.h"
 #include "obs/platform/saved_resolution.h"
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 namespace obs::recomp {
 
@@ -63,7 +68,15 @@ struct GuestSessionConfig {
     bool backup_saves = true;      // Keep `.bak1`..`.bak3` of a `.sav` the game overwrites
 };
 
+// Things the player should hear about while the game goes on. The numbers are part of the bridge to the app.
+enum class Notice : int {
+    save_failed = 1,      // `detail`: the file. The save before it is still there
+    unknown_game = 2,     // this version of the game was never tried
+    old_translation = 3,  // the prepared package works, but a new one would be better
+};
+
 struct GuestSessionCallbacks {
+    std::function<void(Notice notice, const std::string& detail)> on_notice;
     std::function<void(const std::string& url)> on_load_url;
     std::function<void(const std::string& name, const std::string& args_json)> on_trigger_event;
     std::function<void(int call_id, const std::string& result_json)> on_resolve_call;
@@ -96,6 +109,9 @@ public:
                  std::string* error = nullptr) {
         cfg_ = cfg;
         cbs_ = cbs;
+        obs::platform::SaveWrites::remove_unfinished(cfg.user_docs_dir);
+        saves_->keep_backups = cfg.backup_saves;
+        saves_->on_failed = [this](const std::string& file) { notice(Notice::save_failed, file); };
         presented_frames_.store(0U, std::memory_order_release);
 
         // 1. Mount `coui://` + audio archive index (`data/*.dat` + enabled `data/*.zip`).
@@ -190,6 +206,9 @@ public:
         irrklang_->load_audio_file = [this](const std::string& path, std::vector<std::uint8_t>& out) {
             return coui_archive_.read_asset(path, out);
         };
+        irrklang_->read_start = [this](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
+            return coui_archive_.read_start(path, want, out);
+        };
 #ifdef __ANDROID__
         irrklang_->decode_ogg_vorbis = obs::audio::decode_ogg_android;
 #endif
@@ -199,7 +218,8 @@ public:
         coherent_->auto_fire_registration_finished = cfg.auto_fire_registration_finished;
         coherent_->on_load_url = cbs_.on_load_url;
         coherent_->on_advance = [this, &input_hub] {
-            set_pointer_over_menu(rt_->arena(), input_hub.begin_frame());
+            const bool over_menu = input_hub.begin_frame();
+            if (known_game()) set_pointer_over_menu(rt_->arena(), over_menu);
         };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
         coherent_->on_resolve_call = cbs_.on_resolve_call;
@@ -216,6 +236,7 @@ public:
 
         win32_ = std::make_unique<shim::Win32Shim>(*rt_, *heap_, *proc_, wcfg);
         win32_->input_hub = &input_hub;
+        win32_->save_writes = saves_;
         win32_->mod_hide_list = &hide_list;
         win32_->module_bases["opengl32.dll"] = 0x70010000U;
         win32_->module_bases["battlebrothers.exe"] = pes_[0].base;
@@ -237,11 +258,7 @@ public:
             return win32_->spawn_guest_thread(start_va, arg_va, tid_out);
         };
         ucrt_->files_changed = [this] { win32_->files_changed(); };
-        if (cfg.backup_saves) {
-            ucrt_->before_overwrite = win32_->before_overwrite = [](const std::string& p) {
-                (void)obs::platform::SaveInspector::backup_before_overwrite(p);
-            };
-        }
+        ucrt_->save_writes = saves_;
         ucrt_->on_exit = [this](int code) {
             trigger_stop("Guest exited with code " + std::to_string(code));
         };
@@ -306,9 +323,14 @@ public:
                 return false;
             }
             (void)native_image::install(*rt_, arena_, *heap_);
-            hide_cursor_before_drawing();
-            nap_while_loading();
-            mark_no_tile_while_dragging(input_hub);
+            if (known_game()) {
+                hide_cursor_before_drawing();
+                nap_while_loading();
+                mark_no_tile_while_dragging(input_hub);
+            } else {
+                notice(Notice::unknown_game, {});
+            }
+            if (oldest_translator_ < kCurrentTranslator) notice(Notice::old_translation, {});
             rt_->link();
         }
         return true;
@@ -336,6 +358,15 @@ public:
             if (error) *error = "No pre-translated batch_*.so files found in " + cache_dir;
             return false;
         }
+#if defined(__aarch64__) && defined(__linux__)
+        // Translated code uses the memory instructions of ARMv8.1 and 8.3; without them it would just crash.
+        constexpr unsigned long kAtomics = 1UL << 8U;
+        constexpr unsigned long kLoadAcquirePc = 1UL << 15U;
+        if (const unsigned long has = ::getauxval(AT_HWCAP); (has & kAtomics) == 0U || (has & kLoadAcquirePc) == 0U) {
+            if (error) *error = "This phone's processor is too old for OpenBros. It needs one from about 2018 or later.";
+            return false;
+        }
+#endif
         for (const auto& p : so_files) {
             auto lc = std::make_unique<LoadedCode>();
             std::string dl_err;
@@ -371,6 +402,8 @@ public:
             if (links != nullptr && link_count != nullptr) {
                 rt_->add_links(links, static_cast<std::size_t>(*link_count));
             }
+            const auto* made_by = static_cast<const std::uint32_t*>(lc->symbol("obs_translator_version"));
+            oldest_translator_ = std::min(oldest_translator_, made_by != nullptr ? *made_by : 5U);
             loaded_batches_.push_back(std::move(lc));
         }
         for (const auto& pe : pes_) {
@@ -465,6 +498,9 @@ public:
         return coherent_ ? coherent_->request_resource(std::move(url)) : nullptr;
     }
 
+    // Whether the game is writing a save right now.
+    [[nodiscard]] bool saving() const { return saves_->busy(); }
+
     [[nodiscard]] std::size_t function_count() const noexcept { return rt_ ? rt_->function_count() : 0U; }
     [[nodiscard]] std::size_t presented_frames() const noexcept { return presented_frames_.load(std::memory_order_acquire); }
     [[nodiscard]] CouiAssetArchive& coui_archive() noexcept { return coui_archive_; }
@@ -506,6 +542,17 @@ public:
     }
 
 private:
+    [[nodiscard]] bool known_game() const noexcept {
+        return !pes_.empty() && obs::recomp::known_game(pes_[0].content_hash);
+    }
+
+    void notice(Notice n, const std::string& detail) const {
+        if (cbs_.on_notice) cbs_.on_notice(n, detail);
+    }
+
+    std::shared_ptr<obs::platform::SaveWrites> saves_ = std::make_shared<obs::platform::SaveWrites>();
+    std::uint32_t oldest_translator_ = kCurrentTranslator;
+
     // 0x51ebd5, just before that check, is the only call of 0x579540.
     void hide_cursor_before_drawing() {
         constexpr GuestAddr kBeforeCursor = 0x00579540U;  // GOG 1.5.1.8 and 1.5.2.3

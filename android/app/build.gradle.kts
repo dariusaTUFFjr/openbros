@@ -106,6 +106,11 @@ android {
     sourceSets {
         getByName("main") {
             java.srcDirs("src/main/java", "src/main/kotlin", "../recomp/src/main/java")
+            // The licences go with the app: it is what people get.
+            assets.srcDir(layout.buildDirectory.dir("generated/licences"))
+        }
+        getByName("test") {
+            java.srcDirs("src/test/kotlin")
         }
     }
 
@@ -118,11 +123,22 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        // `Log` and the like do nothing in the tests, which run on the computer.
+        unitTests.isReturnDefaultValues = true
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
     }
 }
+
+val copyLicences by tasks.registering(Copy::class) {
+    from("../../LICENSE", "../../THIRD_PARTY_NOTICES.md", "../../licences")
+    into(layout.buildDirectory.dir("generated/licences/licences"))
+}
+tasks.named("preBuild") { dependsOn(copyLicences) }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
@@ -133,4 +149,6 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.webkit:webkit:1.12.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // Android's own is empty outside a phone
 }

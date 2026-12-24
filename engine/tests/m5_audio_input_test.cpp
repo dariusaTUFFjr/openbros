@@ -193,6 +193,8 @@ void test_wav_mixer_haptics_and_irrklang() {
     const std::uint32_t sname = heap.alloc_cstr("sounds/combat/decapitate_hit_01.wav");
     call_vtable(rt, cpu, eng, 0x08U, {sname, 1U, 0U, 1U, 0U, 0U});
     const std::uint32_t snd = cpu.gpr[0];
+    CHECK(pulses.empty());  // the next frame passes it on, without any lock
+    irr.notify_finished(cpu);
     CHECK(snd != 0U && mixer.active_voice_count() == 1U && pulses.size() == 1U && pulses[0].kind == K::heavy_blow);
 
     // Not paused, then ISound::stop (+0x18) + ISound::isFinished (+0x34)
@@ -286,6 +288,22 @@ void test_wav_mixer_haptics_and_irrklang() {
     }
     CHECK(left > 0.05f && right > left * 1.5f);
 
+    // Without volume a sound goes on all the same, and a broken sample is silence.
+    {
+        obs::audio::StereoMixer quiet(48000U);
+        auto pcm = std::make_shared<obs::audio::DecodedPcm>();
+        pcm->sample_rate = 48000U;
+        pcm->channels = 1U;
+        pcm->samples16.assign(480U, 1000);
+        quiet.set_output_gain(0.0f);
+        const auto voice = quiet.play(pcm, 1.0f, 0.0f, false, false, 1.0f);
+        std::vector<float> out(960U);
+        quiet.render(out.data(), 240U);
+        CHECK(quiet.position_ms(voice) == 5U && !quiet.is_finished(voice));
+        quiet.render(out.data(), 240U);
+        CHECK(quiet.is_finished(voice));
+    }
+
     // 7. Every slot leaves the stack as the original does (`call_vtable` checks it for each call),
     // and the inlined release of the engine finds its reference count.
     const std::uint32_t base = eng + 4U + arena.read<std::uint32_t>(arena.read<std::uint32_t>(eng + 4U) + 4U);
@@ -365,6 +383,40 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseWheel);
     CHECK(static_cast<std::int16_t>(m.wparam >> 16U) > 0);
     check_pointer_leaves(hub);
+
+    // Neither two fingers that move side by side, nor the end of a drag or of a long rest, is a right click.
+    {
+        using namespace obs::recomp::shim;
+        const auto clicks = [](InputHub& h) {
+            Win32Msg w{};
+            int n = 0;
+            for (int frame = 0; frame < 12; ++frame) {
+                (void)h.begin_frame();
+                while (h.peek_message(w, true)) n += w.message == wm::kRButtonDown ? 1 : 0;
+            }
+            return n;
+        };
+        const auto lift = [](InputHub& h, std::uint64_t at) {
+            h.on_touch_up(1, 560.0f, 400.0f, at);
+            h.on_touch_up(0, 500.0f, 400.0f, at + 5U);
+        };
+        InputHub side, dragged, rested;
+        side.on_touch_down(0, 500.0f, 400.0f, 0U);
+        side.on_touch_down(1, 560.0f, 400.0f, 5U);
+        side.on_touch_move(0, 500.0f, 460.0f, 30U);
+        side.on_touch_move(1, 560.0f, 460.0f, 30U);
+        lift(side, 60U);
+        CHECK(clicks(side) == 0);
+        dragged.on_touch_down(0, 400.0f, 400.0f, 0U);
+        dragged.on_touch_move(0, 500.0f, 400.0f, 100U);
+        dragged.on_touch_down(1, 560.0f, 400.0f, 120U);
+        lift(dragged, 150U);
+        CHECK(clicks(dragged) == 0);
+        rested.on_touch_down(0, 500.0f, 400.0f, 0U);
+        rested.on_touch_down(1, 560.0f, 400.0f, 10U);
+        lift(rested, 900U);
+        CHECK(clicks(rested) == 0);
+    }
 
     // 5. Issue #16 Non-ASCII / Unicode custom hotkey label round-trip (Cyrillic + CJK + Arabic).
     const std::string cyr = "\xD0\x91\xD0\xBE\xD0\xB9";           // "Бой"

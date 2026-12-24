@@ -114,6 +114,8 @@ object PreparedZipVerifier {
         pgoProfileDest: File? = null
     ): PreparedZipImportResult {
         soDir.mkdirs()
+        // Of an import that was cut off.
+        soDir.parentFile?.listFiles()?.filter { it.name.startsWith("zip_staging_") }?.forEach { it.deleteRecursively() }
         val stagingDir = File(soDir.parentFile ?: soDir, "zip_staging_${System.nanoTime()}").apply { mkdirs() }
         var manifest: PreparedZipManifest? = null
         val extractedHashes = HashMap<String, String>()
@@ -153,6 +155,7 @@ object PreparedZipVerifier {
                             while (true) {
                                 val r = zip.read(buf)
                                 if (r <= 0) break
+                                if (isCancelled()) return PreparedZipImportResult(ok = false, error = "Import cancelled.")
                                 md.update(buf, 0, r)
                                 out.write(buf, 0, r)
                             }
@@ -197,6 +200,7 @@ object PreparedZipVerifier {
             if (stagedParts.isEmpty()) {
                 return PreparedZipImportResult(ok = false, error = "This zip holds no translated code. Re-run prepare_for_phone.")
             }
+            if (isCancelled()) return PreparedZipImportResult(ok = false, error = "Import cancelled.")
             // Everything is verified: the old set goes first, or parts of two versions would mix.
             soDir.listFiles()?.filter { PREPARED_PART.matches(it.name) }?.forEach { it.delete() }
 

@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -43,6 +45,13 @@ public:
         : rt_(rt), arena_(rt.arena()), heap_(heap), mixer_(mixer) {}
 
     ~IrrKlangShim() {
+        cancelled_->store(true);
+        {
+            std::lock_guard<std::mutex> lock(cache_mu_);
+            to_load_.clear();
+        }
+        load_cv_.notify_all();
+        if (load_thread_.joinable()) load_thread_.join();
         for (auto& t : decode_threads_) {
             if (t.joinable()) t.join();
         }
@@ -50,6 +59,9 @@ public:
 
     // Host hooks:
     AudioLoaderFn load_audio_file;     // Reads virtual sound/music bytes from PhysFS/VFS.
+    // The first bytes of a sound and its whole size. With it, sounds are read on a thread of their own: the game
+    // looks at hundreds of them while it starts.
+    std::function<std::size_t(const std::string& path, std::size_t want, std::vector<std::uint8_t>& start)> read_start;
     OggDecoderFn decode_ogg_vorbis;    // Optional OGG Vorbis decoder for `music/*.ogg`.
     std::function<void(const CombatHapticPulse&)> on_haptic_pulse;
 
@@ -76,12 +88,17 @@ public:
     void notify_finished(const CpuState& caller) {
         struct Ended { GuestAddr sound, receiver, user_data; bool stopped; };
         std::vector<Ended> ended;
+        std::vector<CombatHapticPulse> pulses;
         {
             std::lock_guard<std::mutex> lock(mu_);
+            pulses.swap(pulses_);
             for (auto& [va, snd] : sounds_) {
                 if (snd.receiver == 0U || !finished(snd)) continue;
                 ended.push_back({va, snd.receiver, snd.user_data, snd.stopped});
             }
+        }
+        if (on_haptic_pulse) {
+            for (const auto& p : pulses) on_haptic_pulse(p);
         }
         for (const Ended& e : ended) {
             {
@@ -180,7 +197,7 @@ private:
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         const CombatHapticPulse pulse = haptics_.evaluate(name, snd.volume * mixer_.master_volume(), now_ms);
-        if (pulse.kind != CombatHapticKind::none && on_haptic_pulse) on_haptic_pulse(pulse);
+        if (pulse.kind != CombatHapticKind::none) pulses_.push_back(pulse);  // `notify_finished` passes it on
         const Pcm pcm = load_or_cache_pcm(name);
         snd.voice = pcm ? mixer_.play(pcm, 0.0f, 0.0f, snd.loop, false, snd.speed) : 0U;
         apply_mix(snd);
@@ -206,6 +223,19 @@ private:
 
     bool read_format(const std::string& name, Source& src) {
         std::vector<std::uint8_t> raw;
+        if (read_start) {
+            const std::size_t size = read_start(name, 4096U, raw);
+            auto pcm = std::make_shared<obs::audio::DecodedPcm>();
+            std::size_t frames = 0U;
+            if (size != 0U && obs::audio::read_wav_format(raw.data(), raw.size(), size, *pcm, frames)) {
+                src.channels = pcm->channels;
+                src.sample_rate = pcm->sample_rate;
+                src.frames = static_cast<std::uint32_t>(frames);
+                load_later(name, std::move(pcm));
+                return true;
+            }
+            raw.clear();
+        }
         if (!load_audio_file || !load_audio_file(name, raw)) return false;
         if (read_ogg_format(raw, src)) return true;
         auto pcm = std::make_shared<obs::audio::DecodedPcm>();
@@ -216,6 +246,40 @@ private:
         std::lock_guard<std::mutex> lock(cache_mu_);
         pcm_cache_[name] = std::move(pcm);
         return true;
+    }
+
+    struct Load {
+        std::string name;
+        std::shared_ptr<obs::audio::DecodedPcm> pcm;
+    };
+
+    void load_later(const std::string& name, std::shared_ptr<obs::audio::DecodedPcm> pcm) {
+        pcm->ready = std::make_shared<std::atomic<bool>>(false);
+        std::lock_guard<std::mutex> lock(cache_mu_);
+        pcm_cache_[name] = pcm;
+        to_load_.push_back({name, std::move(pcm)});
+        if (!load_thread_.joinable()) load_thread_ = std::thread([this] { load_sounds(); });
+        load_cv_.notify_one();
+    }
+
+    void load_sounds() {
+        (void)obs::platform::android_perf::lower_current_thread_priority();
+        std::unique_lock<std::mutex> lock(cache_mu_);
+        while (true) {
+            load_cv_.wait(lock, [this] { return !to_load_.empty() || cancelled_->load(); });
+            if (cancelled_->load()) return;
+            const Load next = std::move(to_load_.front());
+            to_load_.pop_front();
+            lock.unlock();
+            std::vector<std::uint8_t> raw;
+            obs::audio::DecodedPcm sound;
+            if (load_audio_file(next.name, raw) && obs::audio::decode_wav_pcm(raw.data(), raw.size(), sound)) {
+                next.pcm->samples = std::move(sound.samples);
+                next.pcm->samples16 = std::move(sound.samples16);
+            }
+            next.pcm->ready->store(true, std::memory_order_release);
+            lock.lock();
+        }
     }
 
     // Channels, rate and length of an Ogg Vorbis file, from its first and last page.
@@ -289,7 +353,13 @@ private:
     std::shared_ptr<const obs::audio::DecodedPcm> load_or_cache_pcm(const std::string& path) {
         {
             std::lock_guard<std::mutex> lock(cache_mu_);
-            if (auto it = pcm_cache_.find(path); it != pcm_cache_.end()) return it->second;
+            if (auto it = pcm_cache_.find(path); it != pcm_cache_.end()) {
+                if (!it->second->is_ready()) {  // before all others: somebody waits for it
+                    const auto at = std::find_if(to_load_.begin(), to_load_.end(), [&](const Load& l) { return l.name == path; });
+                    if (at != to_load_.end()) std::rotate(to_load_.begin(), at, at + 1);
+                }
+                return it->second;
+            }
             if (auto it = music_cache_.find(path); it != music_cache_.end()) {
                 if (auto music = it->second.lock()) return music;
             }
@@ -304,6 +374,7 @@ private:
             // A track takes a second or more to decode and tens of MiB: decode off the game thread,
             // and keep it only while something plays it.
             pcm->ready = std::make_shared<std::atomic<bool>>(false);
+            pcm->cancelled = cancelled_;
             std::lock_guard<std::mutex> lock(cache_mu_);
             music_cache_[path] = pcm;
             decode_threads_.emplace_back([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
@@ -578,6 +649,11 @@ private:
     std::mutex cache_mu_;
     std::unordered_map<std::string, std::weak_ptr<const obs::audio::DecodedPcm>> music_cache_;
     std::vector<std::thread> decode_threads_;
+    std::shared_ptr<std::atomic<bool>> cancelled_ = std::make_shared<std::atomic<bool>>(false);
+    std::deque<Load> to_load_;  // with `cache_mu_`
+    std::condition_variable load_cv_;
+    std::thread load_thread_;
+    std::vector<CombatHapticPulse> pulses_;  // with `mu_`
     std::unordered_map<std::string, std::shared_ptr<const obs::audio::DecodedPcm>> pcm_cache_;
 };
 

@@ -99,7 +99,7 @@ public:
         if (tail == "down") return 0x28U;
         if (tail == "left") return 0x25U;
         if (tail == "right") return 0x27U;
-        if (tail.size() >= 2U && tail[0] == 'f') {
+        if (tail.size() >= 2U && tail.size() <= 3U && tail[0] == 'f') {
             int num = 0;
             bool ok = true;
             for (std::size_t i = 1; i < tail.size(); ++i) {

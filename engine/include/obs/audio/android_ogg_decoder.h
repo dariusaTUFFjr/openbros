@@ -26,6 +26,8 @@ struct OggMemory {
     std::size_t size;
 };
 
+inline constexpr std::size_t kMaxOggSamples = 80U << 20U;  // 160 MiB: 15 minutes of stereo at 44.1 kHz
+
 inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, DecodedPcm& out) {
     OggMemory mem{data, size};
     AMediaDataSource* src = AMediaDataSource_new();
@@ -68,6 +70,7 @@ inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, Decod
             bool in_done = false;
             int idle = 0;
             for (bool done = false; !done && ok;) {
+                ok = !out.is_cancelled();
                 if (!in_done) {
                     const ssize_t i = AMediaCodec_dequeueInputBuffer(codec, 2000);
                     if (i >= 0) {
@@ -91,6 +94,7 @@ inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, Decod
                     if (buf != nullptr && info.size > 0) {  // 16-bit PCM is the codec default
                         const std::size_t old = out.samples16.size();
                         const std::size_t n = static_cast<std::size_t>(info.size) / 2U;
+                        if (old + n > kMaxOggSamples) break;  // the start of an endless track is better than no game
                         out.samples16.resize(old + n);
                         std::memcpy(out.samples16.data() + old, buf + info.offset, n * 2U);
                     }

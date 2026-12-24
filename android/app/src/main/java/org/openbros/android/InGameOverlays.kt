@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -105,6 +106,7 @@ fun QuickOptionsOverlay(
                                 containerColor = if (active) GoldAccent else Color(0xFF28221D),
                                 contentColor = if (active) Color(0xFF14110E) else BoneText,
                             ),
+                            contentPadding = PaddingValues(horizontal = 2.dp),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(title, fontSize = 11.sp, maxLines = 1)
@@ -134,6 +136,7 @@ fun QuickOptionsOverlay(
                                         containerColor = if (active) GoldAccent else Color(0xFF28221D),
                                         contentColor = if (active) Color(0xFF14110E) else BoneText,
                                     ),
+                                    contentPadding = PaddingValues(horizontal = 2.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text("$rate", fontSize = 13.sp, maxLines = 1)
@@ -221,7 +224,7 @@ fun GameStoppedOverlay(details: String, onLeave: () -> Unit) {
             ) {
                 Text("The game has stopped", color = GoldAccent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
-                Text("Your last save is safe.", color = BoneText)
+                Text("You can go on from your last save.", color = BoneText)
                 Spacer(Modifier.height(8.dp))
                 Text(details, color = MutedText, fontSize = 11.sp)
                 Spacer(Modifier.height(16.dp))

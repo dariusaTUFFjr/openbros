@@ -30,6 +30,12 @@ object UserStorage {
 
     fun recompSoCacheDir(filesDir: File): File = File(filesDir, "recomp/cache/arm64_so")
 
+    /** Set by the game when the translated code was made with an older version of the translator. */
+    fun oldTranslationMark(filesDir: File): File = File(userDir(filesDir), "old_translation")
+
+    /** Size and date of the prepared zip that was imported last from the game folder. */
+    fun importedZipMark(filesDir: File): File = File(userDir(filesDir), "imported_zip")
+
     fun modProfileDir(filesDir: File, profileName: String): File {
         val safe = profileName.trim().ifEmpty { "Vanilla" }
             .replace(Regex("""[^A-Za-z0-9._-]"""), "_")

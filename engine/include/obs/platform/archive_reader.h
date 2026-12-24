@@ -102,7 +102,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kBuffer = 16U * 1024U;
+    static constexpr std::size_t kBuffer = 64U * 1024U;
 
     std::shared_ptr<const SharedFile> file_;
     std::uint64_t pos_ = 0U;

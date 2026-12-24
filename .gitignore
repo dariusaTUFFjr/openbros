@@ -21,7 +21,14 @@ extracted/
 *.cnut
 *.brush
 *.apitrace
+*.sav
+openbros-prepared*.zip
 *.rdc
+
+# Signing keys. The one for test builds is public on purpose.
+*.jks
+*.keystore
+!android/app/debug.keystore
 
 # Python
 __pycache__/

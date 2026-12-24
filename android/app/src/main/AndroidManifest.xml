@@ -11,6 +11,7 @@
 
     <application
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="${appLabel}"
@@ -20,7 +21,7 @@
         <!-- Not `singleTask`: a tap on the app's icon would then close the running game above it. -->
         <activity
             android:name=".OpenBrosLauncherActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|touchscreen|colorMode|fontWeightAdjustment|grammaticalGender"
             android:exported="true"
             android:screenOrientation="sensorLandscape">
             <intent-filter>
@@ -33,7 +34,7 @@
              stay cleanly separated from the Jetpack Compose launcher process. -->
         <activity
             android:name=".RecompGameActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|touchscreen"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|touchscreen|colorMode|fontWeightAdjustment|grammaticalGender"
             android:exported="false"
             android:process=":recomp"
             android:screenOrientation="sensorLandscape"
@@ -47,7 +48,7 @@
             android:foregroundServiceType="specialUse"
             android:process=":recomp" />
 
-        <!-- Keeps on-device LLVM 18 translation running with progress notification & wake lock. -->
+        <!-- Keeps an import of the game going while the launcher is in the background. -->
         <service
             android:name=".PrepForegroundService"
             android:exported="false"

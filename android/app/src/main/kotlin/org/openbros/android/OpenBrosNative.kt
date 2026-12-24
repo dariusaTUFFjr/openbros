@@ -15,7 +15,15 @@ object OpenBrosNative {
         fun onResolveCall(callId: Int, resultJson: String)
         fun onHapticPulse(durationMs: Int, amplitude: Int)
         fun onGameStopped(reason: String)
+
+        /** Something the player should hear about, on any thread: see [NOTICE_SAVE_FAILED] and the others. */
+        fun onNotice(kind: Int, detail: String)
     }
+
+    /** As `obs::recomp::Notice`. The detail is the name of the save. */
+    const val NOTICE_SAVE_FAILED = 1
+    const val NOTICE_UNKNOWN_GAME = 2
+    const val NOTICE_OLD_TRANSLATION = 3
 
     @Volatile
     var loaded: Boolean = false
@@ -58,6 +66,11 @@ object OpenBrosNative {
         callback?.onGameStopped(reason)
     }
 
+    @JvmStatic
+    fun dispatchNotice(kind: Int, detail: String) {
+        callback?.onNotice(kind, detail)
+    }
+
     // --- Downcalls from Kotlin -> C++ (`libopenbros_jni.so`) ---
 
     /** Starts a session and returns its number, or 0. */
@@ -81,7 +94,7 @@ object OpenBrosNative {
     external fun nativeSurfaceChanged(surface: Surface, width: Int, height: Int)
 
     @JvmStatic
-    external fun nativeSurfaceDestroyed()
+    external fun nativeSurfaceDestroyed(surface: Surface?)
 
     @JvmStatic
     external fun nativeSetViewHeight(pixels: Int)
@@ -156,7 +169,7 @@ object OpenBrosNative {
     external fun nativeSetHiddenMods(hiddenPaths: Array<String>)
 
     @JvmStatic
-    external fun nativeInspectSave(path: String): String
+    external fun nativeSetThermalStatus(status: Int)
 
     @JvmStatic
     external fun nativeScanModControls(installDir: String): String

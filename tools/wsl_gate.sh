@@ -21,6 +21,7 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$SRC" -B "$OUT" \
     -DOPENBROS_BUILD_HEADER_CHECKS=ON \
     -DOPENBROS_ENABLE_LLVM=ON \
     -DOPENBROS_REQUIRE_RECOMP_CORPUS=ON \
+    -DOPENBROS_REQUIRE_GLES_ZLIB=ON \
     -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
     -DLLD_DIR=/usr/lib/llvm-18/lib/cmake/lld \
     "-DCMAKE_CXX_FLAGS=-Wno-#warnings"
@@ -36,4 +37,10 @@ python3 "$SRC/tools/audit_bb_pe32.py" --self-test
 python3 "$SRC/tools/audit_bb_data.py" --self-test
 python3 "$SRC/tools/symbolize_perf.py" --self-test
 
-echo "== ALL OPENBROS HOST + M1-M7 GATES PASSED =="
+if command -v node >/dev/null 2>&1; then
+    python3 "$SRC/tools/check_page_scripts.py"
+else
+    echo "SKIPPED: check_page_scripts.py needs Node.js"
+fi
+
+echo "== ALL OPENBROS HOST + M1-M7 GATES PASSED (the Android app is built and tested only by GitHub Actions) =="

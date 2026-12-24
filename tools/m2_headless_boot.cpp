@@ -35,6 +35,7 @@
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
 #include "obs/recomp/cpu_state.h"
+#include "obs/recomp/game_versions.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
@@ -515,12 +516,11 @@ int main(int argc, char** argv) {
         info.iat_end = info.iat_begin + lp.img.dirs[12].size;
         info.fast_nan = true;
         info.private_flags = private_flags();
-        if (lp.content_hash == 7527730520132145982ULL ||       // BattleBrothers.exe 1.5.1.8
-            lp.content_hash == 10080614720492504614ULL) {  // and 1.5.2.3
-            // The Squirrel script engine. Only one thread at a time runs scripts: a worker does while a save
+        if (obs::recomp::known_game(lp.content_hash)) {
+            // The Squirrel script engine, from the values that it counts the users of. Only one thread at a time runs scripts: a worker does while a save
             // loads, and the main thread waits for it (0x51eab0) on a flag. The flag and the locks are read and
             // written by code outside this range, which keeps x86's order and so hands over all of the engine's memory.
-            info.single_thread.emplace_back(0x005857D0U, 0x005AC440U);
+            info.single_thread.emplace_back(lp.content_hash == obs::recomp::kGame1523 ? 0x005845B0U : 0x005857D0U, 0x005AC440U);
         }
 
         obs::recomp::Discoverer32 disc(view);
@@ -566,6 +566,11 @@ int main(int argc, char** argv) {
                 for (const std::uint32_t va : slice) {
                     const auto fn = disc.discover(va, lp.entries);
                     (void)tr.lift(fn);
+                }
+                // Each of them stops the game when it is reached, so whoever prepares it should know.
+                for (const auto& [what, times] : tr.report().unsupported) {
+                    std::fprintf(stderr, "WARN: %s part %zu: %zu instruction(s) not translated: %s\n", lp.tag.c_str(),
+                                 bi, times, what.c_str());
                 }
                 std::vector<char> obj;
                 if (!tr.emit_object(opt_level, obj, nullptr, &err)) {

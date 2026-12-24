@@ -1,5 +1,6 @@
 package org.openbros.android.launcher.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -44,6 +45,19 @@ data class GameMenuArt(
         // The four pictures the game picks from for its main menu.
         private val BACKGROUNDS = listOf("08", "09", "10", "11").map { "gfx/ui/screens/loading_screen_$it.jpg" }
 
+        private const val LONGEST_SIDE = 2560
+
+        /** A mod may bring a picture that would not fit into the app's memory at its full size. */
+        private fun decodeForScreen(bytes: ByteArray): Bitmap? {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            var smaller = 1
+            while (maxOf(options.outWidth, options.outHeight) / smaller > LONGEST_SIDE) smaller *= 2
+            options.inJustDecodeBounds = false
+            options.inSampleSize = smaller
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }
+
         /** Slow (opens archives, decodes pictures): call it off the main thread. Never throws. */
         fun load(installDir: File, mods: List<BBModEntry>, fontCacheDir: File, seed: Int): GameMenuArt {
             val dataDir = File(installDir, "data")
@@ -51,28 +65,31 @@ data class GameMenuArt(
             val archives = (mods.filter { it.enabled }.map { it.fileName }.reversed() + "data_001.dat")
                 .map { File(dataDir, it) }
                 .filter { it.isFile }
-                .mapNotNull { runCatching { ZipFile(it) }.getOrNull() }
+                .mapNotNull { file -> runCatching { file to ZipFile(file) }.getOrNull() }
             try {
-                fun <T> read(path: String, decode: (InputStream) -> T?): T? = archives.firstNotNullOfOrNull { zip ->
+                fun <T> read(path: String, decode: (File, InputStream) -> T?): T? = archives.firstNotNullOfOrNull { (file, zip) ->
                     runCatching {
-                        zip.getEntry(path)?.let { entry -> zip.getInputStream(entry).use { decode(it) } }
+                        zip.getEntry(path)?.let { entry -> zip.getInputStream(entry).use { decode(file, it) } }
                     }.getOrNull()
                 }
 
                 fun picture(path: String): ImageBitmap? =
-                    read(path) { BitmapFactory.decodeStream(it) }?.asImageBitmap()
+                    read(path) { _, input -> decodeForScreen(input.readBytes()) }?.asImageBitmap()
 
                 fun font(path: String): FontFamily? {
-                    val file = File(fontCacheDir, path.substringAfterLast('/'))
-                    return runCatching {
+                    val name = path.substringAfterLast('/')
+                    return read(path) { archive, input ->
+                        // Another mod, or a new version of it, may bring another font of the same name.
+                        val from = "${archive.name}:${archive.length()}:${archive.lastModified()}".hashCode()
+                        val file = File(fontCacheDir, "${Integer.toHexString(from)}_$name")
                         if (!file.isFile || file.length() == 0L) {
                             fontCacheDir.mkdirs()
-                            val part = File(fontCacheDir, file.name + ".part")
-                            read(path) { input -> part.outputStream().use { input.copyTo(it) } } ?: return null
-                            if (!part.renameTo(file)) return null
+                            val part = File(fontCacheDir, "$name.part")
+                            part.outputStream().use { input.copyTo(it) }
+                            if (!part.renameTo(file)) return@read null
                         }
                         FontFamily(Typeface.createFromFile(file))
-                    }.getOrNull()
+                    }
                 }
 
                 return GameMenuArt(
@@ -89,7 +106,7 @@ data class GameMenuArt(
                     textFont = font("gfx/fonts/free_universal/FreeUniversal-Regular-edited.ttf") ?: FontFamily.Default
                 )
             } finally {
-                archives.forEach { runCatching { it.close() } }
+                archives.forEach { (_, zip) -> runCatching { zip.close() } }
             }
         }
     }

@@ -932,6 +932,8 @@ struct Pe32Translator::Impl {
                                                 llvm::ConstantInt::get(i32, batch_index),
                                                 llvm::ConstantInt::get(i32, batch_count)}),
             "obs_batch_info");
+        new llvm::GlobalVariable(*mod, i32, true, llvm::GlobalValue::ExternalLinkage,
+                                 llvm::ConstantInt::get(i32, kTranslatorVersion), "obs_translator_version");
     }
 };
 

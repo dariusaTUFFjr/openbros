@@ -22,7 +22,7 @@ internal object ControllerPage {
     // the controller does here. It knows the page only by what can be clicked, so the windows of mods work too.
     var GRAB = '.ui-control.item, .paperdoll-item, .is-brother-slot, [draggable]';
     var on = false, style = 'xbox', mode = '', sent = '', bar = false;
-    var focus = null, last = null, carried = null, ring = null, help = null, shown = '', timer = 0;
+    var focus = null, last = null, carried = null, carriedItem = null, ring = null, help = null, shown = '', timer = 0;
 
     function box(e) { return e.getBoundingClientRect(); }
     function middle(b) { return { x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2 }; }
@@ -47,10 +47,15 @@ internal object ControllerPage {
         return shows('.world-screen') ? 'world' : 'menu';
     }
 
-    function clickable(e) {
-        if (/^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(e.tagName) || e.classList.contains('skill')) return true;
-        var events = window.jQuery && window.jQuery._data(e, 'events');
-        return !!events && !!(events.click || events.mousedown);
+    // Also what an element around it handles the clicks of.
+    function addDelegated(root, able) {
+        var events = window.jQuery && window.jQuery._data(root, 'events');
+        if (events) ['click', 'mousedown'].forEach(function (type) {
+            var list = events[type];
+            if (list) list.slice(0, list.delegateCount).forEach(function (h) {
+                window.jQuery(root).find(h.selector).each(function () { able.set(this, null); });
+            });
+        });
     }
     // What could take the frame, with its box. One look serves everything that is asked until something may
     // have changed. Whether it can be seen is found out only for those that matter: that takes much longer.
@@ -58,12 +63,15 @@ internal object ControllerPage {
     function choices() {
         if (looked) return looked;
         var able = new Map(), all = document.body.getElementsByTagName('*');
+        addDelegated(document, able);
+        addDelegated(document.body, able);
         for (var i = 0; i < all.length; i++) {
             var e = all[i];
-            if (clickable(e) || carried && e.matches(GRAB)) able.set(e, null);
+            addDelegated(e, able);
+            if (window.__obsClickable(e) || carried && e.matches(GRAB)) able.set(e, null);
         }
         looked = [];
-        looked.list = focus && focus.closest('.aciSb_cnt');
+        looked.list = focus && (focus.closest('.aciSb_cnt') || window.__obsScroller(focus));
         looked.able = able;
         able.forEach(function (_, e) {
             var b = box(e);
@@ -101,7 +109,7 @@ internal object ControllerPage {
         focus = e;
         looked = null;
         if (!e) return;
-        var list = e.closest('.aciScrollBar'), content = list && list.querySelector('.aciSb_cnt');
+        var list = listOf(e), content = contentOf(list);
         if (content && content.contains(e)) {
             var l = box(content), b = box(e), over = b.top < l.top ? b.top - l.top - 6 : b.bottom > l.bottom ? b.bottom - l.bottom + 6 : 0;
             if (over) scroll(list, over);
@@ -111,12 +119,16 @@ internal object ControllerPage {
         window.OpenBrosNative.padFocus(last.x / innerWidth, last.y / innerHeight);
         draw(true);
     }
+    // A list of the game, or one that the browser itself scrolls.
+    function listOf(e) { return e.closest('.aciScrollBar') || window.__obsScroller(e); }
+    function contentOf(list) { return list && (list.classList.contains('aciScrollBar') ? list.querySelector('.aciSb_cnt') : list); }
     function scroll(list, by) {
-        var content = list.querySelector('.aciSb_cnt');
+        var content = contentOf(list);
         if (!content || !window.jQuery) return;
         // At the page's scale: the content may be drawn larger than it is laid out.
         var scale = box(content).height / content.offsetHeight || 1;
-        window.jQuery(list).trigger('scroll', { top: Math.max(0, content.scrollTop + by / scale) });
+        if (content === list) list.scrollTop += by / scale;
+        else window.jQuery(list).trigger('scroll', { top: Math.max(0, content.scrollTop + by / scale) });
     }
     function usable(e) {
         if (!e || !e.isConnected || !seen(e)) return false;
@@ -166,7 +178,7 @@ internal object ControllerPage {
             return gap + 0.2 * ahead + 2.5 * beside + 0.25 * off;
         }, true);
         if (best) { put(best.e); window.OpenBrosNative.padTick(1); return; }
-        var list = focus.closest('.aciScrollBar');
+        var list = listOf(focus);
         if (list && dy) scroll(list, dy * box(list).height * 0.5);
     }
     function slide(dir) {
@@ -201,6 +213,7 @@ internal object ControllerPage {
         if (!usable(e)) return;
         var p = middle(box(e));
         carried = p;
+        carriedItem = e;
         pointer('move', p);
         pointer('down', p);
         pointer('move', { x: p.x + 9, y: p.y + 9 });
@@ -339,6 +352,10 @@ internal object ControllerPage {
         if (!on) return;
         looked = null;
         var now = findMode();
+        if (carried && (now !== mode || !carriedItem.isConnected || !carriedItem.offsetWidth)) { // its window is gone
+            pointer('up', carried);
+            carried = null;
+        }
         if (now !== mode) {
             if (now === 'menu' || mode === 'menu') { focus = null; last = null; }
             mode = now;
@@ -388,7 +405,7 @@ internal object ControllerPage {
         else if (what === 'tab') tab(a);
         else if (what === 'main') { var m = mainButton(); if (m) press(m, 0); }
         else if (what === 'page' || what === 'scroll') {
-            var at = focus && focus.closest('.aciScrollBar') || [].filter.call(document.querySelectorAll('.aciScrollBar'), seen)[0];
+            var at = focus && listOf(focus) || [].filter.call(document.querySelectorAll('.aciScrollBar'), seen)[0];
             if (at) scroll(at, what === 'page' ? a * box(at).height * 0.8 : a);
         }
     };

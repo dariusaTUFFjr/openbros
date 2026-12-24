@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -33,6 +34,8 @@ class CoherentWebViewBridge(
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
     private val onTextFocus: (focused: Boolean, fieldY: Float) -> Unit,
     private val onReady: () -> Unit,
+    /** Android ended the page's process, or it crashed. The page cannot come back. */
+    private val onPageLost: () -> Unit,
 ) {
     /** Layout width of the page in CSS pixels: the width the game renders at. */
     @Volatile
@@ -80,6 +83,7 @@ class CoherentWebViewBridge(
         settings.setSupportZoom(false)
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
+        settings.textZoom = 100 // the phone's font size would break the game's layout
 
         webView.addJavascriptInterface(JsBridge(), "OpenBrosNative")
         webView.webViewClient = object : WebViewClient() {
@@ -89,7 +93,13 @@ class CoherentWebViewBridge(
             ): WebResourceResponse? {
                 val uri = request.url ?: return null
                 val virtualPath = extractCouiVirtualPath(uri) ?: return null
-                val bytes = assetLoader(virtualPath)
+                // An exception here would end the whole game: a damaged mod is only a missing picture.
+                val bytes = try {
+                    assetLoader(virtualPath)
+                } catch (t: Throwable) {
+                    Log.e("OpenBros", "Could not read the page file $virtualPath", t)
+                    null
+                }
                 if (bytes == null) Log.w("OpenBros", "No such page file: $virtualPath")
                 if (bytes == null) return WebResourceResponse(
                     "text/plain",
@@ -111,6 +121,17 @@ class CoherentWebViewBridge(
                     ),
                     ByteArrayInputStream(body),
                 )
+            }
+
+            // A link in a mod's text would replace the game's menus by a web page.
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                extractCouiVirtualPath(request.url) == null
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                Log.e("OpenBros", "The page's process is gone, crashed: ${detail.didCrash()}")
+                pageReady = false
+                onPageLost()
+                return true // else Android ends the app
             }
         }
     }
@@ -462,9 +483,11 @@ class CoherentWebViewBridge(
         var W = innerWidth, H = innerHeight, found = [];
         (function walk(e, depth) {
             for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
-                if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE') continue;
-                var b = c.getBoundingClientRect(), s;
-                if (b.width >= W * 0.25 && b.height >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
+                if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE' || c.classList.contains('aciSb_cnt')) continue;
+                // One that was made smaller here still counts with its own size, or it would jump back and forth.
+                var b = c.getBoundingClientRect(), s, own = changes.has(c);
+                var wide = own ? c.offsetWidth : b.width, high = own ? c.offsetHeight : b.height;
+                if (wide >= W * (high > H ? 0.15 : 0.25) && high >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
                     s = getComputedStyle(c);
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
                     var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
@@ -479,9 +502,9 @@ class CoherentWebViewBridge(
 
     // Larger than the page, partly outside it, or a little beside its middle.
     function place(w, r) {
-        if (getComputedStyle(w).transform !== 'none' || w.closest('.character-screen')) return;
+        if (w.closest('.character-screen')) return;
         var W = innerWidth, H = innerHeight, b = w.getBoundingClientRect(), rim = 0.7 * r;
-        if (b.height < H * 0.4) return; // a small box may well belong at the side
+        if (b.height < H * 0.4 && b.width <= W) return; // a small box may well belong at the side
         var midX = b.left + b.width / 2, midY = b.top + b.height / 2;
         if (midX < 0 || midX > W || midY < 0 || midY > H) return; // most of it is outside: put away there
         var k = Math.min(1, (W - 2 * rim) / b.width, (H - 2 * rim) / b.height);
@@ -498,8 +521,12 @@ class CoherentWebViewBridge(
         }
         var x = shift(b.left, b.width, W), y = shift(b.top, b.height, H);
         if (k === 1 && !x && !y) return;
-        change(w, w, 'transform-origin', '50% 50%');
-        change(w, w, 'transform', 'translate(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px) scale(' + k.toFixed(4) + ')');
+        // Not `transform`, which many windows use themselves, around a point of their own: so the shift is measured.
+        if (k !== 1) change(w, w, 'scale', k.toFixed(4));
+        var now = w.getBoundingClientRect();
+        x += midX - (now.left + now.width / 2);
+        y += midY - (now.top + now.height / 2);
+        change(w, w, 'translate', x.toFixed(1) + 'px ' + y.toFixed(1) + 'px');
     }
 
     // The game's lists scroll up and down. A row that is slightly too wide gave them a second bar.
@@ -559,13 +586,20 @@ class CoherentWebViewBridge(
         });
     }
 
+    // Changes with what the window shows. A tab that opens changes only the heights.
+    function contentOf(w) {
+        var all = w.getElementsByTagName('*'), heights = 0;
+        for (var i = 0; i < all.length && i < 3000; ++i) heights += all[i].scrollHeight;
+        return all.length + ':' + heights + ':' + w.textContent;
+    }
+
     function pass() {
         timer = 0;
         if (!document.body) return;
         var started = performance.now(), r = rem(), again = false;
         var found = windows();
         changes.forEach(function (list, w) {
-            if (!w.isConnected) changes.delete(w);
+            if (!w.isConnected) { undo(w); seen.delete(w); } // the page may show it again
             else if (found.indexOf(w) < 0) {
                 var b = w.getBoundingClientRect(); // it has become a small box, or fills the page now
                 if (b.width && +getComputedStyle(w).opacity >= 0.95) { undo(w); seen.delete(w); }
@@ -573,22 +607,26 @@ class CoherentWebViewBridge(
         });
         found.forEach(function (w) {
             var b = w.getBoundingClientRect(), at = [b.left, b.top, b.width, b.height], old = seen.get(w);
-            var size = w.getElementsByTagName('*').length + ':' + w.textContent;
             if (!old || !old.at.every(function (v, i) { return near(v, at[i]); })) { // still moving
                 seen.set(w, { at: at, size: '' });
                 again = true;
                 return;
             }
-            if (old.size === size) return;
-            old.size = size;
+            if (old.size === contentOf(w)) return;
+            // The page may animate every change of its windows. Then this would measure one that is on its way.
+            var animated = w.style.getPropertyValue('transition'), priority = w.style.getPropertyPriority('transition');
+            w.style.setProperty('transition', 'none', 'important');
             undo(w);
             place(w, r);
             lists(w);
             texts(w, r);
             b = w.getBoundingClientRect();
             old.at = [b.left, b.top, b.width, b.height];
+            old.size = contentOf(w);
+            w.style.removeProperty('transition');
+            if (animated) w.style.setProperty('transition', animated, priority);
         });
-        pause = Math.max(120, 40 * (performance.now() - started)); // the map changes something all the time
+        pause = Math.min(1000, Math.max(120, 40 * (performance.now() - started))); // the map changes something all the time
         if (again) plan(60);
     }
 
@@ -598,6 +636,10 @@ class CoherentWebViewBridge(
 
     new MutationObserver(function () { plan(pause); }).observe(document.documentElement,
         { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+    // What the page does not change itself: an animation has ended, a picture has got its size.
+    ['transitionend', 'animationend', 'load'].forEach(function (type) {
+        document.addEventListener(type, function () { plan(pause); }, true);
+    });
     addEventListener('resize', function () { seen = new WeakMap(); plan(120); });
 })();
 """
@@ -765,12 +807,30 @@ class CoherentWebViewBridge(
                     return isUi;
                 };
 
+                // Pages may handle clicks in an element around the button, for all that a selector finds in it.
+                function clickedFromOutside(el) {
+                    if (!window.jQuery) return false;
+                    for (var p = el.parentNode; p; p = p.parentNode) {
+                        var events = window.jQuery._data(p, 'events');
+                        if (events && ['click', 'mousedown'].some(function(type) {
+                            var list = events[type];
+                            return !!list && list.slice(0, list.delegateCount).some(function(h) {
+                                return window.jQuery(h.selector, p).is(el);
+                            });
+                        })) return true;
+                    }
+                    return false;
+                }
+                window.__obsClickable = function(el) {
+                    if (/^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.classList.contains('skill') || el.onclick) return true;
+                    var events = window.jQuery && window.jQuery._data(el, 'events');
+                    return !!events && !!(events.click && events.click.length > events.click.delegateCount ||
+                        events.mousedown && events.mousedown.length > events.mousedown.delegateCount);
+                };
                 // The button that this element belongs to: what has a click handler, but no whole screen.
                 function buttonOf(el) {
                     for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
-                        var events = window.jQuery && window.jQuery._data(el, 'events');
-                        if (!/^(BUTTON|INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && !el.classList.contains('skill') &&
-                            !(events && (events.click || events.mousedown))) continue;
+                        if (!window.__obsClickable(el) && !clickedFromOutside(el)) continue;
                         var box = el.getBoundingClientRect();
                         return box.width * box.height < window.innerWidth * window.innerHeight / 8 ? el : null;
                     }
@@ -849,16 +909,30 @@ class CoherentWebViewBridge(
                     slider.value = low + part * (high - low); // rounded to the slider's step
                     if (slider.value !== before) slider.dispatchEvent(new Event('input', { bubbles: true }));
                 }
+                function takeSlideBack() {
+                    if (slider && slider.value !== sliderValue) {
+                        slider.value = sliderValue;
+                        slider.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    slider = null;
+                }
                 function endSlide() {
                     if (slider && slider.value !== sliderValue) slider.dispatchEvent(new Event('change', { bubbles: true }));
                     slider = null;
                 }
                 function release(el, x, y, button, click) {
                     pressed = false;
-                    fireMouse(el || pressTarget, 'mouseup', x, y, button);
+                    if (!el || !el.isConnected) el = document.elementFromPoint(x, y) || pressTarget; // the page took it away
+                    fireMouse(el, 'mouseup', x, y, button);
                     if (click && pressTarget && pressTarget.isConnected) {
                         if (button === 2) fireMouse(pressTarget, 'contextmenu', x, y, 2);
-                        else pressTarget.click();
+                        else {
+                            pressTarget.click();
+                            // The browser opens a list only for its own events.
+                            if (pressTarget.tagName === 'SELECT' && pressTarget.showPicker) {
+                                try { pressTarget.showPicker(); } catch (e) { console.warn(String(e)); }
+                            }
+                        }
                     }
                     pressTarget = null;
                 }
@@ -878,6 +952,8 @@ class CoherentWebViewBridge(
                 // `preventDefault` stops the browser from sending its own second set of mouse events.
                 var timer = null, held = false, moved = false, active = false, button = 0;
                 var startX = 0, startY = 0, startTime = 0, scroller = null, scrollTop = 0, lit = null;
+                var touchedList = null, touchedItem = null;
+                var finger = 0, lastX = 0, lastY = 0; // another finger must not take over from the first
                 var DRAGGABLE = '[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h';
 
                 function light(el) {
@@ -921,14 +997,42 @@ class CoherentWebViewBridge(
                     var f = finish;
                     finish = null;
                     if (f) f();
+                    freeDrag();
                 }
-                document.addEventListener('touchend', function(e) {
+                // jQuery takes the drag code's handlers off an item that the page removes. The code then waits for the
+                // end of that touch forever, and nothing else could be dragged.
+                function freeDrag() {
+                    var drag = window.jQuery && window.jQuery.event.special.drag;
+                    if (!drag || !drag.touched || drag.touched.isConnected) return;
+                    drag.touched = false;
+                    window.jQuery('.is-proxy').remove();
+                }
+                // A list that the browser itself scrolls, around this element.
+                window.__obsScroller = function(el) {
+                    for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+                        if (el.scrollHeight > el.clientHeight + 2 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) return el;
+                    }
+                    return null;
+                };
+                function fingerIn(list) {
+                    return [].filter.call(list, function(t) { return t.identifier === finger; })[0];
+                }
+
+                function touchEnded(e) {
                     e.preventDefault();
                     if (e.touches.length !== 0 || !e.isTrusted) return;
-                    var t = e.changedTouches[0], click = !held && (!moved || stillOn(t.clientX, t.clientY));
-                    finish = function() { end(t.clientX, t.clientY, click); };
+                    var t = fingerIn(e.changedTouches), x = t ? t.clientX : lastX, y = t ? t.clientY : lastY;
+                    var click = !!t && !held && (!moved || stillOn(x, y));
+                    finish = function() { end(x, y, click); };
                     setTimeout(finishTouch, 0);
-                }, { passive: false, capture: true });
+                }
+                document.addEventListener('touchend', touchEnded, { passive: false, capture: true });
+                // All events of a touch go to the element where it began. If the page removes that one, as when it
+                // draws a list anew, they do not reach the document any more.
+                function fromRemoved(e) {
+                    if (this.isConnected || !e.isTrusted) return;
+                    ({ touchmove: touchMoved, touchend: touchEnded, touchcancel: touchCancelled })[e.type](e);
+                }
 
                 document.addEventListener('touchstart', function(e) {
                     finishTouch();
@@ -944,10 +1048,14 @@ class CoherentWebViewBridge(
                     }
                     if (e.touches.length !== 1) return;
                     active = true; held = false; moved = false;
-                    startX = x; startY = y; startTime = Date.now();
+                    startX = lastX = x; startY = lastY = y; startTime = Date.now();
+                    finger = t.identifier;
+                    ['touchmove', 'touchend', 'touchcancel'].forEach(function(type) {
+                        e.target.addEventListener(type, fromRemoved, { passive: false }); // once, however often it is added
+                    });
                     button = 0;
                     var target = document.elementFromPoint(x, y);
-                    if (!buttonOf(target)) target = buttonNear(x, y, 10) || target;
+                    if (!buttonOf(target) && !(target && getComputedStyle(target).cursor === 'pointer')) target = buttonNear(x, y, 10) || target;
                     pressTarget = target;
                     waitingPress = function() {
                         hover(target, x, y);
@@ -961,7 +1069,12 @@ class CoherentWebViewBridge(
                         light(buttonOf(target));
                         if (lit) window.OpenBrosNative.feedback(false);
                     };
-                    if (target && target.closest('.aciScrollBar') && !target.closest(DRAGGABLE)) {
+                    // Found now, because the page may draw the list anew under the finger. It is one of the game's lists or
+                    // one that the browser scrolls.
+                    touchedItem = target && target.closest(DRAGGABLE);
+                    touchedList = target && !target.closest('.aciSb_bar_v, .aciSb_bar_h') &&
+                        (target.closest('.aciScrollBar') || window.__obsScroller(target));
+                    if (touchedList && !touchedItem) {
                         pressTimer = setTimeout(pressNow, 100);
                     } else pressNow();
                     timer = setTimeout(function() {
@@ -974,22 +1087,26 @@ class CoherentWebViewBridge(
                 // On the way down, before the game's own drag code: that picks an item up at the first pixel. Here it
                 // only sees a finger that really moves, and none that scrolls. In a list a swipe up or down that
                 // starts on an item scrolls too; the item is picked up sideways, or after holding it a moment.
-                document.addEventListener('touchmove', function(e) {
+                function touchMoved(e) {
                     e.preventDefault();
                     if (!active || e.touches.length !== 1 || !e.isTrusted) return;
-                    var t = e.touches[0], x = t.clientX, y = t.clientY;
+                    var t = fingerIn(e.touches);
+                    if (!t) { e.stopImmediatePropagation(); return; }
+                    var x = lastX = t.clientX, y = lastY = t.clientY;
                     if (!moved && Math.hypot(x - startX, y - startY) > 8 * window.__obsDp) {
                         moved = true;
                         if (!stillOn(x, y)) clearTimeout(timer);
-                        var list = pressTarget && pressTarget.closest('.aciScrollBar'); // every list of the game
-                        if (list && !pressTarget.closest('.aciSb_bar_v, .aciSb_bar_h') &&
+                        var list = touchedList;
+                        if (list &&
                             Math.abs(y - startY) > Math.abs(x - startX)) {
-                            var content = list.querySelector('.aciSb_cnt'), item = pressTarget.closest(DRAGGABLE);
+                            var content = list.classList.contains('aciScrollBar') ? list.querySelector('.aciSb_cnt') : list, item = touchedItem;
                             if (content && (!item || (Date.now() - startTime < 250 &&
                                 content.scrollHeight > content.clientHeight + 2))) {
-                                scroller = list;
+                                scroller = { list: list, content: content,
+                                    scale: content.getBoundingClientRect().height / content.offsetHeight || 1 };
                                 scrollTop = content.scrollTop;
                                 cancelPress();
+                                takeSlideBack();
                                 clearTimeout(timer);
                                 if (pressed) release(pressTarget, x, y, button, false);
                                 hover(null, x, y);
@@ -1000,7 +1117,9 @@ class CoherentWebViewBridge(
                     }
                     if (scroller) {
                         e.stopImmediatePropagation();
-                        window.jQuery(scroller).trigger('scroll', { top: Math.max(0, scrollTop + startY - y) });
+                        var top = Math.max(0, scrollTop + (startY - y) / scroller.scale);
+                        if (scroller.list === scroller.content) scroller.list.scrollTop = top;
+                        else window.jQuery(scroller.list).trigger('scroll', { top: top });
                         return;
                     }
                     if (!moved) e.stopImmediatePropagation();
@@ -1011,11 +1130,14 @@ class CoherentWebViewBridge(
                     light(on && !held && pressTarget ? buttonOf(pressTarget) : null);
                     hover(el, x, y);
                     fireMouse(el || pressTarget, 'mousemove', x, y, button);
-                }, { passive: false, capture: true });
+                }
+                document.addEventListener('touchmove', touchMoved, { passive: false, capture: true });
 
                 // Android takes a touch away for a gesture, a call or a touch elsewhere. The game's drag code
                 // knows only `touchend`: without one the item stays in the air and nothing can be dragged again.
-                document.addEventListener('touchcancel', function(e) {
+                function touchCancelled(e) {
+                    if (!e.isTrusted) return;
+                    takeSlideBack();
                     end(startX, startY, false);
                     var t = e.changedTouches[0], x = startX, y = startY;
                     function send(type) {
@@ -1027,8 +1149,9 @@ class CoherentWebViewBridge(
                     }
                     if (!t) return;
                     send('touchmove'); // back to where it came from
-                    setTimeout(function() { send('touchend'); }, 50); // the page looks for drop targets every 20 ms
-                });
+                    setTimeout(function() { send('touchend'); freeDrag(); }, 50); // the page looks for drop targets every 20 ms
+                }
+                document.addEventListener('touchcancel', touchCancelled);
             })();
         """
     }

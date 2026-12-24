@@ -14,7 +14,6 @@ param(
     [string]$CacheDir = "",
     [string]$OutZip = "",
     [string]$PgoProfile = "",
-    [string]$TranslatorFingerprint = "openbros-llvm18-arm64-v1",
     [switch]$RunWslCrossCompile,
     # The m2_headless_boot program inside WSL (built with -DOPENBROS_ENABLE_LLVM=ON).
     [string]$WslTranslator = "/root/openbros/build-recomp/m2_headless_boot",
@@ -27,6 +26,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Only for people who look into the zip: the translated files carry their own version.
+$runtimeHeader = Join-Path $PSScriptRoot "..\engine\include\obs\recomp\runtime.h"
+$translatorVersion = if ((Get-Content -LiteralPath $runtimeHeader -Raw) -match 'kCurrentTranslator = (\d+)U') { $Matches[1] } else { "unknown" }
 
 $win32Dir = Join-Path $GameDir "win32"
 $requiredBins = @("BattleBrothers.exe", "msvcp140.dll", "vcruntime140.dll")
@@ -83,15 +86,15 @@ try {
             $CacheDir = Join-Path $staging "wsl_arm64_out"
         }
         New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
-        $wslGameDir = (& wsl -e wslpath -a $GameDir).Trim()
-        $wslCacheDir = (& wsl -e wslpath -a $CacheDir).Trim()
+        $wslGameDir = (& wsl -u root -e wslpath -a $GameDir).Trim()
+        $wslCacheDir = (& wsl -u root -e wslpath -a $CacheDir).Trim()
         if ($Jobs -eq 0) {
-            $cores = [int]((& wsl -e nproc) | Select-Object -First 1)
-            $freeMb = [int]((& wsl -e awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo) | Select-Object -First 1)
+            $cores = [int]((& wsl -u root -e nproc) | Select-Object -First 1)
+            $freeMb = [int]((& wsl -u root -e awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo) | Select-Object -First 1)
             $Jobs = [Math]::Max(1, [Math]::Min($cores, [Math]::Floor($freeMb / 800)))
         }
         Write-Host "== Running WSL ARM64 cross-compiler (opt=O$OptLevel, $Jobs at a time) =="
-        & wsl -e $WslTranslator $wslGameDir --cache $wslCacheDir --opt $OptLevel --jobs $Jobs --target arm64
+        & wsl -u root -e $WslTranslator $wslGameDir --cache $wslCacheDir --opt $OptLevel --jobs $Jobs --target arm64
         if ($LASTEXITCODE -ne 0) {
             throw "WSL ARM64 cross-compilation failed (exit code $LASTEXITCODE)."
         }
@@ -125,7 +128,7 @@ try {
     $manifest = [ordered]@{
         format = 1
         created_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        translator_fingerprint = $TranslatorFingerprint
+        translator_fingerprint = "openbros-llvm18-arm64-v$translatorVersion"
         source_binaries = $sourceHashes
         files = $fileHashes
     }

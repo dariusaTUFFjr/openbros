@@ -30,6 +30,14 @@ elseif(UNIX AND NOT APPLE)
     endif()
 endif()
 
+option(OPENBROS_REQUIRE_GLES_ZLIB "Fail configuration without GLES and zlib, instead of testing less" OFF)
+if(OPENBROS_REQUIRE_GLES_ZLIB)
+    get_target_property(_obs_definitions obs_engine INTERFACE_COMPILE_DEFINITIONS)
+    if(NOT "OBS_HAS_GLES32=1" IN_LIST _obs_definitions OR NOT "OBS_HAS_ZLIB=1" IN_LIST _obs_definitions)
+        message(FATAL_ERROR "EGL, GLESv2 or zlib is missing: the tests that need them would be left out")
+    endif()
+endif()
+
 option(OPENBROS_BUILD_TESTS "Build the OpenBros C++20 unit test binaries" ON)
 option(OPENBROS_BUILD_HEADER_CHECKS "Compile every engine header standalone" OFF)
 option(OPENBROS_SANITIZE "Build tests with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
@@ -142,6 +150,14 @@ if(OPENBROS_BUILD_TESTS)
     )
     target_link_libraries(m8_android_runtime_test PRIVATE obs_engine ${CMAKE_DL_LIBS})
     obs_apply_strict_warnings(m8_android_runtime_test)
+    add_library(obs_fake_batch MODULE engine/tests/fake_batch.cpp)
+    target_include_directories(obs_fake_batch PRIVATE engine/include)
+    target_compile_features(obs_fake_batch PRIVATE cxx_std_20)
+    target_link_libraries(obs_fake_batch PRIVATE ${CMAKE_DL_LIBS})
+    obs_apply_strict_warnings(obs_fake_batch)
+    add_dependencies(m8_android_runtime_test obs_fake_batch)
+    target_compile_definitions(m8_android_runtime_test PRIVATE
+        "OPENBROS_FAKE_BATCH=\"$<TARGET_FILE:obs_fake_batch>\"")
     add_test(NAME m8_android_runtime_test COMMAND m8_android_runtime_test)
 endif()
 
@@ -234,6 +250,33 @@ if(OPENBROS_ENABLE_LLVM)
 
         find_program(OBS_CORPUS_CLANG NAMES clang-18 clang HINTS "${LLVM_TOOLS_BINARY_DIR}")
         find_program(OBS_CORPUS_LLD_LINK NAMES lld-link-18 lld-link HINTS "${LLVM_TOOLS_BINARY_DIR}")
+
+        # The same code on the processor and translated: needs one that runs 32-bit x86.
+        find_program(OBS_SNIPPET_LLD NAMES ld.lld-18 ld.lld HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        find_program(OBS_SNIPPET_OBJCOPY NAMES llvm-objcopy-18 llvm-objcopy HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        find_package(Python3 COMPONENTS Interpreter)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND NOT OPENBROS_SANITIZE
+           AND OBS_CORPUS_CLANG AND OBS_SNIPPET_LLD AND OBS_SNIPPET_OBJCOPY AND Python3_Interpreter_FOUND)
+            set(_snippets "${CMAKE_CURRENT_BINARY_DIR}/translator_snippets")
+            file(MAKE_DIRECTORY "${_snippets}")
+            set(_make_snippets "${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/translator/make_snippets.py")
+            add_custom_command(
+                OUTPUT "${_snippets}/snippets.txt"
+                COMMAND "${Python3_EXECUTABLE}" "${_make_snippets}" "${OBS_CORPUS_CLANG}" "${OBS_SNIPPET_LLD}"
+                        "${OBS_SNIPPET_OBJCOPY}" "${_snippets}"
+                DEPENDS "${_make_snippets}"
+                COMMENT "translator snippets" VERBATIM)
+            add_executable(translator_snippets_test engine/tests/translator/translator_snippets_test.cpp
+                           "${_snippets}/snippets.txt")
+            target_link_libraries(translator_snippets_test PRIVATE obs_recomp ${CMAKE_DL_LIBS})
+            obs_apply_strict_warnings(translator_snippets_test)
+            foreach(_mode game strict)
+                add_test(NAME translator_snippets_${_mode}
+                         COMMAND translator_snippets_test "${_snippets}" 20 ${_mode})
+            endforeach()
+        elseif(OPENBROS_REQUIRE_RECOMP_CORPUS AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND NOT OPENBROS_SANITIZE)
+            message(FATAL_ERROR "The translator snippets need clang-18, ld.lld-18, llvm-objcopy-18 and Python 3")
+        endif()
         if(OBS_CORPUS_CLANG AND OBS_CORPUS_LLD_LINK)
             set(_cdir "${CMAKE_CURRENT_BINARY_DIR}/recomp_corpus32")
             file(MAKE_DIRECTORY "${_cdir}")

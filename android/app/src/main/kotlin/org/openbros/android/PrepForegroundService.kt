@@ -13,8 +13,8 @@ import android.os.IBinder
 import android.os.PowerManager
 
 /**
- * Foreground service + partial wake lock keeping on-device LLVM 18 PE32 recompilation alive
- * when the launcher is backgrounded or the screen turns off (adapted from OpenWSE2 `R4ForegroundService`).
+ * Keeps an import of the game going while the launcher is in the background or the screen is off (adapted from
+ * OpenWSE2 `R4ForegroundService`).
  */
 class PrepForegroundService : Service() {
 
@@ -44,9 +44,14 @@ class PrepForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        inForeground = true
+        if (!wanted) { // the work was done before Android started this
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "openbros:llvm-prep").apply {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "openbros:import").apply {
                 setReferenceCounted(false)
                 acquire(WAKE_LOCK_LIMIT_MS)
             }
@@ -55,6 +60,7 @@ class PrepForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        inForeground = false
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -70,8 +76,13 @@ class PrepForegroundService : Service() {
 
         @Volatile var onStopRequested: (() -> Unit)? = null
 
+        // Main thread. Android ends an app that stops such a service before it has shown its notification.
+        private var wanted = false
+        private var inForeground = false
+
         fun start(context: Context, status: String) {
             ensureChannel(context)
+            wanted = true
             runCatching {
                 context.startForegroundService(
                     Intent(context, PrepForegroundService::class.java).putExtra(EXTRA_STATUS, status)
@@ -86,7 +97,8 @@ class PrepForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, PrepForegroundService::class.java))
+            wanted = false
+            if (inForeground) context.stopService(Intent(context, PrepForegroundService::class.java))
             context.getSystemService(NotificationManager::class.java).cancel(PROGRESS_ID)
         }
 
@@ -94,7 +106,7 @@ class PrepForegroundService : Service() {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_PROGRESS,
-                    "OpenBros binary preparation",
+                    "Game import",
                     NotificationManager.IMPORTANCE_LOW
                 )
             )
@@ -116,7 +128,7 @@ class PrepForegroundService : Service() {
             )
             return Notification.Builder(context, CHANNEL_PROGRESS)
                 .setSmallIcon(R.drawable.ic_shield)
-                .setContentTitle("OpenBros is preparing the game")
+                .setContentTitle("OpenBros is importing the game")
                 .setContentText(status)
                 .setContentIntent(openIntent)
                 .addAction(

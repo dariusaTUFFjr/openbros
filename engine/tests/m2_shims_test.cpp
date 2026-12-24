@@ -89,6 +89,14 @@ void test_heap_and_ucrt_and_seh() {
     CHECK(p2 != 0U && arena.read<std::uint32_t>(p2) == 0xCAFEBABEU);
     heap.free(p2);
 
+    // A large block gives its memory back and is clean when it is used again.
+    const auto large = heap.alloc(5U << 20U);
+    std::memset(arena.guest_ptr(large), 0x5A, 5U << 20U);
+    heap.free(large);
+    CHECK(heap.alloc(5U << 20U) == large);
+    const auto* const bytes = static_cast<const std::uint8_t*>(static_cast<const void*>(arena.guest_ptr(large)));
+    CHECK(std::all_of(bytes, bytes + (5U << 20U), [](std::uint8_t v) { return v == 0U; }));
+
     // A freed list node keeps its contents for a while, and is reused in the end.
     const auto node = heap.alloc(16U);
     arena.write<std::uint32_t>(node, 0x1234U);
@@ -378,6 +386,51 @@ void test_guest_threads_and_waits() {
         call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 0xFFFFFFFFU});
         CHECK(cpu.gpr[0] == 1U);
     }
+    // `SetEvent` and `ResetEvent` right after each other still free whoever waited.
+    CHECK(win32.bind(0x00604010U, "KERNEL32.dll", "ResetEvent"));
+    CHECK(win32.bind(0x00604014U, "KERNEL32.dll", "WaitForSingleObject"));
+    call_import(rt, cpu, 0x00604010U, {second});
+    for (const bool several : {false, true}) {
+        std::thread pulse([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            call_import(rt, other, 0x00604004U, {second});
+            call_import(rt, other, 0x00604010U, {second});
+        });
+        if (several) {
+            call_import(rt, cpu, 0x00604008U, {2U, handles, 0U, 5000U});
+        } else {
+            call_import(rt, cpu, 0x00604014U, {second, 5000U});
+        }
+        CHECK(cpu.gpr[0] == (several ? 1U : 0U));
+        pulse.join();
+    }
+
+    // A mutex: its owner may take it again, others wait until it gave it back as often.
+    CHECK(win32.bind(0x00604018U, "KERNEL32.dll", "CreateMutexA"));
+    CHECK(win32.bind(0x0060401CU, "KERNEL32.dll", "ReleaseMutex"));
+    call_import(rt, cpu, 0x00604018U, {0U, 1U, 0U});
+    const std::uint32_t mutex = cpu.gpr[0];
+    call_import(rt, cpu, 0x00604014U, {mutex, 0U});
+    CHECK(cpu.gpr[0] == 0U);
+    std::atomic<int> inside{0};
+    std::thread rival([&] {
+        call_import(rt, other, 0x00604014U, {mutex, 5U});
+        CHECK(other.gpr[0] == 0x102U);
+        call_import(rt, other, 0x0060401CU, {mutex});  // not its own
+        CHECK(other.gpr[0] == 0U);
+        call_import(rt, other, 0x00604014U, {mutex, 0xFFFFFFFFU});
+        CHECK(other.gpr[0] == 0U);
+        inside = 1;
+        call_import(rt, other, 0x0060401CU, {mutex});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    call_import(rt, cpu, 0x0060401CU, {mutex});
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(inside == 0);
+    call_import(rt, cpu, 0x0060401CU, {mutex});
+    rival.join();
+    CHECK(inside == 1);
+
     for (int i = 0; i < 5; ++i) call_import(rt, cpu, 0x0060400CU, {0U});  // the game's `while (busy) Sleep(0)`
 
     std::atomic<int> started{0};
@@ -485,6 +538,106 @@ void test_win32_fs_and_window_wgl() {
 
     call_import(rt, cpu, 0x00601018U, {0x00020001U});
     CHECK(wgl_reached);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// Both ways in which the game writes files keep the old save until the new one is complete.
+void test_saves_through_the_shims() {
+    const auto tmp = std::filesystem::temp_directory_path() / "openbros_m2_saves";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "docs", ec);
+    obs::recomp::GuestArena arena;
+    CHECK(arena.init());
+    obs::recomp::GuestHeap heap(arena);
+    obs::recomp::Runtime rt(arena);
+    obs::recomp::teb32::ProcessEnv32 proc(arena);
+    obs::recomp::teb32::ThreadEnv32 thread{};
+    CHECK(proc.create_thread(0x20000000U, 0x1FFF0000U, thread));
+    obs::recomp::shim::Win32Config cfg{};
+    cfg.install_host_dir = (tmp / "install").string();
+    cfg.user_docs_host_dir = (tmp / "docs").string();
+    auto win32 = std::make_unique<obs::recomp::shim::Win32Shim>(rt, heap, proc, cfg);
+    obs::recomp::shim::Ucrt32Shim ucrt(rt, heap);
+    ucrt.map_path = [&](const std::string& p) { return win32->map_win32_path(p); };
+    ucrt.save_writes = win32->save_writes;
+    int told = 0;
+    win32->save_writes->on_failed = [&](const std::string&) { ++told; };
+
+    enum : std::uint32_t { create = 0x00606000U, write = 0x00606004U, close = 0x00606008U, error = 0x0060600CU,
+                           fopen_s = 0x00606010U, fwrite = 0x00606014U, fclose = 0x00606018U, tol = 0x0060601CU,
+                           toul = 0x00606020U };
+    CHECK(win32->bind(create, "KERNEL32.dll", "CreateFileA") && win32->bind(write, "KERNEL32.dll", "WriteFile"));
+    CHECK(win32->bind(close, "KERNEL32.dll", "CloseHandle") && win32->bind(error, "KERNEL32.dll", "GetLastError"));
+    CHECK(ucrt.bind(fopen_s, "fopen_s") && ucrt.bind(fwrite, "fwrite") && ucrt.bind(fclose, "fclose"));
+    CHECK(ucrt.bind(tol, "strtol") && ucrt.bind(toul, "strtoul"));
+
+    obs::recomp::CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    cpu.teb = thread.teb_va;
+    cpu.gpr[4] = arena.alloc_region(0x10000U) + 0x8000U;
+    const auto call = [&](std::uint32_t slot, std::initializer_list<std::uint32_t> args) {
+        const std::uint32_t before = cpu.gpr[4];
+        call_import(rt, cpu, slot, args);
+        cpu.gpr[4] = before;
+        return cpu.gpr[0];
+    };
+    const auto name = heap.alloc_cstr("C:\\Users\\Player\\Documents\\a.sav");
+    const auto count = heap.alloc(4U, true);
+    const auto file = tmp / "docs" / "a.sav";
+    const auto text = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const auto begin = [&](const char* what) {
+        const std::uint32_t h = call(create, {name, 0x40000000U, 0U, 0U, 2U, 0x80U, 0U});  // CREATE_ALWAYS
+        CHECK(h != 0xFFFFFFFFU);
+        CHECK(call(write, {h, heap.alloc_cstr(what), static_cast<std::uint32_t>(std::strlen(what)), count, 0U}) == 1U);
+        return h;
+    };
+    CHECK(call(close, {begin("one")}) == 1U && text(file) == "one");
+    const std::uint32_t half = begin("tw");
+    CHECK(text(file) == "one" && call(close, {half}) == 1U && text(file) == "tw");
+    CHECK(text(file.string() + ".bak1") == "one");
+
+    // The C runtime's way.
+    const auto fp = heap.alloc(4U, true);
+    CHECK(call(fopen_s, {fp, name, heap.alloc_cstr("wb")}) == 0U);
+    CHECK(call(fwrite, {heap.alloc_cstr("three"), 1U, 5U, arena.read<std::uint32_t>(fp)}) == 5U && text(file) == "tw");
+    CHECK(call(fclose, {arena.read<std::uint32_t>(fp)}) == 0U && text(file) == "three");
+    CHECK(text(file.string() + ".bak1") == "tw" && text(file.string() + ".bak2") == "one");
+
+    // CREATE_NEW leaves a file alone, OPEN_EXISTING and TRUNCATE_EXISTING make none.
+    CHECK(call(create, {name, 0x40000000U, 0U, 0U, 1U, 0x80U, 0U}) == 0xFFFFFFFFU && call(error, {}) == 80U);
+    const auto none = heap.alloc_cstr("C:\\Users\\Player\\Documents\\none.sav");
+    for (const std::uint32_t how : {3U, 5U}) {
+        CHECK(call(create, {none, 0x40000000U, 0U, 0U, how, 0x80U, 0U}) == 0xFFFFFFFFU && call(error, {}) == 2U);
+    }
+    CHECK(!std::filesystem::exists(tmp / "docs" / "none.sav"));
+
+#ifndef _WIN32
+    // A full disk: the game is told, the player too, and the save before is still there.
+    std::filesystem::create_symlink("/dev/full", file.string() + ".obs_tmp");
+    const std::uint32_t full = call(create, {name, 0x40000000U, 0U, 0U, 2U, 0x80U, 0U});
+    const auto big = heap.alloc(100000U, true);
+    CHECK(call(write, {full, big, 100000U, count, 0U}) == 0U && call(error, {}) == 112U);
+    CHECK(call(close, {full}) == 0U && told == 1 && text(file) == "three");
+#endif
+
+    // `long` has 32 bits there.
+    CHECK(call(tol, {heap.alloc_cstr("99999999999"), 0U, 10U}) == 0x7FFFFFFFU);
+    CHECK(call(tol, {heap.alloc_cstr("-99999999999"), 0U, 10U}) == 0x80000000U);
+    CHECK(call(tol, {heap.alloc_cstr("-7x"), 0U, 10U}) == static_cast<std::uint32_t>(-7));
+    CHECK(call(toul, {heap.alloc_cstr("99999999999"), 0U, 10U}) == 0xFFFFFFFFU);
+    CHECK(call(toul, {heap.alloc_cstr("ffffffff"), 0U, 16U}) == 0xFFFFFFFFU);
+    CHECK(call(toul, {heap.alloc_cstr("-1"), 0U, 10U}) == 0xFFFFFFFFU);
+
+    // The game ends in the middle.
+    (void)begin("fo");
+    win32.reset();
+    CHECK(text(file) == "three" && !std::filesystem::exists(file.string() + ".obs_tmp"));
 
     std::filesystem::remove_all(tmp, ec);
 }
@@ -885,6 +1038,7 @@ int main() {
     test_offline_galaxy_stats();
     test_guest_threads_and_waits();
     test_win32_fs_and_window_wgl();
+    test_saves_through_the_shims();
     test_pe_tls_and_indirect_iat_stub();
     if (g_failures != 0) {
         std::fprintf(stderr, "m2_shims_test: %d failure(s)\n", g_failures);

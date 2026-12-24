@@ -1,5 +1,5 @@
 // M6 unit tests: CachingVfs + non-destructive ModHideList (including Win32Shim FindFirstFileA /
-// CreateFileA filtering), ModControlsDetector ZIP+MSU scanner, and SaveInspector Ironman backups.
+// CreateFileA filtering), ModControlsDetector ZIP+MSU scanner, and how saves are written.
 
 #include <cstdint>
 #include <cstdio>
@@ -13,7 +13,7 @@
 
 #include "obs/platform/caching_vfs.h"
 #include "obs/platform/mod_controls_detector.h"
-#include "obs/platform/save_inspector.h"
+#include "obs/platform/save_writes.h"
 #include "obs/platform/saved_resolution.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/coherent_coui_loader.h"
@@ -99,32 +99,6 @@ std::vector<std::uint8_t> make_stored_zip(const std::string& entry_name,
     put32(cd_off);
     put16(0U);
     return z;
-}
-
-std::vector<std::uint8_t> make_bb_save(const std::string& company,
-                                       std::uint32_t day,
-                                       bool ironman,
-                                       const std::string& scenario) {
-    std::vector<std::uint8_t> out;
-    auto put16 = [&](std::uint16_t v) {
-        out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
-        out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
-    };
-    auto put32 = [&](std::uint32_t v) {
-        out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
-        out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
-        out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
-        out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
-    };
-    put32(obs::platform::SaveInspector::kBBMagic);
-    put32(63U);
-    put16(static_cast<std::uint16_t>(company.size()));
-    out.insert(out.end(), company.begin(), company.end());
-    put32(day);
-    out.push_back(ironman ? 1U : 0U);
-    put16(static_cast<std::uint16_t>(scenario.size()));
-    out.insert(out.end(), scenario.begin(), scenario.end());
-    return out;
 }
 
 void test_caching_vfs_and_hide_list(const std::filesystem::path& tmp_root) {
@@ -294,56 +268,82 @@ void test_mod_controls_detector() {
     CHECK(json.find("\"open_perk_tree\"") != std::string::npos);
 }
 
-void test_save_inspector_and_ironman_backups(const std::filesystem::path& tmp_root) {
-    const auto save_path = tmp_root / "saves" / "lone_wolf_ironman.sav";
-    const auto s1 = make_bb_save("The Lone Wolves", 142U, true, "Lone Wolf");
-    const auto s2 = make_bb_save("The Lone Wolves", 143U, true, "Lone Wolf");
+std::string text_of(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
 
-    const auto h1 = obs::platform::SaveInspector::inspect_bytes(s1);
-    CHECK(h1.valid);
-    CHECK(h1.company_name == "The Lone Wolves");
-    CHECK(h1.day == 142U);
-    CHECK(h1.ironman);
-    CHECK(h1.scenario_name == "Lone Wolf");
-    CHECK(h1.to_json().find("\"ironman\":true") != std::string::npos);
+// A save takes the place of the old one only when it is complete, and the old one becomes a backup.
+void test_save_writes(const std::filesystem::path& tmp_root) {
+    const auto dir = tmp_root / "saves";
+    std::filesystem::create_directories(dir);
+    const auto save = dir / "Ironman.SAV";
+    const auto bak = [&](int i) { return text_of(obs::platform::SaveWrites::backup_path(save, i)); };
+    obs::platform::SaveWrites saves;
+    std::vector<std::string> lost;
+    saves.on_failed = [&](const std::string& name) { lost.push_back(name); };
+    const auto write = [&](const std::string& what, bool finished = true) {
+        std::FILE* const f = saves.open(save.string(), "wb");
+        CHECK(f != nullptr);
+        if (f == nullptr) return false;
+        CHECK(std::fwrite(what.data(), 1U, what.size(), f) == what.size());
+        CHECK(saves.busy());
+        return saves.close(f, finished);
+    };
 
-    // Write Day 142, then Day 143 -> Day 142 rolls into `.bak1`.
-    CHECK(obs::platform::SaveInspector::write_atomic_with_backup(save_path, s1));
-    CHECK(obs::platform::SaveInspector::write_atomic_with_backup(save_path, s2));
+    for (const char* const day : {"day 1", "day 2", "day 3", "day 4", "day 5"}) CHECK(write(day));
+    CHECK(!saves.busy());
+    CHECK(text_of(save) == "day 5" && bak(1) == "day 4" && bak(2) == "day 3" && bak(3) == "day 2");
 
-    const auto active = obs::platform::SaveInspector::inspect_file(save_path);
-    CHECK(active.valid && active.day == 143U);
+    // While it is written, the old one is untouched. A game that ends in the middle changes nothing.
+    std::FILE* const f = saves.open(save.string(), "wb");
+    CHECK(f != nullptr && std::fputs("day", f) >= 0 && std::fflush(f) == 0);
+    CHECK(text_of(save) == "day 5");
+    CHECK(saves.open(save.string(), "wb") == nullptr);  // nobody else meanwhile
+    CHECK(!saves.close(f, false));
+    CHECK(text_of(save) == "day 5" && bak(1) == "day 4" && lost.empty());
 
-    const auto bak1 = obs::platform::SaveInspector::backup_path(save_path, 1);
-    const auto bak1_info = obs::platform::SaveInspector::inspect_file(bak1);
-    CHECK(bak1_info.valid && bak1_info.day == 142U);
+    // The same after a write that did not go through, and the player hears of it.
+    std::FILE* const g = saves.open(save.string(), "wb");
+    CHECK(g != nullptr);
+    saves.failed(g);
+    CHECK(!saves.close(g));
+    CHECK(text_of(save) == "day 5" && bak(1) == "day 4" && lost == std::vector<std::string>{"Ironman.SAV"});
 
-    // Non-destructive delete moves Day 143 to `.bak1` and Day 142 to `.bak2`.
-    {
-        // The game overwrites a save in place: the version before must survive.
-        const auto live = save_path.parent_path() / "ironman.sav";
-        std::ofstream(live, std::ios::binary) << "day one";
-        CHECK(obs::platform::SaveInspector::backup_before_overwrite(live));
-        std::ofstream(live, std::ios::binary) << "day two";
-        CHECK(obs::platform::SaveInspector::backup_before_overwrite(live));
-        auto text = [](const std::filesystem::path& p) {
-            std::ifstream f(p, std::ios::binary);
-            return std::string(std::istreambuf_iterator<char>(f), {});
-        };
-        CHECK(text(live) == "day two");
-        CHECK(text(obs::platform::SaveInspector::backup_path(live, 1)) == "day two");
-        CHECK(text(obs::platform::SaveInspector::backup_path(live, 2)) == "day one");
-        CHECK(!obs::platform::SaveInspector::backup_before_overwrite(save_path.parent_path() / "log.html"));
-    }
-    CHECK(obs::platform::SaveInspector::delete_slot_keeping_backup(save_path));
-    CHECK(!std::filesystem::exists(save_path));
-    const auto bak2 = obs::platform::SaveInspector::backup_path(save_path, 2);
-    CHECK(obs::platform::SaveInspector::inspect_file(bak1).day == 143U);
-    CHECK(obs::platform::SaveInspector::inspect_file(bak2).day == 142U);
+    // Without room for another file: `/dev/full` takes the place of the disk.
+#ifndef _WIN32
+    std::filesystem::create_symlink("/dev/full", save.string() + obs::platform::SaveWrites::kUnfinished);
+    std::FILE* const h = saves.open(save.string(), "wb");
+    CHECK(h != nullptr && std::fputs("day 6", h) >= 0);
+    CHECK(h != nullptr && !saves.close(h));
+    CHECK(text_of(save) == "day 5" && lost.size() == 2U);
+#endif
 
-    // Restore crash backup Day 143 back to active slot cleanly.
-    CHECK(obs::platform::SaveInspector::restore_backup(bak1, save_path));
-    CHECK(obs::platform::SaveInspector::inspect_file(save_path).day == 143U);
+    // A gap in the backups is filled before anything older is given up.
+    std::filesystem::remove(obs::platform::SaveWrites::backup_path(save, 2));
+    CHECK(write("day 6"));
+    CHECK(text_of(save) == "day 6" && bak(1) == "day 5" && bak(2) == "day 4" && bak(3) == "day 2");
+
+    // Changing a part of a save works on a copy.
+    std::FILE* const p = saves.open(save.string(), "r+b");
+    CHECK(p != nullptr && std::fputs("DAY", p) >= 0 && text_of(save) == "day 6");
+    CHECK(p != nullptr && saves.close(p));
+    CHECK(text_of(save) == "DAY 6" && bak(1) == "day 6");
+    CHECK(saves.open((dir / "none.sav").string(), "r+b") == nullptr);
+
+    saves.keep_backups = false;
+    CHECK(write("day 7"));
+    CHECK(text_of(save) == "day 7" && bak(1) == "day 6");
+
+    // Other files are written as they are.
+    std::FILE* const log = saves.open((dir / "log.html").string(), "wb");
+    CHECK(log != nullptr && !saves.busy() && std::fputs("x", log) >= 0 && saves.close(log));
+    CHECK(text_of(dir / "log.html") == "x");
+
+    std::ofstream(dir / "killed.sav.obs_tmp") << "half";
+    obs::platform::SaveWrites::remove_unfinished(tmp_root);
+    CHECK(!std::filesystem::exists(dir / "killed.sav.obs_tmp") && text_of(save) == "day 7");
+    CHECK(obs::platform::SaveWrites::is_own_file("a.sav.bak2") && !obs::platform::SaveWrites::is_own_file("a.sav"));
 }
 
 }  // namespace
@@ -384,7 +384,7 @@ int main() {
     test_caching_vfs_and_hide_list(tmp);
     test_win32_shim_non_destructive_mod_hiding(tmp);
     test_mod_controls_detector();
-    test_save_inspector_and_ironman_backups(tmp);
+    test_save_writes(tmp);
     test_saved_resolution(tmp);
 
     std::filesystem::remove_all(tmp, ec);

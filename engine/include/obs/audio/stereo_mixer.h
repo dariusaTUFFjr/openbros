@@ -27,6 +27,10 @@ struct DecodedPcm {
     std::vector<std::int16_t> samples16;  // Used instead of `samples` for 16-bit sources: half the memory
     // Set while a background thread still fills this buffer: voices wait silently until it is true.
     std::shared_ptr<std::atomic<bool>> ready;
+    // Set when nobody will hear it any more: whoever fills it may stop.
+    std::shared_ptr<const std::atomic<bool>> cancelled;
+
+    [[nodiscard]] bool is_cancelled() const noexcept { return cancelled && cancelled->load(std::memory_order_relaxed); }
 
     [[nodiscard]] bool is_ready() const noexcept { return !ready || ready->load(std::memory_order_acquire); }
     [[nodiscard]] std::size_t frame_count() const noexcept {
@@ -116,8 +120,47 @@ struct DecodedPcm {
     if (fmt_tag == 3U && bits_per_sample == 32U) {
         const std::size_t count = pcm_bytes / 4U;
         out.samples.resize(count);
-        std::memcpy(out.samples.data(), pcm_ptr, count * 4U);
+        if (count != 0U) std::memcpy(out.samples.data(), pcm_ptr, count * 4U);
+        for (float& x : out.samples) {
+            if (!std::isfinite(x)) x = 0.0f;  // one would spoil everything that plays at the same time
+        }
         return true;
+    }
+    return false;
+}
+
+// What `decode_wav_pcm` will find in a file of `whole` bytes, from its first ones. False: these do not tell.
+[[nodiscard]] inline bool read_wav_format(const std::uint8_t* start, std::size_t size, std::size_t whole,
+                                          DecodedPcm& out, std::size_t& frames) {
+    if (size < 44U || std::memcmp(start, "RIFF", 4U) != 0 || std::memcmp(start + 8U, "WAVE", 4U) != 0) return false;
+    const auto number = [start](std::size_t at, std::size_t bytes) {
+        std::uint32_t v = 0U;
+        for (std::size_t i = 0U; i < bytes; ++i) v |= static_cast<std::uint32_t>(start[at + i]) << (8U * i);
+        return v;
+    };
+    std::uint32_t kind = 0U, channels = 0U, rate = 0U, bits = 0U;
+    for (std::size_t pos = 12U; pos + 8U <= size;) {
+        const std::size_t length = number(pos + 4U, 4U);
+        const std::size_t payload = pos + 8U;
+        if (std::memcmp(start + pos, "fmt ", 4U) == 0) {
+            if (length < 16U || payload + 16U > size) return false;
+            kind = number(payload, 2U);
+            channels = number(payload + 2U, 2U);
+            rate = number(payload + 4U, 4U);
+            bits = number(payload + 14U, 2U);
+        } else if (std::memcmp(start + pos, "data", 4U) == 0) {
+            const bool known = (kind == 1U && (bits == 8U || bits == 16U || bits == 24U)) || (kind == 3U && bits == 32U);
+            // A second one would replace it: only the usual file, where it is the last or nearly so.
+            if (!known || rate == 0U || (channels != 1U && channels != 2U) || length == 0U || payload + length > whole ||
+                whole - payload - length > 4096U) {
+                return false;
+            }
+            out.channels = static_cast<std::uint16_t>(channels);
+            out.sample_rate = rate;
+            frames = length / (bits / 8U) / channels;
+            return true;
+        }
+        pos = payload + length + (length & 1U);
     }
     return false;
 }
@@ -274,7 +317,7 @@ public:
 
         std::lock_guard<std::mutex> lock(mu_);
         const float master = master_volume_ * output_gain_;
-        if (master <= 0.0001f) return;
+        const bool silent = master <= 0.0001f;  // sounds go on and end all the same
 
         for (auto& v : voices_) {
             if (!v.active || v.paused || !v.pcm) continue;
@@ -285,6 +328,17 @@ public:
 
             const double step = (static_cast<double>(pcm.sample_rate) / static_cast<double>(output_rate_)) *
                                 static_cast<double>(v.pitch);
+            if (silent) {
+                v.frame_pos += step * static_cast<double>(num_frames);
+                if (v.frame_pos < static_cast<double>(total_frames)) continue;
+                if (v.loop) {
+                    v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(total_frames));
+                } else {
+                    v.active = false;
+                    v.pcm.reset();
+                }
+                continue;
+            }
             // Constant-power-like stereo pan law.
             const float gain_l = v.volume * master * std::min(1.0f, 1.0f - v.pan);
             const float gain_r = v.volume * master * std::min(1.0f, 1.0f + v.pan);

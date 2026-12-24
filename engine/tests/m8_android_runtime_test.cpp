@@ -23,6 +23,7 @@
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_coherent_uigt.h"
 #include "obs/recomp/teb32.h"
+#include "synthetic_pe32.h"
 
 #if defined(OBS_HAS_ZLIB)
 #include <zlib.h>
@@ -173,6 +174,38 @@ void test_coui_asset_archive() {
     CHECK(arc.read_asset("coui://ui/main.html", out));
     CHECK(std::string(out.begin(), out.end()) == loose);
 
+    std::filesystem::remove_all(root, ec);
+}
+
+void test_coui_file_names() {
+    const auto root = std::filesystem::temp_directory_path() / "openbros_m8_names_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::string wave;
+    for (int i = 0; i < 20000; ++i) wave += std::to_string(i * 7919);
+    write_bytes(root / "data" / "data_001.dat", make_zip("sounds/long.wav", wave, true));
+    write_bytes(root / "data" / "data_002.dat", make_zip("ui/empty.css", "", true));
+    write_bytes(root / "data" / "data_003.dat", make_zip("gfx/a..b.png", "dots", false));
+    std::filesystem::create_directories(root / "data" / "UI" / "Mods");
+    std::ofstream(root / "data" / "UI" / "Mods" / "Style.CSS") << "loose";
+    std::ofstream(root / "secret.txt") << "no";
+    obs::platform::ModHideList hide;
+    obs::recomp::CouiAssetArchive archive;
+    CHECK(archive.mount(root.string(), &hide));
+    std::vector<std::uint8_t> out;
+    const auto text = [&] { return std::string(out.begin(), out.end()); };
+
+    CHECK(archive.read_asset("coui://ui/mods/style.css", out) && text() == "loose");
+    CHECK(archive.read_asset("gfx/a..b.png", out) && text() == "dots");  // two dots in a name lead nowhere
+    CHECK(!archive.read_asset("../secret.txt", out) && !archive.read_asset("ui/../../secret.txt", out));
+    CHECK(!archive.read_asset("ui/..", out));
+#if defined(OBS_HAS_ZLIB)
+    CHECK(archive.read_asset("ui/empty.css", out) && out.empty());
+    CHECK(archive.read_start("sounds/long.wav", 100U, out) == wave.size() && text() == wave.substr(0U, 100U));
+    CHECK(archive.read_start("sounds/long.wav", 1U << 20U, out) == wave.size() && text() == wave);
+#endif
+    CHECK(archive.read_start("sounds/none.wav", 100U, out) == 0U);
+    CHECK(archive.read_start("ui/mods/style.css", 100U, out) == 0U);
     std::filesystem::remove_all(root, ec);
 }
 
@@ -501,13 +534,78 @@ void test_guest_session_clean_validation() {
     CHECK(err.find("Missing PE32 binary") != std::string::npos);
 }
 
+// The whole start with a made-up game and stand-ins for its translated code.
+void test_guest_session_start() {
+    using obs::recomp::Notice;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "openbros_m8_session_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const std::vector<std::uint8_t> program = obs::test::make_synthetic_pe32(false, false);
+    for (const char* name : {"BattleBrothers.exe", "msvcp140.dll", "vcruntime140.dll"}) {
+        write_bytes(root / "win32" / name, program);
+    }
+    const std::uint64_t hash = obs::recomp::content_hash64(program.data(), program.size());
+    const fs::path cache = root / "cache";
+    const auto add_part = [&](const std::string& image, std::uint32_t base, std::uint64_t image_hash, int index,
+                              int count, std::uint32_t abi = obs::recomp::kTranslationAbi) {
+        fs::create_directories(cache, ec);
+        const fs::path so = cache / ("batch_" + image + "_O1_" + std::to_string(index) + ".so");
+        fs::copy_file(OPENBROS_FAKE_BATCH, so, fs::copy_options::overwrite_existing, ec);
+        std::ofstream(so.string() + ".txt") << abi << ' ' << base << ' ' << image_hash << ' ' << index << ' ' << count;
+    };
+    const auto start = [&](std::vector<Notice>* notices = nullptr) {
+        obs::graphics::Gles32Backend gles;
+        obs::recomp::shim::InputHub input;
+        obs::audio::StereoMixer mixer;
+        obs::platform::ModHideList hide;
+        obs::recomp::GuestSession session;
+        obs::recomp::GuestSessionConfig cfg{};
+        cfg.install_dir = root.string();
+        cfg.user_docs_dir = (root / "user").string();
+        cfg.recomp_cache_dir = cache.string();
+        obs::recomp::GuestSessionCallbacks callbacks{};
+        if (notices != nullptr) {
+            callbacks.on_notice = [notices](Notice n, const std::string&) { notices->push_back(n); };
+        }
+        std::string error;
+        return session.prepare(cfg, gles, input, mixer, hide, callbacks, &error) ? std::string("started") : error;
+    };
+    const auto says = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+
+    CHECK(says(start(), "does not exist"));  // no translated code at all
+    fs::create_directories(cache, ec);
+    CHECK(says(start(), "No pre-translated"));
+    add_part("bb", 0x00400000U, hash, 0, 2);
+    add_part("msvcp140", 0x10000000U, hash, 0, 1);
+    add_part("vcruntime140", 0x10100000U, hash, 0, 1);
+    CHECK(says(start(), "incomplete (1 of 2)"));
+    add_part("bb", 0x00400000U, hash, 1, 2);
+    std::vector<Notice> notices;
+    CHECK(start(&notices) == "started");
+    // The made-up game is no version that was tried, and the stand-ins do not say which translator made them.
+    CHECK(notices == (std::vector<Notice>{Notice::unknown_game, Notice::old_translation}));
+    add_part("bb", 0x00400000U, hash + 1U, 1, 2);  // made from another copy of the game
+    CHECK(says(start(), "does not match this game copy"));
+    add_part("bb", 0x00400000U, hash, 1, 2, obs::recomp::kTranslationAbi + 1U);
+    CHECK(says(start(), "does not match this game copy"));
+
+    write_bytes(root / "win32" / "BattleBrothers.exe", obs::test::make_synthetic_pe32(true, false));
+    CHECK(says(start(), "DRM-protected"));
+    write_bytes(root / "win32" / "BattleBrothers.exe", {'n', 'o'});
+    CHECK(says(start(), "Invalid PE32"));
+    fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
     test_coui_asset_archive();
+    test_coui_file_names();
     test_coherent_bidirectional_js_call_marshaling();
     test_drawn_cursor_is_hidden();
     test_guest_session_clean_validation();
+    test_guest_session_start();
     if (g_failures != 0) {
         std::fprintf(stderr, "m8_android_runtime_test: %d failure(s)\n", g_failures);
         return 1;

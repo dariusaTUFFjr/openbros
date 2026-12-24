@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -26,6 +27,7 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.compose.runtime.getValue
@@ -160,6 +162,11 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 }
             },
             onTextFocus = ::showSoftKeyboard,
+            onPageLost = {
+                loading = false
+                stopReason = "Android ended the game's menus. This happens when the phone runs out of memory."
+                GameKeepAliveService.stop(this)
+            },
             onReady = {
                 loading = false
                 // The window may have changed its size while the game started.
@@ -256,7 +263,25 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
         setContentView(rootContainer)
         applyQuickOptions(quickOptionsState)
+        getSystemService(PowerManager::class.java)?.addThermalStatusListener(mainExecutor, onHeat)
     }
+
+    private var heat = PowerManager.THERMAL_STATUS_NONE
+
+    /** The native side then draws fewer frames, until the phone has cooled down. */
+    private val onHeat = PowerManager.OnThermalStatusChangedListener { status ->
+        if (OpenBrosNative.loaded) OpenBrosNative.nativeSetThermalStatus(status)
+        fun limit(at: Int) = when {
+            at >= PowerManager.THERMAL_STATUS_CRITICAL -> 30
+            at >= PowerManager.THERMAL_STATUS_SEVERE -> 60
+            else -> Int.MAX_VALUE
+        }
+        val wanted = if (requestedFpsCap == 0) Int.MAX_VALUE else requestedFpsCap
+        if (limit(status) < minOf(wanted, limit(heat))) say("The phone is hot: ${limit(status)} FPS until it has cooled down.")
+        heat = status
+    }
+
+    private fun say(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -340,6 +365,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             // The next run starts in a fresh process, unless its screen is here already.
             if (screensLeft == 0 && openScreens.get() == 0) Process.killProcess(Process.myPid())
         }.start()
+        getSystemService(PowerManager::class.java)?.removeThermalStatusListener(onHeat)
         if (::controller.isInitialized) controller.close()
         if (::coherentWebView.isInitialized) {
             rootContainer.removeView(coherentWebView)
@@ -393,6 +419,20 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         runOnUiThread {
             stopReason = reason
             GameKeepAliveService.stop(this)
+        }
+    }
+
+    override fun onNotice(kind: Int, detail: String) {
+        Log.w("OpenBros", "Notice $kind: $detail")
+        when (kind) {
+            OpenBrosNative.NOTICE_SAVE_FAILED -> runOnUiThread {
+                say("$detail could not be saved. Is the phone's storage full? The save before it is still there.")
+            }
+            OpenBrosNative.NOTICE_UNKNOWN_GAME -> runOnUiThread {
+                say("OpenBros was never tested with this version of the game. Some things may not work.")
+            }
+            // The launcher tells the player.
+            OpenBrosNative.NOTICE_OLD_TRANSLATION -> runCatching { UserStorage.oldTranslationMark(filesDir).createNewFile() }
         }
     }
 
@@ -584,7 +624,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         // The game keeps its state and waits until the surface is back.
-        if (nativeSession != 0) OpenBrosNative.nativeSurfaceDestroyed()
+        if (nativeSession != 0) OpenBrosNative.nativeSurfaceDestroyed(holder.surface)
     }
 
     private fun configureFullscreenAndCutouts() {

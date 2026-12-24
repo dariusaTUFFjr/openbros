@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "discover32.h"
+#include "obs/recomp/runtime.h"
 
 namespace obs::recomp {
 
@@ -39,7 +40,7 @@ bool link_shared_object(const std::vector<std::string>& objects, const std::stri
                         std::string* log = nullptr);
 
 // Raise when the generated code changes, so that cached modules are rebuilt.
-inline constexpr std::uint32_t kTranslatorVersion = 5U;
+inline constexpr std::uint32_t kTranslatorVersion = kCurrentTranslator;
 
 struct ImageInfo32 {
     std::uint32_t base = 0U;

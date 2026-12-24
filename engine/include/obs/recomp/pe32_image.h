@@ -227,7 +227,7 @@ inline bool parse_pe32(const std::uint8_t* f, std::size_t n, Pe32Image& out,
             if (ilt == 0U && name_rva == 0U && iat == 0U) break;
             const std::string dll = read_cstr_at(f, n, out, name_rva);
             const std::uint32_t lookup_rva = ilt != 0U ? ilt : iat;
-            for (std::uint32_t idx = 0; idx < 65536U; ++idx) {
+            for (std::uint32_t idx = 0; idx < 65536U && out.imports.size() < 20000U; ++idx) {
                 const auto* tp = out.file_ptr(f, n, lookup_rva + idx * 4U, 4U);
                 if (tp == nullptr) break;
                 std::uint32_t thunk = 0;
@@ -370,7 +370,8 @@ inline bool validate_unencrypted_pe32(const std::uint8_t* f, std::size_t n, cons
 inline bool map_pe32_image(const std::uint8_t* file, std::size_t file_size, const Pe32Image& img,
                            std::uint32_t target_base, std::vector<std::uint8_t>& out_mapped,
                            std::string* error = nullptr) {
-    if (img.size_of_image == 0U || file == nullptr) {
+    // Damaged header: the game needs a few MiB.
+    if (img.size_of_image == 0U || img.size_of_image > (256U << 20U) || file == nullptr) {
         if (error != nullptr) *error = "invalid PE32 image for mapping";
         return false;
     }

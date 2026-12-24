@@ -351,8 +351,10 @@ Lifted lift_x87(Ctx& c, const DInsn32& d) {
                         : load_fp_mem(c, d, d.ops[0]);
             } else {
                 int idx = 1;
-                if (d.ins.operand_count_visible >= 1 && d.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                    const int i0 = st_reg_index(d.ops[0].reg.value);
+                // `fucomp` is the one that also names ST0, first.
+                const auto& other = d.ops[d.ins.operand_count_visible >= 2 ? 1 : 0];
+                if (d.ins.operand_count_visible >= 1 && other.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int i0 = st_reg_index(other.reg.value);
                     if (i0 >= 0) idx = i0;
                 }
                 b = c.fpu_get(static_cast<unsigned>(idx));

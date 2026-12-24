@@ -3,7 +3,10 @@ package org.openbros.android.launcher
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -41,6 +44,10 @@ data class SaveSlotEntry(
 object SaveManager {
     private const val BB_MAGIC = 0xBA5EBA11.toInt()
     private const val MIRROR_PREFS = "openbros_save_mirror_sync"
+    private const val MIRROR_TIME = "last copied" // no save has such a name
+    private const val MIRROR_FOLDER = "OpenBros_Saves"
+    private const val KEPT_BACKUPS = 3
+    private const val MAX_SAVE_BYTES = 64 shl 20
     private val BACKUP_NAME = Regex("""(.+\.sav)\.bak[1-3]""", RegexOption.IGNORE_CASE)
 
     fun resetMirrorSyncState(context: Context) {
@@ -111,107 +118,91 @@ object SaveManager {
         val dir = primarySaveDir(filesDir)
         if (!dir.isDirectory) return emptyList()
         val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name.lowercase() } ?: return emptyList()
-        val seen = LinkedHashMap<String, SaveSlotEntry>()
+        fun backupsOf(saveName: String) = (1..KEPT_BACKUPS).mapNotNull { idx ->
+            val bf = backupFile(File(dir, saveName), idx)
+            if (bf.isFile) SaveBackupEntry(bf, idx, bf.length(), bf.lastModified()) else null
+        }
 
-        for (f in files) {
-            val lower = f.name.lowercase()
-            if (!lower.endsWith(".sav")) continue
-            val backups = (1..3).mapNotNull { idx ->
-                val bf = File(dir, "${f.name}.bak$idx")
-                if (bf.isFile) SaveBackupEntry(bf, idx, bf.length(), bf.lastModified()) else null
-            }
-            seen[lower] = SaveSlotEntry(
+        val live = files.filter { it.name.endsWith(".sav", ignoreCase = true) }.map { f ->
+            SaveSlotEntry(
                 file = f,
                 fileName = f.name,
                 sizeBytes = f.length(),
                 lastModifiedMs = f.lastModified(),
                 header = inspectSaveFile(f),
-                backups = backups
+                backups = backupsOf(f.name)
             )
         }
-
-        // Deleted slots that still retain crash backups stay listed so the player can recover them.
-        for (f in files) {
-            val m = BACKUP_NAME.matchEntire(f.name) ?: continue
-            val saveName = m.groupValues[1]
-            val lower = saveName.lowercase()
-            if (seen.containsKey(lower)) continue
-            val backups = (1..3).mapNotNull { idx ->
-                val bf = File(dir, "$saveName.bak$idx")
-                if (bf.isFile) SaveBackupEntry(bf, idx, bf.length(), bf.lastModified()) else null
+        // Deleted slots that still have backups stay listed so the player can recover them.
+        val names = live.map { it.fileName }.toSet()
+        val deleted = files.mapNotNull { BACKUP_NAME.matchEntire(it.name)?.groupValues?.get(1) }
+            .filter { it !in names }.distinct()
+            .mapNotNull { saveName ->
+                val backups = backupsOf(saveName)
+                if (backups.isEmpty()) return@mapNotNull null
+                SaveSlotEntry(
+                    file = File(dir, saveName),
+                    fileName = saveName,
+                    sizeBytes = 0L,
+                    lastModifiedMs = backups.maxOf { it.lastModifiedMs },
+                    header = inspectSaveFile(backups.first().file),
+                    backups = backups,
+                    deleted = true
+                )
             }
-            if (backups.isEmpty()) continue
-            val newest = backups.first()
-            seen[lower] = SaveSlotEntry(
-                file = File(dir, saveName),
-                fileName = saveName,
-                sizeBytes = 0L,
-                lastModifiedMs = backups.maxOf { it.lastModifiedMs },
-                header = inspectSaveFile(newest.file),
-                backups = backups,
-                deleted = true
-            )
-        }
-        return seen.values.sortedByDescending { it.lastModifiedMs }
+        return (live + deleted).sortedByDescending { it.lastModifiedMs }
     }
 
     fun latestSave(filesDir: File): SaveSlotEntry? =
         listSaves(filesDir).firstOrNull { !it.deleted }
 
+    private fun backupFile(save: File, index: Int) = File(save.parentFile, "${save.name}.bak$index")
+
+    /** Frees the place of the newest backup. The others move up, but only as far as the first gap. */
+    private fun shiftBackups(save: File): Boolean {
+        val slots = (1..KEPT_BACKUPS).map { backupFile(save, it) }
+        val free = slots.indexOfFirst { !it.exists() }.let { if (it < 0) slots.lastIndex else it }
+        if (slots[free].exists() && !slots[free].delete()) return false
+        for (i in free downTo 1) if (!slots[i - 1].renameTo(slots[i])) return false
+        return true
+    }
+
+    /** [target] gets the new content when all of it is on the disk. What it had before becomes its newest backup. */
     fun writeAtomicWithBackup(target: File, bytes: ByteArray): Boolean {
+        val tmp = File(target.parentFile, "${target.name}.obs_tmp")
         return try {
             target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.obs_tmp")
-            tmp.writeBytes(bytes)
-            if (target.isFile) {
-                val b1 = File(target.parentFile, "${target.name}.bak1")
-                val b2 = File(target.parentFile, "${target.name}.bak2")
-                val b3 = File(target.parentFile, "${target.name}.bak3")
-                if (b3.exists()) b3.delete()
-                if (b2.exists()) b2.renameTo(b3)
-                if (b1.exists()) b1.renameTo(b2)
-                target.renameTo(b1)
+            FileOutputStream(tmp).use {
+                it.write(bytes)
+                it.fd.sync()
             }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            true
-        } catch (_: Throwable) {
+            if (target.isFile && !deleteSlotKeepingBackup(target)) return false
+            tmp.renameTo(target).also { if (!it) backupFile(target, 1).renameTo(target) }
+        } catch (_: Exception) {
             false
+        } finally {
+            tmp.delete()
         }
     }
 
-    fun deleteSlotKeepingBackup(target: File): Boolean {
-        if (!target.isFile) return false
-        return try {
-            val b1 = File(target.parentFile, "${target.name}.bak1")
-            val b2 = File(target.parentFile, "${target.name}.bak2")
-            val b3 = File(target.parentFile, "${target.name}.bak3")
-            if (b3.exists()) b3.delete()
-            if (b2.exists()) b2.renameTo(b3)
-            if (b1.exists()) b1.renameTo(b2)
-            target.renameTo(b1) || run {
-                target.copyTo(b1, overwrite = true)
-                target.delete()
-            }
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    fun deleteSlotKeepingBackup(target: File): Boolean =
+        target.isFile && shiftBackups(target) && target.renameTo(backupFile(target, 1))
 
+    /** The backup and the current version change places, so that nothing is lost. */
     fun restoreBackup(backup: File, target: File): Pair<Boolean, String> {
         if (!backup.isFile) return false to "Backup file not found."
-        val header = inspectSaveFile(backup)
         // The header layout is only partly known, so an unreadable one does not mean a damaged file.
-        if (!header.valid && backup.length() < 16L) return false to "Backup is empty or cut off."
-        val bytes = runCatching { backup.readBytes() }
-            .getOrElse { return false to "Failed to read backup: ${it.message}" }
-        return if (writeAtomicWithBackup(target, bytes)) {
-            true to "Restored ${target.name} from ${backup.name}"
-        } else {
-            false to "Failed to write ${target.name}"
+        if (backup.length() < 16L) return false to "Backup is empty or cut off."
+        val name = backup.name
+        // If this ends in the middle, it is in the list under this name.
+        val moving = File(target.parentFile, target.name.dropLast(4) + ".restoring.sav")
+        if (moving.exists() || !backup.renameTo(moving)) return false to "Could not restore $name"
+        if (target.isFile && !deleteSlotKeepingBackup(target)) {
+            moving.renameTo(backup)
+            return false to "Could not restore $name"
         }
+        if (!moving.renameTo(target)) return false to "Could not restore $name. It is now called ${moving.name}."
+        return true to "Restored ${target.name} from $name"
     }
 
     fun exportSaveToUri(context: Context, saveFile: File, destUri: Uri): Pair<Boolean, String> {
@@ -233,60 +224,107 @@ object SaveManager {
         targetFileName: String
     ): Pair<Boolean, String> {
         val bytes = try {
-            context.contentResolver.openInputStream(srcUri)?.use { it.readBytes() }
+            context.contentResolver.openInputStream(srcUri)?.use { it.readUpTo(MAX_SAVE_BYTES + 1) }
                 ?: return false to "Could not read selected file."
         } catch (t: Throwable) {
             return false to "Open failed: ${t.message ?: t.javaClass.simpleName}"
         }
+        if (bytes.size > MAX_SAVE_BYTES) return false to "Refused import: the file is too large for a save."
         val header = parseHeaderBytes(bytes)
         if (bytes.size < 16 || (!header.valid && !targetFileName.trim().endsWith(".sav", ignoreCase = true))) {
             return false to "Refused import: ${header.error.ifEmpty { "the file is too small." }}"
         }
-        val safeName = targetFileName.trim().replace(Regex("""[\\\\/:*?"<>|]"""), "_").ifEmpty { "imported_company.sav" }.let {
-            if (it.lowercase().endsWith(".sav")) it else "$it.sav"
-        }
-        val dest = File(primarySaveDir(filesDir), safeName)
+        val dest = File(primarySaveDir(filesDir), freeName(primarySaveDir(filesDir), targetFileName))
         return if (writeAtomicWithBackup(dest, bytes)) {
-            true to "Imported $safeName"
+            true to "Imported ${dest.name}"
         } else {
-            false to "Failed to save $safeName"
+            false to "Failed to save ${dest.name}"
         }
     }
 
-    /**
-     * Auto-Sync SAF Save Mirror: copies changed Battle Brothers `.sav` files to
-     * `<mirrorTree>/OpenBros_Saves/<name>.sav`.
-     */
-    fun syncSavesToMirror(context: Context, filesDir: File, mirrorTreeUri: Uri): Pair<Int, String> {
-        val saveDir = primarySaveDir(filesDir)
-        if (!saveDir.isDirectory) return 0 to "No saves yet."
-        val rootDoc = DocumentFile.fromTreeUri(context, mirrorTreeUri)
-            ?: return 0 to "Mirror folder permission missing."
-        val targetDir = rootDoc.findFile("OpenBros_Saves")?.takeIf { it.isDirectory }
-            ?: rootDoc.createDirectory("OpenBros_Saves")
-            ?: return 0 to "Could not create OpenBros_Saves folder."
+    private fun InputStream.readUpTo(limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 16)
+        while (out.size() < limit) {
+            val n = read(buf, 0, minOf(buf.size, limit - out.size()))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** A name for an imported save that no save and no backup has, in any case: for the game they are the same. */
+    internal fun freeName(dir: File, wanted: String): String {
+        val base = wanted.trim().replace(Regex("""[\\\\/:*?"<>|\u0000-\u001F]"""), "_")
+            .let { if (it.endsWith(".sav", ignoreCase = true)) it.dropLast(4) else it }
+            .trim('.', ' ').ifEmpty { "imported_company" }
+        val taken = dir.list().orEmpty().map { it.lowercase().replace(Regex("""\.bak[1-3]$"""), "") }.toSet()
+        return generateSequence(1) { it + 1 }
+            .map { if (it == 1) "$base.sav" else "${base}_$it.sav" }
+            .first { it.lowercase() !in taken }
+    }
+
+    /** When saves were last copied to the player's folder, or 0. */
+    fun lastMirrorTime(context: Context): Long =
+        context.getSharedPreferences(MIRROR_PREFS, Context.MODE_PRIVATE).getLong(MIRROR_TIME, 0L)
+
+    class MirrorResult(val copied: Int, val failed: Int, val message: String)
+
+    /** Copies new and changed saves to `<mirrorTree>/OpenBros_Saves`. Saves deleted here stay there. */
+    fun syncSavesToMirror(context: Context, filesDir: File, mirrorTreeUri: Uri): MirrorResult {
+        fun failure(why: String) = MirrorResult(0, 1, why)
+        val savs = primarySaveDir(filesDir).listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".sav", ignoreCase = true) }.orEmpty()
+        if (savs.isEmpty()) return MirrorResult(0, 0, "No saves to copy yet.")
+        val rootDoc = DocumentFile.fromTreeUri(context, mirrorTreeUri)?.takeIf { it.canWrite() }
+            ?: return failure("The folder for copies cannot be used any more. Choose it again in Options.")
+        val targetDir = rootDoc.findFile(MIRROR_FOLDER)?.takeIf { it.isDirectory }
+            ?: rootDoc.createDirectory(MIRROR_FOLDER)
+            ?: return failure("Could not create the folder $MIRROR_FOLDER.")
 
         val prefs = context.getSharedPreferences(MIRROR_PREFS, Context.MODE_PRIVATE)
-        var synced = 0
-        val savs = saveDir.listFiles()?.filter { it.isFile && it.name.lowercase().endsWith(".sav") }
-            ?: emptyList()
+        val there = targetDir.listFiles().associateBy { it.name.orEmpty() } // asks the provider once, not per save
+        var copied = 0
+        val failed = ArrayList<String>()
         for (sav in savs) {
             val stamp = "${sav.length()}:${sav.lastModified()}"
-            if (prefs.getString(sav.name, null) == stamp) continue
-            val existing = targetDir.findFile(sav.name)
-            val doc = existing ?: targetDir.createFile("application/octet-stream", sav.name) ?: continue
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(doc.uri, "wt")?.use { out ->
-                    sav.inputStream().use { input -> input.copyTo(out, 1 shl 16) }
-                }
-                true
-            }.getOrDefault(false)
-            if (ok) {
+            val old = there[sav.name]
+            // Some providers do not know sizes and say 0.
+            if (old != null && prefs.getString(sav.name, null) == stamp && old.length().let { it == 0L || it == sav.length() }) continue
+            if (runCatching { copyToMirror(context, sav, targetDir, old, there["${sav.name}.part"]) }.getOrDefault(false)) {
                 prefs.edit().putString(sav.name, stamp).apply()
-                ++synced
+                ++copied
+            } else {
+                prefs.edit().remove(sav.name).apply()
+                failed += sav.name
             }
         }
-        return synced to if (synced > 0) "Synced $synced save(s) to mirror." else "Save mirror is up to date."
+        if (failed.isEmpty()) prefs.edit().putLong(MIRROR_TIME, System.currentTimeMillis()).apply()
+        return MirrorResult(
+            copied, failed.size,
+            when {
+                failed.isNotEmpty() -> "Could not copy ${failed.joinToString()} to your folder. Is it full?"
+                copied > 0 -> "Copied $copied save(s) to your folder."
+                else -> "All saves are already in your folder."
+            }
+        )
+    }
+
+    /** Writes a new file first and only then removes the old copy. */
+    private fun copyToMirror(context: Context, sav: File, dir: DocumentFile, old: DocumentFile?, leftOver: DocumentFile?): Boolean {
+        fun write(doc: DocumentFile): Boolean {
+            val out = context.contentResolver.openOutputStream(doc.uri, "wt") ?: return false
+            out.use { sav.inputStream().use { input -> input.copyTo(it, 1 shl 16) } }
+            return doc.length().let { it == 0L || it == sav.length() }
+        }
+        leftOver?.delete()
+        val part = dir.createFile("application/octet-stream", "${sav.name}.part")
+        if (part != null && runCatching { write(part) }.getOrDefault(false)) {
+            if ((old == null || old.delete()) && runCatching { part.renameTo(sav.name) }.getOrDefault(false)) return true
+        }
+        // No room for both, or a provider that cannot rename.
+        val doc = dir.findFile(sav.name) ?: dir.createFile("application/octet-stream", sav.name) ?: return false
+        return write(doc).also { if (it) part?.delete() }
     }
 
     fun backupBytesUsed(filesDir: File): Long {

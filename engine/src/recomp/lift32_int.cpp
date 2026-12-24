@@ -224,6 +224,12 @@ Lifted shift(Ctx& c, const DInsn32& d) {
             Value* new_cf = c.B.CreateSelect(
                 nz_m, c.B.CreateTrunc(c.B.CreateLShr(rot, n), c.B.getInt1Ty()), c.flag(CF));
             c.set_flag(CF, new_cf);
+            // Defined for a count of 1: whether the sign changed (RCL: top bit and carry, RCR: the two top bits).
+            Value* top = c.B.CreateTrunc(c.B.CreateLShr(res, n - 1), c.B.getInt1Ty());
+            Value* of = mn == ZYDIS_MNEMONIC_RCL
+                            ? c.B.CreateXor(top, new_cf)
+                            : c.B.CreateXor(top, c.B.CreateTrunc(c.B.CreateLShr(res, n - 2), c.B.getInt1Ty()));
+            c.set_flag(OF, c.B.CreateSelect(nz_m, of, c.flag(OF)));
             c.write(d, 0, res);
             return Lifted::yes;
         }

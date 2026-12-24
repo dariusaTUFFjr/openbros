@@ -165,7 +165,7 @@ of desktop WebKit/ICU/Renoir DLLs.
   Deserts, `data_010` Of Flesh and Faith), controller-navigable 9-language Jetpack Compose launcher
   (`WseFocus.kt`, `AppLanguage.kt`, `UpdateChecker.kt`), `config.cfg` editor, and Ironman-safe
   atomic PC↔Android `SaveManager`.
-- **Build & Prep Workflow:** Both Windows/WSL PC fast-prep script (`prepare_for_phone.ps1` +
-  `PreparedZipManifest.kt` translating and hashing `BattleBrothers.exe`, `msvcp140.dll`, and
-  `vcruntime140.dll`) and on-device LLVM 18 compilation inside a foreground service (Android 10+ /
-  API 29, ARM64).
+- **Build & Prep Workflow:** A Windows/WSL script on the PC (`prepare_for_phone.ps1`) translates and
+  hashes `BattleBrothers.exe`, `msvcp140.dll`, and `vcruntime140.dll`; the app checks and imports the
+  result (`PreparedZipManifest.kt`). The app itself has no translator. Android 10+ (API 29) on an ARM64
+  processor of ARMv8.1 with LSE and LRCPC, about 2018 or later.

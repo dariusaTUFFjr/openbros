@@ -6,7 +6,7 @@
 //   - Real-time low-latency Android `AAudioDevice` pumping `StereoMixer` (48 kHz stereo).
 //   - O(1) `CouiAssetArchive` serving `coui://` WebView assets and `irrKlang` `.wav` SFX.
 //   - Bidirectional `CoherentUIGT` JS <-> C++ JNI bridge + sound-driven combat haptics.
-//   - Unified `InputHub`, `ModHideList`, `SaveInspector`, `ModControlsDetector`, `/proc/self/smaps`.
+//   - Unified `InputHub`, `ModHideList`, `ModControlsDetector`, `/proc/self/smaps`.
 
 #include <atomic>
 #include <chrono>
@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,7 +28,6 @@
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
 #include "obs/platform/sampler.h"
-#include "obs/platform/save_inspector.h"
 #include "obs/platform/smaps_summary.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/coherent_coui_loader.h"
@@ -49,6 +49,7 @@ struct JniBridgeRefs {
     jmethodID mid_resolve_call = nullptr;
     jmethodID mid_haptic_pulse = nullptr;
     jmethodID mid_game_stopped = nullptr;
+    jmethodID mid_notice = nullptr;
 };
 
 JniBridgeRefs& jni_refs() {
@@ -157,6 +158,16 @@ void notify_haptic_pulse(const obs::recomp::shim::CombatHapticPulse& pulse) {
     });
 }
 
+void notify_notice(obs::recomp::Notice notice, const std::string& detail) {
+    with_jni_env([&](JNIEnv* env, JniBridgeRefs& r) {
+        if (r.mid_notice == nullptr) return;
+        jstring jdetail = new_jstring(env, detail);
+        env->CallStaticVoidMethod(r.native_cls, r.mid_notice, static_cast<jint>(notice), jdetail);
+        clear_exception(env);
+        env->DeleteLocalRef(jdetail);
+    });
+}
+
 void notify_game_stopped(const std::string& reason) {
     with_jni_env([&](JNIEnv* env, JniBridgeRefs& r) {
         if (r.mid_game_stopped == nullptr) return;
@@ -179,6 +190,7 @@ struct AndroidRuntimeState {
     float touch_slop_px = 0.0f;  // screen pixels that a finger may slip in a tap, as Android has it
     std::condition_variable window_cv;
     std::atomic<bool> stop{false};
+    bool game_running = false;  // from the start of the game thread to its end
     std::atomic<int> session_token{0};
     obs::graphics::Gles32Backend gles;
     obs::recomp::shim::InputHub input;
@@ -244,11 +256,20 @@ void cache_jni_refs(JNIEnv* env, jclass cls) {
             r.native_cls, "dispatchResolveCall", "(ILjava/lang/String;)V");
         r.mid_haptic_pulse = env->GetStaticMethodID(r.native_cls, "dispatchHapticPulse", "(II)V");
         r.mid_game_stopped = env->GetStaticMethodID(r.native_cls, "dispatchGameStopped", "(Ljava/lang/String;)V");
+        r.mid_notice = env->GetStaticMethodID(r.native_cls, "dispatchNotice", "(ILjava/lang/String;)V");
     }
 }
 
 // Ends the running session, if any, and waits for its threads. Holds `lifecycle_mu`.
 void stop_session(AndroidRuntimeState& st) {
+    // A save that is being written is finished first. Not for long: the game may be waiting for a window.
+    for (int i = 0; i < 150; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            if (!st.session || !st.session->saving()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     st.stop.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(st.mu);
@@ -307,7 +328,8 @@ void audio_loop(AndroidRuntimeState& st) {
             (void)st.audio_dev.recover();  // no-op unless the output device went away
             next_retry = now + std::chrono::seconds(1);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        // Nothing plays: enough to keep the queue filled.
+        std::this_thread::sleep_for(std::chrono::milliseconds(st.mixer.active_voice_count() == 0U ? 20 : 8));
     }
     st.audio_dev.close();
 }
@@ -347,8 +369,9 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     cbs.on_haptic_pulse = [](const obs::recomp::shim::CombatHapticPulse& p) { notify_haptic_pulse(p); };
     cbs.on_after_swap_buffers = [&st, &adpf, &last_frame_tp, target_ns](std::size_t) mutable {
         const auto now = std::chrono::steady_clock::now();
-        const std::int64_t work_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_frame_tp).count();
-        if (adpf) adpf->report_actual(work_ns);
+        const std::int64_t work_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(st.gles.frame_done() - last_frame_tp).count();
+        if (adpf && work_ns > 0) adpf->report_actual(work_ns);
         const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
         std::int64_t sleep_ns = 0;
         std::int64_t wanted_ns = 0;
@@ -365,7 +388,11 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
         service_window(st);
         last_frame_tp = std::chrono::steady_clock::now();
     };
-    cbs.on_stop = [](const std::string& reason) { notify_game_stopped(reason); };
+    cbs.on_notice = [](obs::recomp::Notice n, const std::string& detail) { notify_notice(n, detail); };
+    // Whoever stopped it knows, and may already show the next game.
+    cbs.on_stop = [&st](const std::string& reason) {
+        if (!st.stop.load(std::memory_order_acquire)) notify_game_stopped(reason);
+    };
     // The main thread waits for the workers' part of each frame, so they need the fast cores as well.
     cbs.on_guest_thread = [&adpf](bool running) {
         obs::platform::ThreadSampler::on_thread(running);
@@ -379,10 +406,17 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
 
     auto sess = std::make_unique<obs::recomp::GuestSession>();
     std::string prep_err;
-    const bool prepared = sess->prepare(scfg, st.gles, st.input, st.mixer, st.hide_list, cbs, &prep_err);
+    bool prepared = false;
+    try {
+        prepared = sess->prepare(scfg, st.gles, st.input, st.mixer, st.hide_list, cbs, &prep_err);
+    } catch (const std::bad_alloc&) {
+        prep_err = "The phone has not enough free memory. Close other apps and try again.";
+    } catch (const std::exception& e) {
+        prep_err = std::string("The game files could not be read: ") + e.what();
+    }
     if (!prepared) {
         __android_log_print(ANDROID_LOG_WARN, "OpenBros", "GuestSession not ready: %s", prep_err.c_str());
-        notify_game_stopped(prep_err);
+        if (!st.stop.load(std::memory_order_acquire)) notify_game_stopped(prep_err);
     } else {
         obs::recomp::GuestSession* running = sess.get();
         {
@@ -451,11 +485,20 @@ Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     st.audio_running.store(true, std::memory_order_release);
     (void)st.audio_dev.open(obs::audio::AudioDeviceSpec{48000U, 2U, 512U});
     st.audio_thread = std::thread([&st]() { audio_loop(st); });
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.game_running = true;
+    }
     st.game_thread = obs::platform::BigStackThread([&st, scfg]() {
         // Attached once for its whole life: `with_jni_env` would otherwise do it on every call.
         JNIEnv* thread_env = nullptr;
         const bool attached = jni_refs().vm->AttachCurrentThread(&thread_env, nullptr) == JNI_OK;
         game_loop(st, scfg);
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.game_running = false;
+        }
+        st.window_cv.notify_all();
         if (attached) jni_refs().vm->DetachCurrentThread();
     }, 64U * 1024U * 1024U);
     return st.session_token.fetch_add(1) + 1;
@@ -492,15 +535,18 @@ Java_org_openbros_android_OpenBrosNative_nativeSurfaceChanged(
 // The window goes away (the user left the app). Waits briefly for the game to let go of it; the
 // game then sleeps until `nativeSurfaceChanged` or `nativeStopSession`.
 JNIEXPORT void JNICALL
-Java_org_openbros_android_OpenBrosNative_nativeSurfaceDestroyed(JNIEnv*, jclass) {
+Java_org_openbros_android_OpenBrosNative_nativeSurfaceDestroyed(JNIEnv* env, jclass, jobject surface) {
     auto& st = state();
+    ANativeWindow* const gone = surface != nullptr ? ANativeWindow_fromSurface(env, surface) : nullptr;
     ANativeWindow* old = nullptr;
     {
         std::unique_lock<std::mutex> lock(st.mu);
+        if (gone != nullptr) ANativeWindow_release(gone);
+        if (gone != nullptr && gone != st.window) return;  // of a screen that the next one has already replaced
         old = st.window;
         st.window = nullptr;
         st.window_changed = true;
-        st.window_cv.wait_for(lock, std::chrono::milliseconds(500), [&st] { return !st.window_changed; });
+        st.window_cv.wait_for(lock, std::chrono::milliseconds(500), [&st] { return !st.window_changed || !st.game_running; });
     }
     // Still referenced by EGL if the wait timed out, so this never frees a window in use.
     if (old != nullptr) ANativeWindow_release(old);
@@ -544,7 +590,12 @@ Java_org_openbros_android_OpenBrosNative_nativeReadCouiAsset(
     } else if (!state().coui_archive.read_asset(vpath, bytes)) {
         return nullptr;
     }
+    if (bytes.size() > (32U << 20U)) {  // more than Java may have room for
+        __android_log_print(ANDROID_LOG_WARN, "OpenBros", "Too large for the page: %s", vpath.c_str());
+        return nullptr;
+    }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    clear_exception(env);  // out of memory
     if (arr != nullptr && !bytes.empty()) {
         env->SetByteArrayRegion(arr, 0, static_cast<jsize>(bytes.size()),
                                 reinterpret_cast<const jbyte*>(bytes.data()));
@@ -718,11 +769,14 @@ Java_org_openbros_android_OpenBrosNative_nativeSetHiddenMods(
     state().hide_list.replace_all(hidden);
 }
 
-JNIEXPORT jstring JNICALL
-Java_org_openbros_android_OpenBrosNative_nativeInspectSave(JNIEnv* env, jclass, jstring j_path) {
-    const std::string path = jstr_to_utf8(env, j_path);
-    const std::string json = obs::platform::SaveInspector::inspect_file(path).to_json();
-    return new_jstring(env, json);
+// `PowerManager`'s thermal status, 0 to 6.
+JNIEXPORT void JNICALL
+Java_org_openbros_android_OpenBrosNative_nativeSetThermalStatus(JNIEnv*, jclass, jint status) {
+    auto& st = state();
+    obs::platform::ThermalSnapshot snap{};
+    snap.status = obs::platform::sanitize_thermal_status(status);
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.pacer.update_thermal(snap);
 }
 
 JNIEXPORT jstring JNICALL

@@ -29,6 +29,7 @@
 #include "obs/platform/archive_reader.h"
 #include "obs/platform/big_stack_thread.h"
 #include "obs/platform/dir_cache.h"
+#include "obs/platform/save_writes.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
@@ -66,7 +67,7 @@ public:
     ~Win32Shim() {
         stop_and_join();
         for (auto& [_, f] : open_files_) {
-            if (f.fp != nullptr) std::fclose(f.fp);
+            if (f.fp != nullptr) (void)saves().close(f.fp, false);  // a save that the game did not finish
         }
     }
 
@@ -78,6 +79,10 @@ public:
             for (auto& [_, ev] : events_) {
                 std::lock_guard<std::mutex> el(ev->mu);
                 ev->cv.notify_all();
+            }
+            for (auto& [_, m] : mutexes_) {
+                std::lock_guard<std::mutex> ml(m->mu);
+                m->cv.notify_all();
             }
         }
         wake_multi_waits();
@@ -128,6 +133,7 @@ public:
                 if (on_guest_thread) on_guest_thread(true);
                 (void)rt_.run_guest(tcpu, start_va, 0x0040DEADU);
                 if (on_guest_thread) on_guest_thread(false);
+                give_up_mutexes();
                 signal(*done_ev);
             });
         }
@@ -147,7 +153,7 @@ public:
     // Optional unified input hub (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`).
     InputHub* input_hub = nullptr;
     // Optional non-destructive mod hide-list filtering disabled `data/*.zip` archives from PhysFS.
-    std::function<void(const std::string& host_path)> before_overwrite;  // a file is opened for writing
+    std::shared_ptr<obs::platform::SaveWrites> save_writes = std::make_shared<obs::platform::SaveWrites>();
     const obs::platform::ModHideList* mod_hide_list = nullptr;
     // Track loaded module bases (`name_lower -> base_va`) for GetModuleHandleA/W & GetProcAddress.
     std::unordered_map<std::string, std::uint32_t> module_bases;
@@ -418,7 +424,19 @@ public:
                     return h;
                 });
             }
-            if (name == "CreateMutexA") return reg_std(3, [this](CpuState&) { return next_handle_.fetch_add(1U); });
+            if (name == "CreateMutexA") {
+                return reg_std(3, [this](CpuState& s) {
+                    auto m = std::make_shared<MutexObj>();
+                    if (rt_.stack_arg32(s, 1U) != 0U) {
+                        m->owner = std::this_thread::get_id();
+                        m->depth = 1U;
+                    }
+                    const std::uint32_t h = next_handle_.fetch_add(1U);
+                    std::lock_guard<std::mutex> lock(sync_mu_);
+                    mutexes_[h] = std::move(m);
+                    return h;
+                });
+            }
             if (name == "SetEvent") {
                 return reg_std(1, [this](CpuState& s) {
                     if (auto ev = find_event(rt_.stack_arg32(s, 0U))) signal(*ev);
@@ -434,14 +452,38 @@ public:
                     return 1U;
                 });
             }
-            if (name == "ReleaseMutex") return reg_std(1, [](CpuState&) { return 1U; });
+            if (name == "ReleaseMutex") {
+                return reg_std(1, [this](CpuState& s) {
+                    const auto m = find_mutex(rt_.stack_arg32(s, 0U));
+                    if (m == nullptr) return 1U;
+                    {
+                        std::lock_guard<std::mutex> lock(m->mu);
+                        if (m->depth == 0U || m->owner != std::this_thread::get_id()) return 0U;
+                        if (--m->depth != 0U) return 1U;
+                    }
+                    m->cv.notify_one();
+                    wake_multi_waits();
+                    return 1U;
+                });
+            }
             if (name == "WaitForSingleObject" || name == "WaitForSingleObjectEx") {
                 return reg_std(name == "WaitForSingleObject" ? 2U : 3U, [this](CpuState& s) {
                     const std::uint32_t h = rt_.stack_arg32(s, 0U);
                     const std::uint32_t ms = rt_.stack_arg32(s, 1U);
+                    if (const auto m = find_mutex(h)) {
+                        std::unique_lock<std::mutex> lock(m->mu);
+                        const auto mine = [&] { return m->take() || shutting_down_.load(); };
+                        if (ms == 0xFFFFFFFFU) {
+                            m->cv.wait(lock, mine);
+                        } else if (!m->cv.wait_for(lock, std::chrono::milliseconds(ms), mine)) {
+                            return 0x00000102U;  // WAIT_TIMEOUT
+                        }
+                        return 0U;
+                    }
                     if (auto ev = find_event(h)) {
                         std::unique_lock<std::mutex> el(ev->mu);
-                        auto pred = [&]() { return ev->signaled || shutting_down_.load(); };
+                        const std::uint32_t pulses = ev->pulses;
+                        auto pred = [&]() { return ev->signaled || ev->pulses != pulses || shutting_down_.load(); };
                         bool ok = true;
                         if (ms == 0xFFFFFFFFU) {
                             ev->cv.wait(el, pred);
@@ -459,10 +501,18 @@ public:
                     const std::uint32_t count = std::min<std::uint32_t>(rt_.stack_arg32(s, 0U), 64U);
                     const GuestAddr handles_va = rt_.stack_arg32(s, 1U);
                     const std::uint32_t ms = rt_.stack_arg32(s, 3U);
-                    std::vector<std::shared_ptr<EventObj>> evs;
-                    evs.reserve(count);
-                    for (std::uint32_t i = 0; i < count && handles_va != 0U; ++i) {
-                        evs.push_back(find_event(arena_.read<std::uint32_t>(handles_va + i * 4U)));
+                    struct Waited {
+                        std::shared_ptr<EventObj> ev;
+                        std::shared_ptr<MutexObj> mutex;
+                        std::uint32_t pulses = 0U;
+                    };
+                    std::vector<Waited> all(handles_va != 0U ? count : 0U);
+                    for (std::uint32_t i = 0; i < all.size(); ++i) {
+                        const auto h = arena_.read<std::uint32_t>(handles_va + i * 4U);
+                        all[i] = {find_event(h), find_mutex(h), 0U};
+                        if (!all[i].ev) continue;
+                        std::lock_guard<std::mutex> el(all[i].ev->mu);
+                        all[i].pulses = all[i].ev->pulses;
                     }
                     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
                     while (!shutting_down_.load()) {
@@ -472,11 +522,16 @@ public:
                             std::lock_guard<std::mutex> lock(multi_mu_);
                             seen = multi_signals_;
                         }
-                        for (std::uint32_t i = 0; i < count; ++i) {
-                            if (!evs[i]) continue;
-                            std::lock_guard<std::mutex> el(evs[i]->mu);
-                            if (evs[i]->signaled) {
-                                if (!evs[i]->manual_reset) evs[i]->signaled = false;
+                        for (std::uint32_t i = 0; i < all.size(); ++i) {
+                            if (all[i].mutex) {
+                                std::lock_guard<std::mutex> ml(all[i].mutex->mu);
+                                if (all[i].mutex->take()) return i;
+                            }
+                            EventObj* const ev = all[i].ev.get();
+                            if (ev == nullptr) continue;
+                            std::lock_guard<std::mutex> el(ev->mu);
+                            if (ev->signaled || ev->pulses != all[i].pulses) {
+                                if (!ev->manual_reset) ev->signaled = false;
                                 return i;  // WAIT_OBJECT_0 + i
                             }
                         }
@@ -496,11 +551,18 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(sync_mu_);
                     events_.erase(h);
+                    mutexes_.erase(h);
                 }
                 auto it = open_files_.find(h);
                 if (it != open_files_.end()) {
-                    if (it->second.fp != nullptr) std::fclose(it->second.fp);
+                    const bool stored = it->second.fp == nullptr || saves().close(it->second.fp);
+                    const bool save = it->second.fp != nullptr && obs::platform::SaveWrites::is_save(it->second.host_path);
                     open_files_.erase(it);
+                    if (save) files_changed();  // it is there under its own name now
+                    if (!stored) {
+                        proc_.set_last_error(s.teb, kDiskFull);
+                        return 0U;
+                    }
                 }
                 return 1U;
             });
@@ -535,13 +597,16 @@ public:
                         }
                     }
                     archives_.erase(host);  // handles that are open keep the old one
-                    const char* mode = "rb";
-                    if (want_write) {
-                        if (disp == 2U || disp == 1U || disp == 5U) mode = "w+b";
-                        else mode = std::filesystem::exists(host) ? "r+b" : "w+b";
+                    // 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING, 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING
+                    std::error_code ec;
+                    const bool there = want_write && std::filesystem::exists(host, ec);
+                    if (want_write && (there ? disp == 1U : disp == 3U || disp == 5U)) {
+                        proc_.set_last_error(s.teb, there ? 80U : 2U);  // ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND
+                        return 0xFFFFFFFFU;
                     }
-                    if (want_write && before_overwrite && (mode[0] == 'w' || disp == 4U || disp == 3U)) before_overwrite(host);
-                    std::FILE* fp = std::fopen(host.c_str(), mode);
+                    const char* const mode = !want_write ? "rb" : there && (disp == 3U || disp == 4U) ? "r+b" : "w+b";
+                    std::FILE* fp = saves().open(host, mode);
+                    const bool full = fp == nullptr && errno == ENOSPC;
                     if (want_write) files_changed();
                     if (fp != nullptr && want_write) {
                         std::setvbuf(fp, nullptr, _IONBF, 0);
@@ -551,7 +616,7 @@ public:
                                      raw.c_str(), host.c_str(), mode, fp ? "OK" : "FAIL");
                     }
                     if (fp == nullptr) {
-                        proc_.set_last_error(s.teb, 2U);  // ERROR_FILE_NOT_FOUND
+                        proc_.set_last_error(s.teb, full ? kDiskFull : 2U);  // or ERROR_FILE_NOT_FOUND
                         return 0xFFFFFFFFU;
                     }
                     const std::uint32_t h = next_handle_++;
@@ -584,6 +649,11 @@ public:
                     if (file == nullptr || file->fp == nullptr || buf == 0U) return 0U;
                     const std::size_t put = std::fwrite(arena_.guest_ptr(buf), 1U, n, file->fp);
                     if (out_n != 0U) arena_.write<std::uint32_t>(out_n, static_cast<std::uint32_t>(put));
+                    if (put < n) {
+                        saves().failed(file->fp);
+                        proc_.set_last_error(s.teb, kDiskFull);
+                        return 0U;
+                    }
                     return 1U;
                 });
             }
@@ -637,8 +707,10 @@ public:
             if (name == "FlushFileBuffers" || name == "SetEndOfFile") {
                 return reg_file(1, [this](CpuState& s) {
                     auto it = open_files_.find(rt_.stack_arg32(s, 0U));
-                    if (it != open_files_.end() && it->second.fp != nullptr) std::fflush(it->second.fp);
-                    return 1U;
+                    if (it == open_files_.end() || it->second.fp == nullptr || std::fflush(it->second.fp) == 0) return 1U;
+                    saves().failed(it->second.fp);
+                    proc_.set_last_error(s.teb, kDiskFull);
+                    return 0U;
                 });
             }
             if (name == "GetFileAttributesA") {
@@ -765,7 +837,9 @@ public:
                 return write_wstr(buf, rt_.stack_arg32(s, 0U), "C:\\Users\\Player\\Documents\\");
             });
             if (name == "GetDiskFreeSpaceExW") return reg_std(4, [this](CpuState& s) {
-                const std::uint64_t free_b = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+                std::error_code ec;
+                const auto space = std::filesystem::space(cfg_.user_docs_host_dir, ec);
+                const std::uint64_t free_b = ec ? 16ULL << 30U : static_cast<std::uint64_t>(space.available);
                 for (std::uint32_t i = 1; i <= 3; ++i) {
                     const GuestAddr p = rt_.stack_arg32(s, i);
                     if (p != 0U) arena_.write<std::uint64_t>(p, free_b);
@@ -1332,6 +1406,10 @@ private:
     }
 
     // An installed file opened for reading has `reader`, any other file `fp`.
+    static constexpr std::uint32_t kDiskFull = 112U;  // ERROR_DISK_FULL
+
+    [[nodiscard]] obs::platform::SaveWrites& saves() const { return *save_writes; }
+
     struct OpenFile {
         std::FILE* fp = nullptr;
         std::string host_path;
@@ -1453,7 +1531,7 @@ private:
                 const std::string fname = entry.path().filename().string();
                 if (!wildcard_match(mask, fname)) continue;
                 // Our copies of overwritten saves: the game lists every file here, and showed each save twice.
-                if (fname.find(".sav.bak") != std::string::npos) continue;
+                if (obs::platform::SaveWrites::is_own_file(fname)) continue;
                 if (mod_hide_list != nullptr &&
                     (mod_hide_list->is_hidden_path(fname) ||
                      mod_hide_list->is_hidden_path(entry.path().string()))) {
@@ -1564,12 +1642,49 @@ private:
         std::condition_variable cv;
         bool manual_reset = false;
         bool signaled = false;
+        std::uint32_t pulses = 0U;  // manual events: `SetEvent` also frees who waits if `ResetEvent` follows at once
     };
+
+    struct MutexObj {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread::id owner{};
+        std::uint32_t depth = 0U;  // how often its owner has it
+
+        // With `mu` held: whether the calling thread has it now.
+        [[nodiscard]] bool take() {
+            if (depth != 0U && owner != std::this_thread::get_id()) return false;
+            owner = std::this_thread::get_id();
+            ++depth;
+            return true;
+        }
+    };
+
+    std::shared_ptr<MutexObj> find_mutex(std::uint32_t h) {
+        std::lock_guard<std::mutex> lock(sync_mu_);
+        const auto it = mutexes_.find(h);
+        return it != mutexes_.end() ? it->second : nullptr;
+    }
+
+    // At the end of a guest thread, as Windows does.
+    void give_up_mutexes() {
+        {
+            std::lock_guard<std::mutex> lock(sync_mu_);
+            for (auto& [_, m] : mutexes_) {
+                std::lock_guard<std::mutex> ml(m->mu);
+                if (m->depth == 0U || m->owner != std::this_thread::get_id()) continue;
+                m->depth = 0U;
+                m->cv.notify_all();
+            }
+        }
+        wake_multi_waits();
+    }
 
     void signal(EventObj& ev) {
         {
             std::lock_guard<std::mutex> el(ev.mu);
             ev.signaled = true;
+            if (ev.manual_reset) ++ev.pulses;
             ev.cv.notify_all();
         }
         wake_multi_waits();
@@ -1643,10 +1758,11 @@ private:
     std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;
     std::mutex sync_mu_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
+    std::unordered_map<std::uint32_t, std::shared_ptr<MutexObj>> mutexes_;
     std::vector<platform::BigStackThread> worker_threads_;
     GuestAddr galaxy_obj_va_ = 0U;
     GuestAddr irrklang_obj_va_ = 0U;
-    std::mt19937 rng_{0x53454544U};
+    std::mt19937 rng_{std::random_device{}()};
     std::unordered_map<std::uint32_t, OpenFile> open_files_;
     std::unordered_map<std::uint32_t, FindState> find_handles_;
 };

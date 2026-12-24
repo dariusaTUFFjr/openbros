@@ -309,14 +309,17 @@ public:
             cursor_x_ = static_cast<std::int32_t>(std::lround(gx));
             cursor_y_ = static_cast<std::int32_t>(std::lround(gy));
         } else if (active_pointers_ == 1 && pointer_id != p0_id_) {
-            // Release a drag and enter 2-finger pinch / 2-finger tap right-click.
+            // Release a drag and enter 2-finger pinch / 2-finger tap right-click. The latter only right after the
+            // first finger, not after it dragged the map or rested on a tile.
+            const bool tap = gesture_ == GestureState::pending_tap;
             if (gesture_ == GestureState::panning) end_drag_locked(cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
             p1_id_ = pointer_id;
-            p1_x_ = gx;
-            p1_y_ = gy;
+            p1_start_x_ = p1_x_ = gx;
+            p1_start_y_ = p1_y_ = gy;
+            p1_down_ms_ = now_ms;
             pinch_start_dist_ = pinch_distance_locked();
             pinch_steps_ = 0;
-            pinch_moved_ = false;
+            pinch_moved_ = !tap;
             gesture_ = GestureState::two_finger;
             active_pointers_ = 2;
         }
@@ -356,7 +359,10 @@ public:
             push_drag_move_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
         } else if (active_pointers_ == 2) {
             const float dist = pinch_distance_locked();
-            if (std::fabs(dist - pinch_start_dist_) >= 12.0f) pinch_moved_ = true;
+            if (std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_) >= hex_cfg_.drag_threshold_px ||
+                std::hypot(p1_x_ - p1_start_x_, p1_y_ - p1_start_y_) >= hex_cfg_.drag_threshold_px) {
+                pinch_moved_ = true;
+            }
             // The game takes whole wheel steps only. The map's size follows the distance between the fingers,
             // however many events that takes; more than half a step, so that a trembling finger does nothing.
             const float level = std::log(dist / pinch_start_dist_) / std::log(hex_cfg_.pinch_step);
@@ -394,7 +400,7 @@ public:
 
         if (pointer_id != p0_id_ && pointer_id != p1_id_) return;  // a third finger
         if (active_pointers_ == 2) {
-            if (!pinch_moved_) {
+            if (!pinch_moved_ && now_ms < p1_down_ms_ + hex_cfg_.hover_hold_ms) {
                 // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
                 const std::int32_t rx = static_cast<std::int32_t>(std::lround(p0_x_));
                 const std::int32_t ry = static_cast<std::int32_t>(std::lround(p0_y_));
@@ -526,8 +532,17 @@ private:
     void end_drag_locked(std::int32_t x, std::int32_t y, std::uint32_t t) {
         if (x != cursor_x_ || y != cursor_y_) push_drag_move_locked(x, y, t);
         if (!drag_went_far_) {
-            push_drag_move_locked(x + drag_from_x_ - static_cast<std::int32_t>(std::lround(p0_start_x_)),
-                                  y + drag_from_y_ - static_cast<std::int32_t>(std::lround(p0_start_y_)), t);
+            const float way_x = static_cast<float>(drag_from_x_) - p0_start_x_;
+            const float way_y = static_cast<float>(drag_from_y_) - p0_start_y_;
+            float dx = static_cast<float>(x - drag_from_x_) + way_x;
+            float dy = static_cast<float>(y - drag_from_y_) + way_y;
+            if (std::hypot(dx, dy) < hex_cfg_.drag_threshold_px) {  // the finger went back: still not a click
+                const float longer = (hex_cfg_.drag_threshold_px + 1.0f) / std::max(1.0f, std::hypot(way_x, way_y));
+                dx = way_x * longer;
+                dy = way_y * longer;
+            }
+            push_drag_move_locked(drag_from_x_ + static_cast<std::int32_t>(std::lround(dx)),
+                                  drag_from_y_ + static_cast<std::int32_t>(std::lround(dy)), t);
         }
         emit_mouse_btn_locked(kDragButton, false, cursor_x_, cursor_y_, t);
         queue_.back().map_drag = true;
@@ -595,6 +610,8 @@ private:
     int p1_id_ = -1;
     float p0_start_x_ = 0.0f, p0_start_y_ = 0.0f;
     float p0_x_ = 0.0f, p0_y_ = 0.0f;
+    float p1_start_x_ = 0.0f, p1_start_y_ = 0.0f;
+    std::uint64_t p1_down_ms_ = 0U;
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
     std::int32_t drag_from_x_ = 0, drag_from_y_ = 0;  // where the button went down

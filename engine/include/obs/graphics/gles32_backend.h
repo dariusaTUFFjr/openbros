@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -260,7 +261,11 @@ public:
     [[nodiscard]] const AspectScaler& scaler() const noexcept { return scaler_; }
     [[nodiscard]] const DisplayMetrics& metrics() const noexcept { return scaler_.metrics(); }
 
+    // When the last frame was handed over. The wait for the screen that follows is no work.
+    [[nodiscard]] std::chrono::steady_clock::time_point frame_done() const noexcept { return frame_done_; }
+
     bool swap_buffers() {
+        frame_done_ = std::chrono::steady_clock::now();
 #if defined(OBS_HAS_GLES32)
         if (display_ != EGL_NO_DISPLAY && surface_ != EGL_NO_SURFACE) {
             return eglSwapBuffers(display_, surface_) == EGL_TRUE;
@@ -641,6 +646,7 @@ private:
     std::uint32_t bound_read_fbo_ = 0U;
     std::uint32_t active_tex_unit_ = 0U;
     std::array<std::uint32_t, 32> bound_tex_2d_{};
+    std::chrono::steady_clock::time_point frame_done_{};
     std::array<std::int32_t, 4> guest_viewport_ = {0, 0, 1920, 1080};
     std::array<std::int32_t, 4> guest_scissor_ = {0, 0, 1920, 1080};
     std::unordered_map<std::uint32_t, TexMeta> tex_meta_;

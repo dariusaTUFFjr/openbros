@@ -14,6 +14,11 @@
 #include <mutex>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "obs/recomp/guest_arena.h"
 
 namespace obs::recomp {
@@ -37,6 +42,8 @@ public:
                 list.pop_front();
                 write_header(payload, static_cast<std::uint32_t>(req), true);
                 std::memset(arena_.guest_ptr(payload), 0, req);
+                // It was not used for thousands of calls, so it has left the processor's cache: fetch the next one.
+                if (!list.empty()) __builtin_prefetch(arena_.guest_ptr(list.front() - kHeaderSize), 1);
                 return payload;
             }
         }
@@ -50,7 +57,7 @@ public:
             const std::size_t cap = it->first;
             free_by_size_.erase(it);
             write_header(payload, static_cast<std::uint32_t>(cap), true);
-            std::memset(arena_.guest_ptr(payload), 0, cap);
+            clear(payload, cap);
             return payload;
         }
 
@@ -72,6 +79,7 @@ public:
             const GuestAddr slab = arena_.alloc_region(kChunkSize);
             if (slab == 0U) return 0U;
             slab_cur_ = slab;
+            fill_pages(slab, kChunkSize);
             slab_rem_ = kChunkSize;
         }
         const GuestAddr payload = slab_cur_ + kHeaderSize;
@@ -94,6 +102,7 @@ public:
             small_free_[h.capacity / 16U].push_back(payload);
         } else {
             free_by_size_.emplace(h.capacity, payload);
+            if (h.capacity >= kReturned) clear(payload, h.capacity);  // its pages go back to the system
         }
     }
 
@@ -158,6 +167,37 @@ private:
 
     [[nodiscard]] Header read_header(GuestAddr payload) const {
         return arena_.read<Header>(payload - kHeaderSize);
+    }
+
+    static constexpr std::size_t kReturned = 1U << 20U;
+
+    // Whole pages of a large block are given back instead: they read as zero when they are used again.
+    void clear(GuestAddr payload, std::size_t size) {
+        auto* const p = static_cast<std::uint8_t*>(static_cast<void*>(arena_.guest_ptr(payload)));
+#ifndef _WIN32
+        if (size >= kReturned) {
+            static const std::uintptr_t page = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+            const auto at = reinterpret_cast<std::uintptr_t>(p);
+            const std::uintptr_t first = (at + page - 1U) / page * page, last = (at + size) / page * page;
+            if (::madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED) == 0) {
+                std::memset(p, 0, first - at);
+                std::memset(reinterpret_cast<void*>(last), 0, at + size - last);
+                return;
+            }
+        }
+#endif
+        std::memset(p, 0, size);
+    }
+
+    // All pages at once cost half as much as one after the other when they are first written.
+    void fill_pages(GuestAddr start, std::size_t size) {
+#ifndef _WIN32
+        constexpr int kPopulateWrite = 23;  // MADV_POPULATE_WRITE; older kernels refuse it, which does no harm
+        (void)::madvise(static_cast<void*>(arena_.guest_ptr(start)), size, kPopulateWrite);
+#else
+        (void)start;
+        (void)size;
+#endif
     }
 
     // Small blocks: one list per size, oldest first. A game listener that removes itself frees the list

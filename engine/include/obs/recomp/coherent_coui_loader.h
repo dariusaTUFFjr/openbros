@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "obs/platform/dir_cache.h"
 #include "obs/platform/vfs.h"
 
 #if defined(OBS_HAS_ZLIB)
@@ -112,12 +113,30 @@ public:
         return out;
     }
 
+    // At most the first `want` bytes, and the size of all. 0: there is no such file, or only `read_asset` can tell.
+    std::size_t read_start(std::string_view virtual_path, std::size_t want, std::vector<std::uint8_t>& out) const {
+        out.clear();
+        const std::string key = normalize_virtual_path(virtual_path);
+        IndexedEntry loc{};
+        std::filesystem::path root, archive;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            const auto it = index_.find(key);
+            if (it == index_.end()) return 0U;
+            loc = it->second;
+            archive = archives_[loc.archive_idx];
+            root = data_dir_;
+        }
+        if (!root.empty() && !find_loose(root, key).empty()) return 0U;
+        return extract_entry(archive, loc, out, want) ? loc.uncomp_size : 0U;
+    }
+
     // Reads `virtual_path` into `out`. Checks loose files under `<install_dir>/data/` first,
     // then the mounted ZIP/`.dat` index. Thread-safe.
     bool read_asset(std::string_view virtual_path, std::vector<std::uint8_t>& out) const {
         out.clear();
         const std::string key = normalize_virtual_path(virtual_path);
-        if (key.empty() || key.find("..") != std::string::npos || key.find(':') != std::string::npos) return false;
+        if (key.empty() || leaves_folder(key) || key.find(':') != std::string::npos) return false;
 
         std::filesystem::path loose_root;
         IndexedEntry loc{};
@@ -136,8 +155,8 @@ public:
         // 1. Loose file override under `<install_dir>/data/<key>`.
         if (!loose_root.empty()) {
             std::error_code ec;
-            const std::filesystem::path candidate = loose_root / key;
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+            const std::filesystem::path candidate = find_loose(loose_root, key);
+            if (!candidate.empty() && std::filesystem::is_regular_file(candidate, ec) && !ec) {
                 std::ifstream in(candidate, std::ios::binary | std::ios::ate);
                 if (in.is_open()) {
                     const auto sz = in.tellg();
@@ -159,6 +178,23 @@ public:
 
 private:
     static constexpr std::uint32_t kMaxAssetBytes = 256U * 1024U * 1024U;
+
+    [[nodiscard]] static bool leaves_folder(const std::string& key) {
+        return key == ".." || key.starts_with("../") || key.ends_with("/..") || key.find("/../") != std::string::npos;
+    }
+
+    // `key` is in lower case; the file may have any. Empty if there is none.
+    [[nodiscard]] std::filesystem::path find_loose(const std::filesystem::path& root, const std::string& key) const {
+        std::string dir = root.string();
+        for (std::size_t at = 0U; at < key.size();) {
+            const std::size_t end = std::min(key.find('/', at), key.size());
+            const std::string name = loose_names_.find(dir, std::string_view(key).substr(at, end - at));
+            if (name.empty()) return {};
+            dir += '/' + name;
+            at = end + 1U;
+        }
+        return dir;
+    }
 
     struct IndexedEntry {
         std::uint32_t archive_idx = 0U;
@@ -250,7 +286,8 @@ private:
 
     static bool extract_entry(const std::filesystem::path& archive_path,
                               const IndexedEntry& loc,
-                              std::vector<std::uint8_t>& out) {
+                              std::vector<std::uint8_t>& out,
+                              std::size_t want = kMaxAssetBytes) {
         std::ifstream in(archive_path, std::ios::binary);
         if (!in.is_open()) return false;
         std::uint8_t lhdr[30]{};
@@ -268,20 +305,25 @@ private:
         const std::uint64_t file_size = static_cast<std::uint64_t>(in.tellg());
         if (data_off + loc.comp_size > file_size || loc.uncomp_size > kMaxAssetBytes) return false;
 
-        std::vector<std::uint8_t> comp(loc.comp_size);
+        // Deflate never needs much more than it gives: enough for the first `want` bytes, if only those count.
+        const bool part = want < loc.uncomp_size;
+        const std::uint32_t comp_size =
+            part ? static_cast<std::uint32_t>(std::min<std::size_t>(loc.comp_size, want + want / 8U + 1024U)) : loc.comp_size;
+        std::vector<std::uint8_t> comp(comp_size);
         in.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
-        if (loc.comp_size > 0U &&
-            !in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(loc.comp_size))) {
+        if (comp_size > 0U && !in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp_size))) {
             return false;
         }
 
         if (loc.method == 0U) {
             out = std::move(comp);
+            if (part) out.resize(std::min(out.size(), want));
             return true;
         }
         if (loc.method == 8U) {
 #if defined(OBS_HAS_ZLIB)
-            out.resize(loc.uncomp_size);
+            if (loc.uncomp_size == 0U) return true;
+            out.resize(part ? want : loc.uncomp_size);
             z_stream zs{};
             zs.next_in = comp.data();
             zs.avail_in = static_cast<uInt>(comp.size());
@@ -291,10 +333,10 @@ private:
                 out.clear();
                 return false;
             }
-            const int rc = inflate(&zs, Z_FINISH);
+            const int rc = inflate(&zs, part ? Z_SYNC_FLUSH : Z_FINISH);
             const std::size_t produced = static_cast<std::size_t>(zs.total_out);
             inflateEnd(&zs);
-            if (rc != Z_STREAM_END || produced != loc.uncomp_size) {
+            if (part ? produced != want : (rc != Z_STREAM_END || produced != loc.uncomp_size)) {
                 out.clear();
                 return false;
             }
@@ -308,6 +350,7 @@ private:
     }
 
     mutable std::mutex mu_;
+    mutable obs::platform::DirCache loose_names_;
     std::filesystem::path install_dir_;
     std::filesystem::path data_dir_;
     std::vector<std::filesystem::path> archives_;
