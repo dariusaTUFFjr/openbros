@@ -88,6 +88,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var quickOptionsState by mutableStateOf(QuickOptionsState())
     private var showQuickOptions by mutableStateOf(false)
     private var showKeyboard by mutableStateOf(false)
+    private var realKeyboard by mutableStateOf(false)
     private var keyboardDown by mutableStateOf(emptySet<Int>())
     private val heldKeys = HeldKeys(KEYBOARD_MODIFIERS, ::sendKeyboardKey)
     private var stopReason by mutableStateOf<String?>(null)
@@ -250,7 +251,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     GameLoadingOverlay(visible = loading && stopReason == null)
                     stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                     val gameInFront = !loading && !showQuickOptions && stopReason == null
-                    ScreenKeyboardButton(gameInFront && quickOptionsState.keyboardButton && !showKeyboard) { showKeyboard = true }
+                    ScreenKeyboardButton(gameInFront && quickOptionsState.keyboardButton && !showKeyboard && !realKeyboard) { showKeyboard = true }
                     ScreenKeyboard(
                         visible = gameInFront && showKeyboard,
                         down = keyboardDown,
@@ -296,6 +297,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         }
 
         setContentView(rootContainer)
+        lookForRealKeyboard(resources.configuration)
         applyQuickOptions(quickOptionsState)
         getSystemService(PowerManager::class.java)?.addThermalStatusListener(mainExecutor, onHeat)
     }
@@ -533,6 +535,15 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         configureFullscreenAndCutouts()
+        lookForRealKeyboard(newConfig)
+    }
+
+    /** With a real keyboard connected ours goes away. The options still open it, for keys that a small one lacks. */
+    private fun lookForRealKeyboard(config: Configuration) {
+        val connected = config.keyboard == Configuration.KEYBOARD_QWERTY &&
+            config.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES
+        if (connected && !realKeyboard && showKeyboard) hideKeyboard()
+        realKeyboard = connected
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {

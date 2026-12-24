@@ -71,7 +71,7 @@ Holding View (Select) on a gamepad or pressing F11 opens it too.
 
 **Keyboard.** A real keyboard works as on a PC, also for the keys that mods add. Without one, **Show Keyboard** in
 **OpenBros Options** puts a PC keyboard on the screen. Tap Ctrl, Alt or Shift and then another key for a
-combination, or tap something in the game while one of them is lit.
+combination, or tap something in the game while one of them is lit. It goes away when you connect a real one.
 
 **Menu size.** The game's menus are sized for your screen. Switch **Scaled menus** off in the options to have them as
 small as on a PC.
