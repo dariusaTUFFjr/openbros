@@ -643,7 +643,12 @@ class CoherentWebViewBridge(
                 var over = block.scrollWidth - block.clientWidth;
                 if (over > 1 && block.childElementCount === 0 && getComputedStyle(block).overflowX === 'hidden' && !block.closest('input,textarea')) {
                     jobs.push([block, 'font-size', Math.max(0.7, block.clientWidth / block.scrollWidth) * parseFloat(s.fontSize) + 'px']);
+                    continue;
                 }
+                // A line that is only a little too long for its list, which gets a second scroll bar from it.
+                var list = s.whiteSpace === 'nowrap' && block.closest('.aciSb_cnt');
+                var past = list ? t.right + 2 - list.getBoundingClientRect().right : 0;
+                if (past > 2 && past < 0.15 * t.width) jobs.push([block, 'font-size', (1 - past / t.width) * parseFloat(s.fontSize) + 'px']);
             } else {
                 var edge = 2.6 * r, right = b.right - t.right, left = t.left - b.left;
                 if (right < 1.7 * r && right > -r) jobs.push([block, 'padding-right', parseFloat(getComputedStyle(block).paddingRight) + edge - right + 'px']);
