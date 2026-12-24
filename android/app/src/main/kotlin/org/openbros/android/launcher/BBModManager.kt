@@ -98,23 +98,23 @@ object BBModManager {
             .associateWith(ModPacks::scriptsIn)
         val chosen = ModPacks.of(profileName)?.let { ModPacks.choose(it, zips) }
         return zips.map { (file, scripts) ->
-                val lower = file.name.lowercase()
-                val isFramework = lower.contains("mod_hooks") || lower.contains("msu") ||
-                    lower.contains("modern_hooks") || lower.contains("stdlib")
-                val enabled = when {
-                    isVanilla -> false
-                    chosen != null -> file.name in chosen
-                    else -> !hidden.contains(lower)
-                }
-                BBModEntry(
-                    fileName = file.name,
-                    displayName = ModPacks.nameOf(scripts) ?: prettifyModName(file.name),
-                    sizeBytes = file.length(),
-                    enabled = enabled,
-                    isFramework = isFramework,
-                    scripts = scripts
-                )
+            val lower = file.name.lowercase()
+            val isFramework = lower.contains("mod_hooks") || lower.contains("msu") ||
+                lower.contains("modern_hooks") || lower.contains("stdlib")
+            val enabled = when {
+                isVanilla -> false
+                chosen != null -> file.name in chosen
+                else -> !hidden.contains(lower)
             }
+            BBModEntry(
+                fileName = file.name,
+                displayName = ModPacks.nameOf(scripts) ?: prettifyModName(file.name),
+                sizeBytes = file.length(),
+                enabled = enabled,
+                isFramework = isFramework,
+                scripts = scripts
+            )
+        }
     }
 
     /**

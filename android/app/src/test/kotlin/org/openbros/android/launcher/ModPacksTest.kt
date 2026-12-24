@@ -47,8 +47,7 @@ class ModPacksTest {
         assertEquals(setOf("mod_reforged_core.zip", "MSU-479-1-9-0-1750000000.zip", "mod_modern_hooks.zip"), on("Reforged"))
         assertEquals(emptySet<String>(), on("Vanilla"))
         assertEquals(6, on("Custom").size)
-        assertTrue(ModPacks.clash(mods("Custom")))
-        assertFalse(ModPacks.clash(mods("Legends")))
+        assertEquals(2, ModPacks.active(mods("Custom")).size)
     }
 
     @Test
