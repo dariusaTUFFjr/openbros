@@ -144,6 +144,8 @@ t('U','mov ecx,31; 1: mov al,[esi]; mov [esi+3],al; inc esi; dec ecx; jnz 1b','l
 t('ASPOC','mov eax,0x80000000; or ecx,-1; cdq; idiv ecx','ovf')
 t('ASPOCZ','imul eax,edx; mov ecx,eax; mov eax,0x66666667; imul ecx; sar edx,2; mov eax,edx; shr eax,31; add eax,edx','div10')
 t('ASPOCZ','mul edx; add eax,ecx; adc edx,ebx; shrd eax,edx,7; shr edx,7','u64')
+# UA changes neither ebx nor xmm3 and leaves them alone, UB changes both, the caller only reads them.
+t('A','call UA; movups xmmword ptr [edi],xmm3; mov dword ptr [edi+16],ebx; jmp 9f; .p2align 4; ENT UA: test eax,eax; js 1f; call UB; 1: movaps xmm4,xmm3; ret; .p2align 4; ENT UB: paddd xmm3,xmm1; lea ebx,[ebx+ecx]; ret; 9: nop','unchanged')
 t('ASPO','movmskps eax,xmm0; cvttss2si ecx,xmm1; test ecx,ecx; sete dl','misc1')
 t('A','sub eax,edx; cmovs eax,ecx; cmp eax,ebx; cmovg eax,ebx','clamp')
 t('A','stmxcsr dword ptr [edi]; and dword ptr [edi],-0x6041; or dword ptr [edi],0x4000; ldmxcsr dword ptr [edi]; cvtss2si eax,xmm0; cvtsi2ss xmm1,ecx','rounding')

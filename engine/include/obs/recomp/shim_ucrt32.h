@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -66,6 +67,15 @@ inline std::string format_guest_printf(const GuestArena& arena, const std::strin
             continue;
         }
         ++i;
+        // Plain numbers: scripts turn very many of them into text.
+        if (i < fmt.size() && (fmt[i] == 'd' || fmt[i] == 'i' || fmt[i] == 'u')) {
+            char digits[12];
+            const std::uint32_t v = next_u32();
+            const auto end = fmt[i++] == 'u' ? std::to_chars(digits, digits + sizeof(digits), v)
+                                             : std::to_chars(digits, digits + sizeof(digits), static_cast<std::int32_t>(v));
+            out.append(digits, end.ptr);
+            continue;
+        }
         // `*` widths and precisions are read from the arguments and written into the host format.
         std::string spec = "%";
         while (i < fmt.size() && std::strchr("-+ #0", fmt[i]) != nullptr) spec.push_back(fmt[i++]);

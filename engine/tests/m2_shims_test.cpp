@@ -155,6 +155,15 @@ void test_heap_and_ucrt_and_seh() {
     cpu.gpr[4] += 28U;
     CHECK(arena.read_cstr(buf_va) == "[Bat|0007]");
 
+    // Plain numbers take a shorter way.
+    arena.write<std::uint32_t>(va_list + 0U, 0x80000000U);
+    arena.write<std::uint32_t>(va_list + 4U, 0xFFFFFFFFU);
+    arena.write<std::uint32_t>(va_list + 8U, 0xFFFFFFFFU);
+    arena.write<std::uint32_t>(va_list + 12U, 0U);
+    call_import(rt, cpu, 0x00600008U, {0U, 0U, buf_va, 128U, heap.alloc_cstr("%d,%i,%u,%d%%"), 0U, va_list});
+    cpu.gpr[4] += 28U;
+    CHECK(arena.read_cstr(buf_va) == "-2147483648,-1,4294967295,0%");
+
     CHECK(ucrt.bind(0x0060000CU, "__stdio_common_vsscanf"));
     {   // An abort says where it came from: only what follows a call counts.
         CHECK(ucrt.bind(0x00600010U, "abort"));

@@ -100,6 +100,9 @@ public:
     llvm::Value* state_ptr(std::size_t offset);
     void flush();
     void reload();
+    // Call once the function is complete. A register that it never changes itself holds what the state holds,
+    // from the entry on and after every call: takes out the writes of such registers to the state.
+    void drop_unchanged_stores();
     llvm::CallInst* call_hook(std::size_t offset, llvm::ArrayRef<llvm::Value*> extra,
                               llvm::ArrayRef<llvm::Type*> extra_types, llvm::Type* ret = nullptr);
     void emit_unsupported(std::uint32_t va, const std::string& what);
@@ -114,6 +117,10 @@ public:
     llvm::AllocaInst* fpu_sw_slot = nullptr;
     llvm::AllocaInst* fpu_cw_slot = nullptr;
     bool uses_x87 = false;
+
+private:
+    std::vector<llvm::StoreInst*> kept_;     // `flush`: slot -> state
+    std::set<const llvm::User*> restored_;  // `reload`: state -> slot
 };
 
 Lifted lift_int(Ctx& c, const DInsn32& d);

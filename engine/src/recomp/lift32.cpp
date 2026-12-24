@@ -3,6 +3,7 @@
 
 #include "lift32.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -435,7 +436,7 @@ void Ctx::write(const DInsn32& d, int i, llvm::Value* v) {
 
 void Ctx::flush() {
     for (int i = 0; i < 8; ++i) {
-        B.CreateStore(gpr32(i), state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U));
+        kept_.push_back(B.CreateStore(gpr32(i), state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U)));
     }
     for (int i = image.private_flags ? static_cast<int>(DF) : 0; i < kFlagCount; ++i) {
         B.CreateStore(B.CreateZExt(flag(static_cast<Flag>(i)), B.getInt8Ty()),
@@ -445,6 +446,7 @@ void Ctx::flush() {
         llvm::StoreInst* s =
             B.CreateStore(xmm_vec(i), state_ptr(cpu_offset::xmm + static_cast<std::size_t>(i) * 16U));
         s->setAlignment(llvm::Align(16));
+        kept_.push_back(s);
     }
     if (uses_x87) {
         for (int i = 0; i < 8; ++i) {
@@ -461,8 +463,8 @@ void Ctx::flush() {
 
 void Ctx::reload() {
     for (int i = 0; i < 8; ++i) {
-        set_gpr32(i, B.CreateLoad(B.getInt32Ty(),
-                                  state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U)));
+        restored_.insert(B.CreateStore(
+            B.CreateLoad(B.getInt32Ty(), state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U)), gpr_slot[i]));
     }
     for (int i = 0; i < kFlagCount; ++i) {
         llvm::Value* b = B.CreateLoad(B.getInt8Ty(), state_ptr(kFlagOffset[i]));
@@ -471,7 +473,7 @@ void Ctx::reload() {
     for (int i = 0; i < 8; ++i) {
         llvm::LoadInst* l = B.CreateLoad(v2i64(), state_ptr(cpu_offset::xmm + static_cast<std::size_t>(i) * 16U));
         l->setAlignment(llvm::Align(16));
-        B.CreateStore(l, xmm_slot[i]);
+        restored_.insert(B.CreateStore(l, xmm_slot[i]));
     }
     if (uses_x87) {
         for (int i = 0; i < 8; ++i) {
@@ -485,6 +487,22 @@ void Ctx::reload() {
         set_fpu_sw(B.CreateLoad(B.getInt16Ty(), state_ptr(cpu_offset::fpu_sw)));
         set_fpu_top(B.CreateLoad(B.getInt8Ty(), state_ptr(cpu_offset::fpu_top)));
     }
+}
+
+void Ctx::drop_unchanged_stores() {
+    const auto unchanged = [this](const llvm::Value* slot) {
+        return std::all_of(slot->user_begin(), slot->user_end(), [this](const llvm::User* u) {
+            return llvm::isa<llvm::LoadInst>(u) || restored_.count(u) != 0U;
+        });
+    };
+    for (llvm::StoreInst* s : kept_) {
+        const auto* from = llvm::dyn_cast<llvm::LoadInst>(s->getValueOperand());
+        if (from != nullptr && llvm::isa<llvm::AllocaInst>(from->getPointerOperand()) &&
+            unchanged(from->getPointerOperand())) {
+            s->eraseFromParent();
+        }
+    }
+    kept_.clear();
 }
 
 llvm::CallInst* Ctx::call_hook(std::size_t offset, llvm::ArrayRef<llvm::Value*> extra,
@@ -884,6 +902,7 @@ struct Pe32Translator::Impl {
             }
         }
 
+        c.drop_unchanged_stores();
         if (ok) {
             ++report.lifted;
         } else {

@@ -38,6 +38,7 @@
 #include "obs/recomp/game_versions.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_image.h"
@@ -218,9 +219,17 @@ int main(int argc, char** argv) {
     }
     obs::recomp::shim::OpenGl32Shim gl_shim(rt, heap, gles);
     obs::audio::StereoMixer audio_mixer;
+    obs::recomp::CouiAssetArchive sounds;  // the game ends if it cannot load one
+    (void)sounds.mount(install_dir);
     obs::recomp::shim::IrrKlangShim irrklang(rt, heap, audio_mixer);
+    irrklang.load_audio_file = [&sounds](const std::string& path, std::vector<std::uint8_t>& out) {
+        return sounds.read_asset(path, out);
+    };
+    irrklang.read_start = [&sounds](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
+        return sounds.read_start(path, want, out);
+    };
     obs::recomp::shim::CoherentUigtShim coherent(rt, heap);
-    coherent.auto_fire_registration_finished = true;
+    coherent.auto_fire_registration_finished = calls_path.empty();  // a replay registers its screens first
     coherent.on_load_url = [](const std::string& url) {
         std::printf("[coherent] LoadURL: %s\n", url.c_str());
         std::fflush(stdout);
