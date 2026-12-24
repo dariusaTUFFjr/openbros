@@ -146,9 +146,11 @@ internal class GameController(
         if (!active) return true
         if (dx != 0) padX = if (down) dx else 0
         if (dy != 0) padY = if (down) dy else 0
+        // At once, not with the next picture: a short press may be over by then.
+        if (dx != 0 || dy != 0) directions()
         when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_L2 -> triggers[0] = down
-            KeyEvent.KEYCODE_BUTTON_R2 -> triggers[1] = down
+            KeyEvent.KEYCODE_BUTTON_L2 -> { triggers[0] = down; triggers() }
+            KeyEvent.KEYCODE_BUTTON_R2 -> { triggers[1] = down; triggers() }
             KeyEvent.KEYCODE_BUTTON_Y -> if (mode == Mode.BATTLE) holdToEndTurn(down) else if (down) press(event.keyCode)
             else -> if (down) press(event.keyCode)
         }
@@ -258,7 +260,10 @@ internal class GameController(
         if (meant) use(device)
         if (!active) return true
         leftX = lx; leftY = ly; rightX = rx; rightY = ry
-        hatX = hx; hatY = hy
+        if (hx != hatX || hy != hatY) {
+            hatX = hx; hatY = hy
+            directions()
+        }
         if (has(MotionEvent.AXIS_LTRIGGER) || has(MotionEvent.AXIS_BRAKE)) triggers[0] = lt > if (triggers[0]) 0.3f else 0.5f
         if (has(MotionEvent.AXIS_RTRIGGER) || has(MotionEvent.AXIS_GAS)) triggers[1] = rt > if (triggers[1]) 0.3f else 0.5f
         return true
