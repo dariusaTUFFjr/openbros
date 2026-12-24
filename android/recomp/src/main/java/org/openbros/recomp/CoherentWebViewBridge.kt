@@ -255,6 +255,9 @@ class CoherentWebViewBridge(
     var onPadMode: (String) -> Unit = {}
     var onPadFocus: (fx: Float, fy: Float) -> Unit = { _, _ -> }
     var onPadBack: () -> Unit = {}
+
+    /** "OpenBros Options" in the game's own menu. */
+    var onOpenOptions: () -> Unit = {}
     var onPadTick: (strength: Int) -> Unit = {}
 
     /** A command for `ControllerPage`; `args` as JavaScript. */
@@ -276,6 +279,11 @@ class CoherentWebViewBridge(
         @JavascriptInterface
         fun padBack() {
             webView.post { onPadBack() }
+        }
+
+        @JavascriptInterface
+        fun openOptions() {
+            webView.post { onOpenOptions() }
         }
 
         @JavascriptInterface
@@ -763,6 +771,28 @@ class CoherentWebViewBridge(
 
                 // Installed before jQuery's own handler: the page's scripts have run, `ready` has not.
                 document.addEventListener('DOMContentLoaded', function() { window.OpenBrosNative.pageReady(); });
+
+                // Our options are an entry of the game's own menu: in the main menu, on the map and in battle.
+                document.addEventListener('DOMContentLoaded', function() {
+                    var menu = window.MainMenuModule && window.MainMenuModule.prototype;
+                    if (!menu) return;
+                    ['createMainMenuButtons', 'createWorldMapMenuButtons', 'createTacticalMapMenuButtons'].forEach(function(name) {
+                        var original = menu[name];
+                        if (typeof original !== 'function') return;
+                        menu[name] = function() {
+                            var result = original.apply(this, arguments);
+                            try {
+                                var row = window.jQuery('<div class="row"><div class="l-center"></div></div>');
+                                var before = this.mButtonContainer.find('.divider').last();
+                                if (before.length) before.before(row); else this.mButtonContainer.append(row);
+                                row.children().createTextButton('OpenBros Options', function() {
+                                    window.OpenBrosNative.openOptions();
+                                }, '', 4);
+                            } catch (e) { console.error('No entry for the options: ' + e); }
+                            return result;
+                        };
+                    });
+                });
 
                 function isTextField(el) {
                     return !!el && (el.tagName === 'TEXTAREA' || el.isContentEditable ||

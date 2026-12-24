@@ -155,7 +155,7 @@ private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState)
             }
         }
         Text(
-            "More is smoother, but warms the phone and uses more battery.",
+            "More is smoother, but the phone gets warmer.",
             color = colors.textSecondary,
             style = MaterialTheme.typography.bodySmall,
         )

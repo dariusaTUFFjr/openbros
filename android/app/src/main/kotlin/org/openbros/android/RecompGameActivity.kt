@@ -233,6 +233,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             screen = { currentSurfaceWidth to currentSurfaceHeight },
         )
 
+        coherentBridge.onOpenOptions = { if (!showQuickOptions) toggleQuickOptions() }
+
         overlayContainer = FrameLayout(this)
         composeHud = ComposeView(this).apply {
             setContent {
@@ -240,7 +242,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                     if (loading && stopReason == null) GameLoadingOverlay()
                     stopReason?.let { GameStoppedOverlay(details = it, onLeave = { finish() }) }
                     QuickOptionsOverlay(
-                        visible = showQuickOptions,
+                        visible = showQuickOptions && stopReason == null,
                         state = quickOptionsState,
                         onUpdate = ::applyQuickOptions,
                         onDismiss = { if (showQuickOptions) toggleQuickOptions() },
@@ -509,11 +511,13 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private val ownWindowOpen get() = showQuickOptions || stopReason != null
 
     private fun toggleQuickOptions() {
+        if (stopReason != null) return // the game is gone, there is nothing to change
         showQuickOptions = !showQuickOptions
         if (showQuickOptions) {
             controller.leave()
             composeHud.requestFocus()
         } else {
+            QuickOptionsStore.save(filesDir, quickOptionsState)
             coherentWebView.requestFocus()
         }
     }

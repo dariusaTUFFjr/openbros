@@ -211,6 +211,7 @@ void test_heap_and_ucrt_and_seh() {
 
 int g_wnd_creates = 0;
 int g_wnd_messages = 0;
+int g_wnd_destroys = 0;
 std::uint32_t g_wnd_create_param = 0U;
 
 void fake_wnd_proc(obs::recomp::CpuState* s) {
@@ -221,6 +222,7 @@ void fake_wnd_proc(obs::recomp::CpuState* s) {
         g_wnd_create_param = rt->arena().read<std::uint32_t>(rt->stack_arg32(*s, 3U));
     }
     if (msg == 0x0405U) ++g_wnd_messages;
+    if (msg == 0x0002U) ++g_wnd_destroys;
     s->gpr[0] = msg == 0x0405U ? rt->stack_arg32(*s, 2U) + 1U : 0U;
     rt->return_from_import(*s, 16U);  // stdcall, 4 arguments
 }
@@ -309,6 +311,15 @@ void test_window_procedure() {
     call_import(rt, cpu, 0x00602008U, {hwnd, 0x0405U, 41U, 0U});
     CHECK(cpu.gpr[0] == 42U);
     CHECK(g_wnd_messages == 1);
+    // A window of another class is not the game's, and the game's ends only once.
+    CHECK(win32.bind(0x00602010U, "USER32.dll", "CreateWindowExA"));
+    CHECK(win32.bind(0x00602014U, "USER32.dll", "DestroyWindow"));
+    const auto other_class = heap.alloc_cstr("STATIC");
+    call_import(rt, cpu, 0x00602010U, {0U, other_class, 0U, 0U, 0U, 0U, 1U, 1U, 0U, 0U, 0U, 0U});
+    const std::uint32_t hidden = cpu.gpr[0];
+    CHECK(hidden != 0U && hidden != hwnd && g_wnd_creates == 1);
+    for (const std::uint32_t gone : {hidden, hwnd, hwnd, hidden}) call_import(rt, cpu, 0x00602014U, {gone});
+    CHECK(g_wnd_destroys == 1);
     // The 64-bit distance takes two stack slots: 5 slots leave the stack.
     call_import(rt, cpu, 0x0060200CU, {0x9999U, 0U, 0U, 0U, 0U});
     CHECK(cpu.gpr[4] == esp);

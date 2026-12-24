@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "obs/platform/archive_reader.h"
@@ -1164,14 +1165,25 @@ public:
             if (name == "RegisterClassW") {
                 return reg_std(1, [this](CpuState& s) {
                     const GuestAddr wc = rt_.stack_arg32(s, 0U);
-                    if (wc != 0U) wnd_proc_ = arena_.read<std::uint32_t>(wc + 4U);  // WNDCLASSW::lpfnWndProc
+                    if (wc != 0U) {
+                        wnd_proc_ = arena_.read<std::uint32_t>(wc + 4U);  // WNDCLASSW::lpfnWndProc
+                        const GuestAddr class_name = arena_.read<std::uint32_t>(wc + 36U);
+                        wnd_class_ = class_name != 0U ? read_wstr(class_name) : std::string();
+                    }
                     return 0xC001U;
                 });
             }
             if (name == "UnregisterClassW") return reg_std(2, [](CpuState&) { return 1U; });
             if (name == "CreateWindowExA" || name == "CreateWindowExW") {
-                return reg_std(12, [this](CpuState& s) {
+                return reg_std(12, [this, wide = name.back() == 'W'](CpuState& s) {
                     ++create_window_count;
+                    // The graphics library also makes hidden "STATIC" windows, which live longer than the game's own:
+                    // their end must not reach it.
+                    const GuestAddr cls = rt_.stack_arg32(s, 1U);
+                    const bool by_name = cls >= 0x10000U;  // otherwise what `RegisterClassW` returned
+                    if (by_name && (wide ? read_wstr(cls) : arena_.read_cstr(cls)) != wnd_class_) {
+                        return kHwnd + static_cast<std::uint32_t>(create_window_count) * 2U;
+                    }
                     // WM_CREATE carries a CREATESTRUCT: the window class keeps `lpCreateParams` as its
                     // object pointer and ignores every later message without it.
                     CpuState at = s;
@@ -1183,6 +1195,7 @@ public:
                     }
                     (void)call_wnd_proc(at, wnd_proc_, kHwnd, 0x0001U, 0U, cs);
                     if (at.unwind_esp != 0U) s = at;
+                    window_open_ = true;
                     return kHwnd;
                 });
             }
@@ -1243,7 +1256,8 @@ public:
             }
             if (name == "DestroyWindow") {
                 return reg_std(1, [this](CpuState& s) {
-                    (void)call_wnd_proc(s, wnd_proc_, rt_.stack_arg32(s, 0U), 0x0002U, 0U, 0U);  // WM_DESTROY
+                    if (rt_.stack_arg32(s, 0U) != kHwnd || !std::exchange(window_open_, false)) return 1U;
+                    (void)call_wnd_proc(s, wnd_proc_, kHwnd, 0x0002U, 0U, 0U);  // WM_DESTROY
                     return 1U;
                 });
             }
@@ -1780,6 +1794,8 @@ private:
     std::uint64_t multi_signals_ = 0U;
     std::recursive_mutex files_mu_;
     std::uint32_t wnd_proc_ = 0U;  // guest WNDPROC of the single game window
+    std::string wnd_class_;
+    bool window_open_ = false;
     std::unordered_map<std::uint32_t, std::uint32_t> window_longs_;
     std::mutex sync_mu_;
     std::unordered_map<std::uint32_t, std::shared_ptr<EventObj>> events_;
