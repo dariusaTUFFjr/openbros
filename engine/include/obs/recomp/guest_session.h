@@ -233,7 +233,9 @@ public:
             set_pointer_over_menu(rt_->arena(), over_menu);
         };
         coherent_->on_trigger_event = [this, &input_hub](const std::string& name, const std::string& args) {
-            if (tile_info_.pass(name, args, input_hub.marks_no_tile()) && cbs_.on_trigger_event) cbs_.on_trigger_event(name, args);
+            if (!cbs_.on_trigger_event) return;
+            tile_info_.pass(name, args, input_hub.marks_no_tile(),
+                            [&](std::string_view a) { cbs_.on_trigger_event(name, std::string(a)); });
         };
         coherent_->on_resolve_call = cbs_.on_resolve_call;
 

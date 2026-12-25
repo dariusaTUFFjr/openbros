@@ -344,14 +344,23 @@ void test_tile_info() {
     using namespace obs::recomp::shim;
     const auto call = [](const char* what) { return std::string(R"(["TooltipScreen","TooltipModule",")") + what + "\",{\"X\":1}]"; };
     TileInfo info;
-    CHECK(!info.pass("callFromSQ", call("mouseEnterTile"), true) && !info.pass("callFromSQ", call("mouseHoverTile"), true));
-    CHECK(!info.must_close(true));  // nothing was shown
-    CHECK(info.pass("callFromSQ", call("mouseEnterTile"), false));
+    std::vector<std::string> got;
+    const auto pass = [&](const std::string& args, bool busy, const char* name = "callFromSQ") {
+        got.clear();
+        info.pass(name, args, busy, [&](std::string_view a) { got.emplace_back(a); });
+        return got.size();
+    };
+    const std::string enter = call("mouseEnterTile"), hover = call("mouseHoverTile"), leave(TileInfo::kLeaveTile);
+    CHECK(pass(hover, false) == 1U && !info.must_close(true));  // no tile was named
+    CHECK(pass(enter, true) == 0U && pass(hover, true) == 0U && !info.must_close(true));
+    CHECK(pass(hover, false) == 2U && got[0] == enter && got[1] == hover);  // now the finger rests
+    CHECK(pass(hover, false) == 1U);
     CHECK(!info.must_close(false) && info.must_close(true) && !info.must_close(true));
-    CHECK(info.pass("callFromSQ", call("mouseEnterTile"), false));
-    CHECK(info.pass("callFromSQ", std::string(TileInfo::kLeaveTile), true) && !info.must_close(true));
-    CHECK(info.pass("callFromSQ", R"(["WorldScreen","","mouseEnterTile"])", true));
-    CHECK(info.pass("preloadImage", call("mouseEnterTile"), true) && info.pass("callFromSQ", "", true));
+    CHECK(pass(hover, true) == 0U && pass(hover, false) == 2U);  // it rests again on the same tile
+    CHECK(pass(leave, true) == 1U && !info.must_close(true) && pass(hover, false) == 1U);
+    CHECK(pass(enter, false) == 1U && info.must_close(true));
+    CHECK(pass(R"(["WorldScreen","","mouseEnterTile"])", true) == 1U);
+    CHECK(pass(enter, true, "preloadImage") == 1U && pass("", true) == 1U);
 
     // A finger that creeps does not rest until it stops; a trembling one does.
     InputHub hub;
