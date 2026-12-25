@@ -32,6 +32,8 @@
 #include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
+#include "obs/recomp/native_map_walk.h"
+#include "obs/recomp/native_sprite_quad.h"
 #include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
@@ -409,6 +411,8 @@ int main(int argc, char** argv) {
 
     std::printf("[native] archive search: %s\n", obs::recomp::native_archive::install(rt, arena) ? "native" : "translated");
     std::printf("[native] sprite sort: %s\n", obs::recomp::native_sprite_sort::install(rt, arena) ? "native" : "translated");
+    std::printf("[native] sprite corners: %s\n", obs::recomp::native_sprite_quad::install(rt, arena) ? "native" : "translated");
+    std::printf("[native] map walk: %s\n", obs::recomp::native_map_walk::install(rt, arena) ? "native" : "translated");
     std::printf("[native] PNG loader: %s\n", obs::recomp::native_image::install(rt, arena, heap) ? "native" : "translated");
     rt.link();
 

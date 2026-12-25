@@ -28,6 +28,8 @@
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
+#include "obs/recomp/native_map_walk.h"
+#include "obs/recomp/native_sprite_quad.h"
 #include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/runtime.h"
@@ -1087,6 +1089,131 @@ void test_sprite_sort() {
     CHECK(!obs::recomp::native_sprite_sort::sort(many.data(), many.data() + many.size(), 0));
 }
 
+// One plain sprite, and which ones go to the original. (All fields of real sprites were compared with what the
+// game's own code writes, which is not in this repository.)
+void test_sprite_quad() {
+    using namespace obs::recomp;
+    namespace quad = native_sprite_quad;
+    GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    GuestHeap heap(arena);
+    Runtime rt(arena);
+    CHECK(arena.commit_range(0x00529000U, 0x2000U, &err));
+    CHECK(arena.commit_range(0x00666000U, 0x1000U, &err));
+    static int originals = 0;
+    originals = 0;
+    const FnRow row{quad::detail::kWriteQuad, 0U, [](CpuState* s) {
+                        ++originals;
+                        s->gpr[4] += 12U;
+                    }};
+    rt.add_table(&row, 1U);
+    CHECK(!quad::install(rt, arena));  // other code is there
+    CHECK(quad::install(rt, arena, quad::detail::code_hash(arena, quad::detail::kWriteQuad, quad::detail::kWriteQuadEnd)));
+
+    const GuestAddr stack = heap.alloc(4096U, true) + 2048U;
+    const GuestAddr sprite = heap.alloc(0xA0U, true), item = heap.alloc(0x40U, true), brush = heap.alloc(0x40U, true);
+    const GuestAddr frames = heap.alloc(quad::detail::kFrameSize * 2U, true), textures = heap.alloc(0xC0U, true);
+    const GuestAddr renderer = heap.alloc(0xE0U, true), batch = heap.alloc(0x60U, true), out = heap.alloc(1024U, true);
+    arena.write<std::uint32_t>(quad::detail::kRenderer, renderer);
+    arena.write<std::uint32_t>(renderer + 0xD8U, 2U);
+    arena.write<std::uint32_t>(sprite, item);
+    arena.write<std::uint32_t>(sprite + 4U, brush);
+    arena.write<std::uint32_t>(brush + 0x34U, frames);
+    arena.write<std::uint32_t>(item + 0x30U, textures);
+    arena.write<std::uint32_t>(sprite + 0x68U, 1U);  // the second frame
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        static constexpr float kFrame[8] = {0.25F, 0.5F, 0.125F, 0.75F, -8.0F, 8.0F, -4.0F, 12.0F};
+        arena.write<float>(frames + quad::detail::kFrameSize + i * 4U, kFrame[i]);
+    }
+    for (const std::uint32_t at : {0x30U, 0x34U, 0x38U}) arena.write<float>(sprite + at, 1.0F);
+    arena.write<float>(sprite + 0x10U, 100.0F);
+    arena.write<float>(sprite + 0x14U, 50.0F);
+    arena.write<float>(sprite + 0x2CU, 2.0F);
+    arena.write<std::uint32_t>(sprite + 0x18U, 0xFF112233U);
+    CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    const auto write = [&](std::uint32_t flags, std::uint32_t texture) {
+        for (std::uint32_t at = 0; at < 0x54U; at += 4U) arena.write<std::uint32_t>(batch + at, at < 0x4CU ? out + at * 12U : 0U);
+        arena.write<std::uint32_t>(sprite + 0x98U, flags);
+        arena.write<std::uint32_t>(item + 0x10U, texture);
+        arena.write<std::uint32_t>(stack + 4U, batch);
+        cpu.gpr[1] = sprite;
+        cpu.gpr[4] = stack;
+        rt.find(quad::detail::kWriteQuad)(&cpu);
+        CHECK(cpu.gpr[4] == stack + 12U);
+    };
+    const auto corner = [&](std::uint32_t i, float x, float y) {
+        return arena.read<float>(out + i * 12U) == x && arena.read<float>(out + i * 12U + 4U) == y;
+    };
+    write(0U, 7U);
+    CHECK(originals == 0);
+    CHECK(corner(0U, 84.0F, 74.0F) && corner(1U, 84.0F, 42.0F) && corner(2U, 116.0F, 42.0F) && corner(3U, 116.0F, 74.0F));
+    CHECK(arena.read<std::uint32_t>(out + 0x0CU * 12U + 12U) == 0xFF112233U);
+    CHECK(arena.read<float>(out + 0x14U * 12U + 4U) == 0.75F);
+    CHECK(arena.read<std::uint16_t>(out + 0x08U * 12U + 8U) == 3U);
+    CHECK(arena.read<std::uint32_t>(batch + 0x4CU) == 4U && arena.read<std::uint32_t>(batch + 0x50U) == 6U);
+    CHECK(arena.read<std::uint32_t>(batch) == out + 48U);
+    write(1U << 10U, 9U);  // mirrored, and with another texture
+    CHECK(originals == 0 && corner(0U, 116.0F, 74.0F) && arena.read<std::uint8_t>(out + 0x3CU * 12U) == 1U);
+    CHECK(arena.read<std::uint32_t>(textures + 0x9CU) == 2U);
+    write(0U, 11U);  // no room for a third texture
+    CHECK(originals == 1);
+    write(0x00100000U, 7U);  // fades into another color
+    CHECK(originals == 2);
+    arena.write<float>(sprite + 0x40U, 30.0F);  // turned
+    write(0U, 7U);
+    CHECK(originals == 3);
+}
+
+// Asking for the objects ahead must change nothing, and must not follow the pointers that the original leaves alone.
+void test_map_walk() {
+    using namespace obs::recomp;
+    namespace walk = native_map_walk::detail;
+    GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    GuestHeap heap(arena);
+    Runtime rt(arena);
+    CHECK(!native_map_walk::install(rt, arena));  // the game is not there
+    static int originals = 0;
+    originals = 0;
+    walk::g_original.store([](CpuState*) { ++originals; });
+
+    const GuestAddr stack = heap.alloc(64U, true), view = heap.alloc(16U, true), piece = heap.alloc(0x40U, true);
+    const GuestAddr end = heap.alloc(16U, true), table = heap.alloc(0x40U, true);
+    arena.write<std::uint32_t>(stack + 8U, view);
+    arena.write<std::uint32_t>(piece + 0x18U, end);
+    arena.write<std::uint32_t>(table + 0x28U, walk::kDrawThing);
+    GuestAddr before = end;
+    // Drawn; hidden without a sprite; shown without a sprite; and more than the helper has room for.
+    for (std::uint32_t i = 0; i < 300U; ++i) {
+        const GuestAddr node = heap.alloc(16U, true), object = heap.alloc(0x40U, true);
+        const GuestAddr sprite = i == 1U || i == 2U ? 0U : heap.alloc(0xA0U, true);
+        arena.write<std::uint32_t>(before, node);
+        arena.write<std::uint32_t>(node, end);
+        arena.write<std::uint32_t>(node + 0x0CU, object);
+        arena.write<std::uint32_t>(object, table);
+        arena.write<std::uint32_t>(object + 0x30U, i == 1U ? 0U : 4U);
+        arena.write<std::uint32_t>(object + 0x38U, sprite);
+        before = node;
+    }
+    CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.gpr[1] = piece;
+    cpu.gpr[4] = stack;
+    const CpuState start = cpu;
+    walk::draw_piece(&cpu);
+    CHECK(originals == 1);
+    CHECK(std::memcmp(cpu.gpr, start.gpr, sizeof(cpu.gpr)) == 0 && cpu.eip == start.eip);
+    arena.write<float>(piece + 0x20U, 5.0F);  // out of view: its list is not touched
+    arena.write<std::uint32_t>(piece + 0x18U, 0U);
+    walk::draw_piece(&cpu);
+    CHECK(originals == 2);
+    walk::g_original.store(nullptr);
+}
+
 void test_archive_search() {
     using namespace obs::recomp;
     GuestArena arena;
@@ -1202,6 +1329,8 @@ int main() {
     test_native_png();
     test_archive_search();
     test_sprite_sort();
+    test_sprite_quad();
+    test_map_walk();
     test_picture_pixels();
 #endif
     test_critical_section();

@@ -917,6 +917,7 @@ struct Pe32Translator::Impl {
     std::uint32_t batch_count = 1U;
 
     void emit_dispatch_table() {
+        if (mod->getNamedGlobal("obs_fn_table") != nullptr) return;
         auto* i32 = llvm::Type::getInt32Ty(*ctx);
         auto* i64 = llvm::Type::getInt64Ty(*ctx);
         auto* ptr_ty = llvm::PointerType::getUnqual(*ctx);
@@ -956,6 +957,11 @@ struct Pe32Translator::Impl {
                                                 llvm::ConstantInt::get(i32, batch_index),
                                                 llvm::ConstantInt::get(i32, batch_count)}),
             "obs_batch_info");
+    }
+
+    // Not a part of `code_hash`: a new translator that makes the same code does not make the module anew.
+    void emit_translator_version() {
+        auto* i32 = llvm::Type::getInt32Ty(*ctx);
         new llvm::GlobalVariable(*mod, i32, true, llvm::GlobalValue::ExternalLinkage,
                                  llvm::ConstantInt::get(i32, kTranslatorVersion), "obs_translator_version");
     }
@@ -993,18 +999,20 @@ bool Pe32Translator::lift(const DFunction32& fn, std::string* why) {
 
 void Pe32Translator::discard() { impl_->reset_module(); }
 
+std::string Pe32Translator::code_hash(int opt_level) {
+    impl_->emit_dispatch_table();
+    return llvm_common::module_hash(*impl_->mod, llvm_common::make_target(opt_level), opt_level);
+}
+
 bool Pe32Translator::emit_object(int opt_level, std::vector<char>& object,
-                                 TranslateTimings* timings, std::string* error,
-                                 std::string* ir_hash) {
+                                 TranslateTimings* timings, std::string* error) {
     const auto t = llvm_common::make_target(opt_level);
     if (!t.tm) {
         if (error != nullptr) *error = t.error;
         return false;
     }
     impl_->emit_dispatch_table();
-    if (ir_hash != nullptr) {
-        *ir_hash = llvm_common::module_hash(*impl_->mod);
-    }
+    impl_->emit_translator_version();
     if (timings != nullptr) {
         *timings = TranslateTimings{};
         timings->lift_ms = impl_->total_lift_ms;

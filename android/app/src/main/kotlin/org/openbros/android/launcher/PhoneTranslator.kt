@@ -42,9 +42,9 @@ object PhoneTranslator {
         if (workDir.usableSpace < NEEDED_SPACE) return Result(false, "Not enough free space: about 300 MB are needed.")
         var parallel = jobs
         while (true) {
-            val run = runOnce(program, installDir, workDir, parallel, isCancelled, onProgress)
+            val run = runOnce(program, installDir, workDir, soDir, parallel, isCancelled, onProgress)
             if (isCancelled()) return Result(false, "Stopped. The finished parts are kept for the next time.")
-            if (run.exitCode == 0) return install(workDir, soDir, run.parts)
+            if (run.exitCode == 0) return install(workDir, soDir, run.parts, run.kept)
             // Above 128: Android ended it, most likely for its memory. The finished parts are still there.
             if (run.exitCode <= 128 || parallel <= 1) {
                 return Result(
@@ -57,18 +57,20 @@ object PhoneTranslator {
         }
     }
 
-    private class Run(val exitCode: Int, val parts: Int, val error: String)
+    private class Run(val exitCode: Int, val parts: Int, val kept: Int, val error: String)
 
     private fun runOnce(
         program: File,
         installDir: File,
         workDir: File,
+        soDir: File,
         jobs: Int,
         isCancelled: () -> Boolean,
         onProgress: (Int, Int, Int) -> Unit
     ): Run {
         val process = ProcessBuilder(
-            program.path, installDir.path, "--cache", workDir.path, "--opt", "1", "--jobs", jobs.toString()
+            program.path, installDir.path, "--cache", workDir.path, "--opt", "1", "--jobs", jobs.toString(),
+            "--reuse", soDir.path // parts that this version would make the same are taken from there
         ).redirectErrorStream(true).start()
         // The translator's own processes end with it.
         val watcher = Thread {
@@ -80,6 +82,7 @@ object PhoneTranslator {
         var all = 0
         var error = ""
         var startedWith = 0
+        var kept = 0
         var startedAt = 0L
         try {
             process.inputStream.bufferedReader().useLines { lines ->
@@ -97,6 +100,8 @@ object PhoneTranslator {
                         // Early on, several are half done and none is counted: too high a guess.
                         val left = if (made < jobs * 2) -1 else (seconds / made * (all - finished.size)).toInt()
                         onProgress(finished.size, all, left)
+                    } else if (line.startsWith("[kept] ")) {
+                        kept++
                     } else if (line.startsWith("ERROR: ")) {
                         error = line.removePrefix("ERROR: ")
                     }
@@ -107,11 +112,11 @@ object PhoneTranslator {
         }
         val code = process.waitFor()
         watcher.join()
-        return Run(code, all, error)
+        return Run(code, all, kept, error)
     }
 
     /** Takes the place of the old set. */
-    private fun install(workDir: File, soDir: File, parts: Int): Result {
+    private fun install(workDir: File, soDir: File, parts: Int, kept: Int): Result {
         val made = workDir.listFiles().orEmpty().filter { MODULE.matches(it.name) }
         val complete = made.isNotEmpty() && (parts == 0 || made.size == parts) &&
             IMAGES.all { image -> made.any { it.name.startsWith("batch_${image}_") } }
@@ -131,6 +136,7 @@ object PhoneTranslator {
             }
         }
         workDir.deleteRecursively()
-        return Result(true, "The game is prepared (${made.size} parts).")
+        val same = if (kept > 0) ", $kept of them unchanged" else ""
+        return Result(true, "The game is prepared (${made.size} parts$same).")
     }
 }

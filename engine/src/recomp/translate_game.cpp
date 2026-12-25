@@ -22,6 +22,7 @@
 
 #include "discover32.h"
 #include "lift32.h"
+#include "module_reuse.h"
 #include "obs/recomp/game_versions.h"
 #include "obs/recomp/runtime.h"
 
@@ -29,6 +30,7 @@ namespace obs::recomp {
 namespace {
 
 constexpr std::size_t kBatchSize = 512U;
+constexpr const char* kOldSuffix = ".old";  // a module of an earlier translator, until its part is done
 
 bool read_file(const std::string& path, std::vector<std::uint8_t>& out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -97,13 +99,29 @@ bool flags_stay_private(const std::vector<const GameImage*>& images) {
 }
 
 // In one piece, also when several processes write.
-void say_part(const std::string& path) {
-    const std::string line = "[part] " + std::filesystem::path(path).filename().string() + "\n";
+void say_part(const std::string& path, const char* what = "[part] ") {
+    const std::string line = what + std::filesystem::path(path).filename().string() + "\n";
     std::fwrite(line.data(), 1U, line.size(), stdout);
     std::fflush(stdout);
 }
 
-bool translate_part(const Work& work, std::size_t part, const std::string& so_path, int opt_level) {
+// The module gets its name when it is on disk: a sudden end must not leave a damaged file.
+bool put_in_place(const std::string& tmp_so, const std::string& so_path) {
+#if !defined(_WIN32)
+    const int fd = ::open(tmp_so.c_str(), O_RDONLY);
+    const bool synced = fd >= 0 && ::fsync(fd) == 0;
+    if (fd >= 0) ::close(fd);
+    if (!synced) return false;
+#endif
+    std::error_code ec;
+    std::filesystem::rename(tmp_so, so_path, ec);
+    if (ec) return false;
+    std::filesystem::remove(so_path + kOldSuffix, ec);
+    return true;
+}
+
+bool translate_part(const Work& work, std::size_t part, const std::string& so_path, const TranslateOptions& options) {
+    const int opt_level = options.opt_level;
     const std::string& tag = work.image->tag;
     const std::size_t from = part * kBatchSize;
     const std::size_t to = std::min(from + kBatchSize, work.all.size());
@@ -119,6 +137,18 @@ bool translate_part(const Work& work, std::size_t part, const std::string& so_pa
         std::fprintf(stderr, "WARN: %s part %zu: %zu instruction(s) not translated: %s\n", tag.c_str(), part, times,
                      what.c_str());
     }
+    const std::string tmp_so = so_path + ".tmp";
+    const std::string code_hash = tr.code_hash(opt_level);
+    std::vector<std::string> made_before = {so_path + kOldSuffix};
+    if (!options.reuse_dir.empty()) {
+        made_before.push_back(options.reuse_dir + "/" + std::filesystem::path(so_path).filename().string());
+    }
+    for (const std::string& old : made_before) {
+        if (!reuse_module(old, tmp_so, code_hash) || !put_in_place(tmp_so, so_path)) continue;
+        say_part(so_path, "[kept] ");
+        say_part(so_path);
+        return true;
+    }
     std::string err;
     std::vector<char> obj;
     if (!tr.emit_object(opt_level, obj, nullptr, &err)) {
@@ -131,22 +161,13 @@ bool translate_part(const Work& work, std::size_t part, const std::string& so_pa
         return false;
     }
     std::string link_log;
-    const std::string tmp_so = so_path + ".tmp";  // an interrupted run must not leave half a module
     if (!link_shared_object({obj_path}, tmp_so, &link_log)) {
         std::fprintf(stderr, "ERROR: lld %s part %zu: %s\n", tag.c_str(), part, link_log.c_str());
         return false;
     }
-#if !defined(_WIN32)
-    // On disk before it gets its name: a sudden shutdown must not leave a damaged file.
-    const int fd = ::open(tmp_so.c_str(), O_RDONLY);
-    const bool synced = fd >= 0 && ::fsync(fd) == 0;
-    if (fd >= 0) ::close(fd);
-    if (!synced) return false;
-#endif
     std::error_code ec;
-    std::filesystem::rename(tmp_so, so_path, ec);
-    if (ec) return false;
     std::filesystem::remove(obj_path, ec);
+    if (!seal_module(tmp_so, code_hash) || !put_in_place(tmp_so, so_path)) return false;
     say_part(so_path);
     return true;
 }
@@ -219,7 +240,7 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
     std::vector<Work> todo;
     for (const GameImage* image : images) {
         const std::string prefix = "batch_" + image->tag + "_O" + std::to_string(options.opt_level);
-        // What the modules here were built from. Modules with any other key are rebuilt.
+        // What the modules here were built from. With any other key, those that would change are rebuilt.
         const std::string key_path = options.dir + "/" + prefix + ".buildkey";
         const std::string key = std::to_string(image->content_hash) + " abi" + std::to_string(kTranslationAbi) +
                                 " translator" + std::to_string(kTranslatorVersion) + (options.arm64 ? " arm64" : " host");
@@ -233,7 +254,9 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
                     old.push_back(e.path());
                 }
             }
-            for (const auto& path : old) fs::remove(path);
+            for (const auto& path : old) {
+                if (path.extension() == ".so") fs::rename(path, path.string() + kOldSuffix); else fs::remove(path);
+            }
             std::ofstream(key_path) << key << "\n";
         }
         if (fs::exists(options.dir + "/" + prefix + ".done")) {
@@ -299,7 +322,7 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
     const auto one = [&](std::size_t i) {
         const Part& part = open[i];
         const std::string path = module_path(options, part.work->image->tag, part.index);
-        return fs::exists(path) || translate_part(*part.work, part.index, path, options.opt_level);
+        return fs::exists(path) || translate_part(*part.work, part.index, path, options);
     };
 #if !defined(_WIN32)
     if (options.jobs > 1U && open.size() > 1U) in_processes(std::min(options.jobs, open.size()), open.size(), one);
@@ -310,6 +333,15 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
     for (const Work& work : todo) {
         std::ofstream(options.dir + "/batch_" + work.image->tag + "_O" + std::to_string(options.opt_level) + ".done")
             << "ok\n";
+        // Those of parts that this version of the game does not have.
+        std::vector<std::filesystem::path> left;
+        for (const auto& entry : std::filesystem::directory_iterator(options.dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("batch_" + work.image->tag + "_", 0) == 0 && entry.path().extension() == kOldSuffix) {
+                left.push_back(entry.path());
+            }
+        }
+        for (const auto& path : left) std::filesystem::remove(path);
     }
     return true;
 }

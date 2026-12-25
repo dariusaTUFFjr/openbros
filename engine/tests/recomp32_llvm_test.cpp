@@ -21,10 +21,12 @@
 #include "code_loader.h"
 #include "discover32.h"
 #include "lift32.h"
+#include "module_reuse.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
+#include "translate_game.h"
 
 namespace {
 
@@ -108,6 +110,109 @@ std::uint32_t ref_str_suite() {
 
 }  // namespace
 
+// A second translation keeps the modules that would be the same, and only those.
+void test_reuse(const obs::recomp::GameImage& image) {
+    namespace fs = std::filesystem;
+    using obs::recomp::reuse_module;
+    const fs::path root = fs::temp_directory_path() / "openbros_reuse_test";
+    fs::remove_all(root);
+    const auto translate = [&](const char* folder, const char* reuse, int opt_level) {
+        obs::recomp::TranslateOptions options;
+        options.dir = (root / folder).string();
+        if (reuse != nullptr) options.reuse_dir = (root / reuse).string();
+        options.opt_level = opt_level;
+        fs::create_directories(options.dir);
+        CHECK(obs::recomp::translate_game({&image}, options));
+        return obs::recomp::module_path(options, image.tag, 0U);
+    };
+    const auto bytes_of = [](const std::string& path) {
+        std::vector<std::uint8_t> bytes;
+        CHECK(read_file(path, bytes));
+        return std::vector<char>(bytes.begin(), bytes.end());
+    };
+    const auto hash_of = [&](const std::string& path) {  // from the footer: hash, then a checksum of 40 letters
+        const auto bytes = bytes_of(path);
+        return bytes.size() > 72U ? std::string(bytes.end() - 72, bytes.end() - 40) : std::string();
+    };
+    const auto version_of = [](const std::string& path) {
+        obs::recomp::LoadedCode code;
+        std::string err;
+        CHECK(code.load_file(path, &err));
+        const auto* version = static_cast<const std::uint32_t*>(code.symbol("obs_translator_version"));
+        return version != nullptr ? *version : 0U;
+    };
+
+    const std::string first = translate("a", nullptr, 0);
+    const auto original = bytes_of(first);
+    const std::string hash = hash_of(first);
+    CHECK(hash_of(translate("again", nullptr, 0)) == hash);
+    CHECK(hash_of(translate("other", nullptr, 1)) != hash);
+
+    // One that says it is from an older translator is taken over and then says the current one.
+    const std::uint32_t current = obs::recomp::kCurrentTranslator;
+    CHECK(version_of(first) == current);
+    const std::string copy = (root / "copy.so").string();
+    CHECK(reuse_module(first, copy, hash));
+    CHECK(bytes_of(copy) == original);
+    auto older = original;
+    older.resize(older.size() - 80U);
+    std::size_t changed = 0U;
+    for (std::size_t at = 0U; at + 4U <= older.size() && changed == 0U; at += 4U) {
+        std::uint32_t value = 0U;
+        std::memcpy(&value, older.data() + at, 4U);
+        if (value != current) continue;
+        auto tried = older;
+        const std::uint32_t old_version = 1U;
+        std::memcpy(tried.data() + at, &old_version, 4U);
+        CHECK(write_file(copy, tried));
+        obs::recomp::LoadedCode code;
+        std::string err;
+        if (!code.load_file(copy, &err)) continue;
+        const auto* version = static_cast<const std::uint32_t*>(code.symbol("obs_translator_version"));
+        if (version != nullptr && *version == old_version) changed = at;
+    }
+    CHECK(changed != 0U);
+    CHECK(obs::recomp::seal_module(copy, hash));
+    const std::string stamped = (root / "stamped.so").string();
+    CHECK(reuse_module(copy, stamped, hash));
+    CHECK(version_of(stamped) == current);
+    CHECK(bytes_of(stamped) == original);
+
+    // Not from other code, not without a footer, and not when a single byte is damaged.
+    CHECK(!reuse_module(first, copy, std::string(32U, '0')));
+    CHECK(write_file(copy, older));
+    CHECK(!reuse_module(copy, stamped, hash));
+    auto damaged = original;
+    damaged[damaged.size() / 2U] = static_cast<char>(damaged[damaged.size() / 2U] ^ 1);
+    CHECK(write_file(copy, damaged));
+    CHECK(!reuse_module(copy, stamped, hash));
+    CHECK(!reuse_module((root / "missing.so").string(), stamped, hash));
+
+    // As the phone does it: from another folder.
+    CHECK(bytes_of(translate("b", "a", 0)) == original);
+    auto marked = original;  // with a few bytes more, which only a kept one has
+    marked.resize(marked.size() - 80U);
+    marked.insert(marked.end(), 8U, 'k');
+    fs::create_directories(root / "marked");
+    const std::string marked_path = (root / "marked" / fs::path(first).filename()).string();
+    CHECK(write_file(marked_path, marked));
+    CHECK(obs::recomp::seal_module(marked_path, hash));
+    CHECK(bytes_of(translate("kept", "marked", 0)) == bytes_of(marked_path));
+    CHECK(bytes_of(translate("not_kept", "marked", 1)) != bytes_of(marked_path));
+    // As the PC does it: in the same folder, with the key of another translator.
+    const fs::path key = root / "a" / ("batch_" + image.tag + "_O0.buildkey");
+    CHECK(fs::exists(key));
+    CHECK(write_file(key.string(), {'o', 'l', 'd'}));
+    CHECK(bytes_of(translate("a", nullptr, 0)) == original);
+    // And one that is damaged there is made anew.
+    CHECK(write_file(first, damaged));
+    CHECK(write_file(key.string(), {'o', 'l', 'd'}));
+    CHECK(hash_of(translate("a", nullptr, 0)) == hash);
+    CHECK(version_of(first) == current);
+    for (const auto& entry : fs::directory_iterator(root / "a")) CHECK(entry.path().extension() != ".old");
+    fs::remove_all(root);
+}
+
 int main() {
 #ifndef OPENBROS_RECOMP_CORPUS32_EXE
     std::printf("recomp32_llvm_test: OPENBROS_RECOMP_CORPUS32_EXE not configured; skipping\n");
@@ -134,6 +239,16 @@ int main() {
     std::vector<std::uint8_t> exe_mapped, dll_mapped;
     CHECK(obs::recomp::map_pe32_image(exe_file.data(), exe_file.size(), exe_img, exe_base, exe_mapped, &err));
     CHECK(obs::recomp::map_pe32_image(dll_file.data(), dll_file.size(), dll_img, dll_base, dll_mapped, &err));
+
+    {
+        obs::recomp::GameImage image;
+        image.tag = "corpus";
+        image.base = exe_base;
+        image.img = exe_img;
+        image.mapped = exe_mapped;
+        image.content_hash = 1U;
+        test_reuse(image);
+    }
 
     obs::recomp::GuestArena arena;
     CHECK(arena.init(&err));

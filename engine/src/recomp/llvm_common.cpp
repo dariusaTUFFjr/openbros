@@ -204,8 +204,10 @@ bool optimize_and_emit(llvm::Module& m, llvm::TargetMachine& tm, int opt_level,
     return true;
 }
 
-std::string module_hash(const llvm::Module& m) {
+std::string module_hash(const llvm::Module& m, const TargetSetup& target, int opt_level) {
     Sha1Stream s;
+    s << "codegen " << kCodegenVersion << " llvm " << LLVM_VERSION_STRING << " O" << opt_level << ' ' << target.triple
+      << ' ' << target.cpu << ' ' << target.features << '\n';
     m.print(s, nullptr);
     s.flush();
     const auto digest = s.sha.final();

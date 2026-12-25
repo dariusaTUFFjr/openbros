@@ -11,6 +11,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$GameDir,
+    # Where the translated files are kept. With them, the next run translates only what a new version changes.
     [string]$CacheDir = "",
     [string]$OutZip = "",
     [string]$PgoProfile = "",
@@ -83,7 +84,7 @@ New-Item -ItemType Directory -Path $staging -Force | Out-Null
 try {
     if ($RunWslCrossCompile) {
         if ([string]::IsNullOrWhiteSpace($CacheDir)) {
-            $CacheDir = Join-Path $staging "wsl_arm64_out"
+            $CacheDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "OpenBros\translated"
         }
         New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
         $wslGameDir = (& wsl -u root -e wslpath -a $GameDir).Trim()

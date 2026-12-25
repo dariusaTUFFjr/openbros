@@ -37,6 +37,7 @@ inline constexpr GameImageSpec kGameImages[] = {
 
 struct TranslateOptions {
     std::string dir;  // where the modules go; finished ones of an earlier, interrupted run are kept
+    std::string reuse_dir;  // may have modules of an earlier translator: those that would be the same are taken over
     int opt_level = 1;
     std::size_t jobs = 1U;
     bool arm64 = false;  // for the names in the build key only: `set_code_target` chooses the processor
@@ -44,7 +45,8 @@ struct TranslateOptions {
 
 [[nodiscard]] std::string module_path(const TranslateOptions& options, const std::string& tag, std::size_t part);
 
-// Says on the standard output what it does: "[parts] <count>" first, then "[part] <file>" for each finished one.
+// Says on the standard output what it does: "[parts] <count>" first, then "[part] <file>" for each finished one
+// and "[kept] <file>" if it was taken over.
 [[nodiscard]] bool translate_game(const std::vector<const GameImage*>& images, const TranslateOptions& options);
 
 }  // namespace obs::recomp

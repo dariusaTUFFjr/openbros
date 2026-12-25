@@ -40,6 +40,15 @@ class PhoneTranslatorTest {
     }
 
     @Test
+    fun offersTheOldPartsAndSaysHowManyWereKept() {
+        File(soDir, names[0]).writeText("old")
+        val reuse = "test \"\$8\" = --reuse && cp \"\$9/${names[0]}\" \"\$3/${names[0]}\" && echo '[kept] ${names[0]}'"
+        val result = run(program("$makeAll; $reuse"))
+        assertTrue(result.message, result.ok && result.message.contains("1 of them unchanged"))
+        assertEquals("old", File(soDir, names[0]).readText())
+    }
+
+    @Test
     fun keepsTheOldSetWhenSomethingGoesWrong() {
         File(soDir, "batch_bb_O1_9.so").writeText("old")
         val refused = run(program("echo 'ERROR: not a program of the game'; exit 2"))

@@ -78,7 +78,9 @@ public:
     bool lift(const DFunction32& fn, std::string* why = nullptr);
 
     bool emit_object(int opt_level, std::vector<char>& object, TranslateTimings* timings = nullptr,
-                     std::string* error = nullptr, std::string* ir_hash = nullptr);
+                     std::string* error = nullptr);
+    // Of the code that was lifted and how `emit_object` would go on: the same hash means the same module.
+    [[nodiscard]] std::string code_hash(int opt_level);
 
     [[nodiscard]] const LiftReport32& report() const noexcept;
     void discard();

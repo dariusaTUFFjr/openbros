@@ -43,6 +43,8 @@
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
+#include "obs/recomp/native_map_walk.h"
+#include "obs/recomp/native_sprite_quad.h"
 #include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
@@ -221,7 +223,10 @@ public:
         coherent_->on_load_url = cbs_.on_load_url;
         coherent_->on_advance = [this, &input_hub] {
             const bool over_menu = input_hub.begin_frame();
-            if (known_game()) set_pointer_over_menu(rt_->arena(), over_menu);
+            const auto landing = input_hub.take_landing();
+            if (!known_game()) return;
+            if (landing) put_pointer(rt_->arena(), (*landing)[0], (*landing)[1]);
+            set_pointer_over_menu(rt_->arena(), over_menu);
         };
         coherent_->on_trigger_event = cbs_.on_trigger_event;
         coherent_->on_resolve_call = cbs_.on_resolve_call;
@@ -328,9 +333,11 @@ public:
             if (known_game()) {
                 (void)native_archive::install(*rt_, arena_);
                 (void)native_sprite_sort::install(*rt_, arena_);
+                (void)native_sprite_quad::install(*rt_, arena_);
+                (void)native_map_walk::install(*rt_, arena_);
                 hide_cursor_before_drawing();
                 nap_while_loading();
-                mark_no_tile_while_dragging(input_hub, gles);
+                mark_no_tile_for_fingers(input_hub, gles);
             } else {
                 notice(Notice::unknown_game, {});
             }
@@ -545,6 +552,16 @@ public:
         if (ui != 0U && arena.is_committed(ui + 0x38U)) arena.write<std::uint8_t>(ui + 0x38U, over_menu ? 1U : 0U);
     }
 
+    // Where the game keeps the place of the pointer (0x54ee7f), before it gets the message that says so.
+    static void put_pointer(GuestArena& arena, std::int32_t x, std::int32_t y) {
+        constexpr GuestAddr kInput = 0x00666A58U;  // GOG 1.5.1.8 and 1.5.2.3
+        if (!arena.is_committed(kInput, 4U)) return;
+        const GuestAddr input = arena.read<std::uint32_t>(kInput);
+        if (input == 0U || !arena.is_committed(input + 0x24U, 8U)) return;
+        arena.write<std::int32_t>(input + 0x24U, x);
+        arena.write<std::int32_t>(input + 0x28U, y);
+    }
+
 private:
     [[nodiscard]] bool known_game() const noexcept {
         return !pes_.empty() && obs::recomp::known_game(pes_[0].content_hash);
@@ -707,8 +724,8 @@ private:
     }
 
     // 0x5182c0 marks the tile under the pointer, unless the pointer is on a menu (`set_pointer_over_menu`). It is
-    // told so while a finger moves the map. Only this function: scripts read the same note and would not move it.
-    void mark_no_tile_while_dragging(shim::InputHub& input_hub, obs::graphics::Gles32Backend& gles) {
+    // told so while a finger taps or moves the map. Only this function: scripts read the same note and would not move it.
+    void mark_no_tile_for_fingers(shim::InputHub& input_hub, obs::graphics::Gles32Backend& gles) {
         constexpr GuestAddr kMarkTile = 0x005182C0U;  // GOG 1.5.1.8 and 1.5.2.3
         static constexpr std::uint8_t kCheck[11] = {0xA1, 0x40, 0x6A, 0x66, 0x00, 0x8B, 0x40, 0x0C, 0x8A, 0x40, 0x38};
         static std::atomic<GuestFn> original{nullptr};
@@ -725,10 +742,10 @@ private:
             if (s->unwind_esp != 0U) return;
             move_pad_cursor(*s, rt, input);
             if (s->unwind_esp != 0U) return;
-            const bool drag = input.map_drag();
-            if (drag) set_pointer_over_menu(a, true);
+            const bool no_mark = input.marks_no_tile();
+            if (no_mark) set_pointer_over_menu(a, true);
             original.load(std::memory_order_acquire)(s);
-            if (drag) set_pointer_over_menu(a, false);
+            if (no_mark) set_pointer_over_menu(a, false);
         };
         arena.store(&arena_, std::memory_order_release);
         hub.store(&input_hub, std::memory_order_release);

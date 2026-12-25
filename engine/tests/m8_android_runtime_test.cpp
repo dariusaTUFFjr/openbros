@@ -519,6 +519,10 @@ void test_drawn_cursor_is_hidden() {
     CHECK(arena.read<std::uint8_t>(block + 0x138U) == 1U);
     obs::recomp::GuestSession::set_pointer_over_menu(arena, false);
     CHECK(arena.read<std::uint8_t>(block + 0x138U) == 0U);
+    obs::recomp::GuestSession::put_pointer(arena, 5, 7);  // no input yet: nothing happens
+    arena.write<std::uint32_t>(0x00666A58U, block + 0x300U);
+    obs::recomp::GuestSession::put_pointer(arena, 1234, 567);
+    CHECK(arena.read<std::int32_t>(block + 0x324U) == 1234 && arena.read<std::int32_t>(block + 0x328U) == 567);
 }
 
 void test_guest_session_clean_validation() {

@@ -30,7 +30,12 @@ TargetSetup make_target(int opt_level);
 bool optimize_and_emit(llvm::Module& m, llvm::TargetMachine& tm, int opt_level,
                        std::vector<char>& object, TranslateTimings* timings, std::string* error);
 
-std::string module_hash(const llvm::Module& m);
+// Raise it when `optimize_and_emit` or `link_shared_object` makes other code from the same module: modules that were
+// made before are then not reused. What changes the module itself needs nothing.
+inline constexpr unsigned kCodegenVersion = 1U;
+
+// Of a module and all that decides which code is made from it.
+std::string module_hash(const llvm::Module& m, const TargetSetup& target, int opt_level);
 
 }  // namespace llvm_common
 }  // namespace obs::recomp

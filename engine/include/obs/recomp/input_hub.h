@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "obs/recomp/pad_cursor.h"
 #include "obs/recomp/touch_camera.h"
@@ -50,6 +51,7 @@ struct Win32Msg {
     std::uint8_t after_frames = 0U;  // frames that must end between the message before and this one
     bool map_drag = false;  // part of moving the map: the game gets it, but marks no tile under the finger
     bool pad_move = false;  // of the controller's cursor
+    bool tap = false;       // of a finger, which has no pointer: the game marks no tile for it
 };
 
 struct HexGestureConfig {
@@ -273,7 +275,7 @@ public:
     // A controller's button at its cursor. The game finds the tile in one frame and is clicked in the next.
     void push_pad_click(int button, std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);
-        emit_tap_locked(button, cursor_x_, cursor_y_, time_ms);
+        emit_tap_locked(button, cursor_x_, cursor_y_, time_ms, false);
     }
 
     // Moves the pointer to the controller's cursor, if it is somewhere else.
@@ -461,7 +463,8 @@ public:
     void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         queue_.clear();
-        map_drag_ = false;
+        map_drag_ = tap_ = false;
+        landing_.reset();
         touch_camera_.forget();
         camera_known_ = false;
         vk_down_.fill(false);
@@ -480,6 +483,7 @@ public:
             if (is_mouse(next)) {
                 frames_since_mouse_ = 0U;
                 map_drag_ = next.map_drag;
+                tap_ = next.tap;
             }
             queue_.pop_front();
         }
@@ -492,12 +496,32 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (frames_since_mouse_ < 255U) ++frames_since_mouse_;
         if (!queue_.empty() && is_mouse(queue_.front()) && frames_since_mouse_ >= queue_.front().after_frames) {
-            over_page_ = queue_.front().over_page;
+            const Win32Msg& next = queue_.front();
+            if (over_page_ && !next.over_page) {
+                // The game takes this message only in the next frame, and until then would see the pointer where
+                // it was before, such as on the tile of the last tap.
+                landing_ = std::array<std::int32_t, 2>{next.pt_x, next.pt_y};
+                map_drag_ = next.map_drag;
+                tap_ = next.tap;
+            }
+            over_page_ = next.over_page;
         }
         return over_page_;
     }
 
-    // Whether a finger moves the map in this frame: no tile under it is marked then.
+    // After `begin_frame`: where the pointer came back to the game's world, if it did in this frame.
+    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> take_landing() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return std::exchange(landing_, std::nullopt);
+    }
+
+    // Whether the pointer is only that of a finger that taps or moves the map: no tile under it is marked then.
+    [[nodiscard]] bool marks_no_tile() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return (map_drag_ || tap_) && !over_page_;
+    }
+
+    // Whether a finger moves the map in this frame.
     [[nodiscard]] bool map_drag() const {
         std::lock_guard<std::mutex> lock(mu_);
         return map_drag_ && !over_page_;
@@ -612,11 +636,13 @@ private:
     }
 
     // A finger has no pointer before it lands: the game finds the tile in one frame and is clicked in the next.
-    void emit_tap_locked(int btn, std::int32_t x, std::int32_t y, std::uint32_t t) {
+    void emit_tap_locked(int btn, std::int32_t x, std::int32_t y, std::uint32_t t, bool finger = true) {
         queue_.push_back({hwnd_, wm::kMouseMove, 0U, pack_xy(x, y), t, x, y});
+        queue_.back().tap = finger;
         for (const bool down : {true, false}) {
             emit_mouse_btn_locked(btn, down, x, y, t);
             queue_.back().after_frames = 1U;
+            queue_.back().tap = finger;
         }
     }
 
@@ -639,6 +665,8 @@ private:
     std::deque<Win32Msg> queue_;
     bool over_page_ = false;
     bool map_drag_ = false;
+    bool tap_ = false;
+    std::optional<std::array<std::int32_t, 2>> landing_{};
     std::uint8_t frames_since_mouse_ = 255U;
 
     int active_pointers_ = 0;

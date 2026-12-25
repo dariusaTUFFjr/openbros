@@ -220,6 +220,7 @@ if(OPENBROS_ENABLE_LLVM)
         engine/src/recomp/lift32_x87.cpp
         engine/src/recomp/lift32_sse.cpp
         engine/src/recomp/lift32_string.cpp
+        engine/src/recomp/module_reuse.cpp
         engine/src/recomp/translate_game.cpp
     )
     set_target_properties(obs_recomp PROPERTIES POSITION_INDEPENDENT_CODE ON)

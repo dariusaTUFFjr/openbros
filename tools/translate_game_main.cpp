@@ -17,11 +17,12 @@ int main(int argc, char** argv) {
     for (int i = 2; i + 1 < argc; i += 2) {
         const std::string name = argv[i];
         if (name == "--cache") options.dir = argv[i + 1];
+        else if (name == "--reuse") options.reuse_dir = argv[i + 1];
         else if (name == "--opt") options.opt_level = std::clamp(std::atoi(argv[i + 1]), 0, 2);
         else if (name == "--jobs") options.jobs = static_cast<std::size_t>(std::clamp(std::atoi(argv[i + 1]), 1, 32));
     }
     if (argc < 2 || options.dir.empty()) {
-        std::fprintf(stderr, "Usage: %s <game folder> --cache <folder> [--opt 0..2] [--jobs n]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <game folder> --cache <folder> [--reuse <folder>] [--opt 0..2] [--jobs n]\n", argv[0]);
         return 1;
     }
     std::error_code ec;

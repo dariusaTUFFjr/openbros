@@ -500,6 +500,38 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
     obs::recomp::shim::Win32Msg m{};
     check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
 
+    // The next one lands at once: in the very frame in which the game may look at its map again, the pointer is
+    // where the finger is and not on the last tile, and a tap marks none. The same for a rest, which marks one.
+    for (const bool rests : {false, true}) {
+        CHECK(!hub.take_landing());
+        hub.on_touch_down(0, 900.0f, 500.0f, 170U);
+        if (rests) hub.tick_hover(1000U);
+        else hub.on_touch_up(0, 900.0f, 500.0f, 190U);
+        CHECK(!hub.peek_message(m, true) && !hub.begin_frame());
+        const auto landing = hub.take_landing();
+        CHECK(landing && (*landing)[0] == 900 && (*landing)[1] == 500 && !hub.take_landing());
+        CHECK(hub.marks_no_tile() == !rests);
+        if (rests) {
+            hub.on_touch_up(0, 900.0f, 500.0f, 1100U);
+            CHECK(hub.peek_message(m, true) && m.message == obs::recomp::shim::wm::kMouseMove && !hub.marks_no_tile());
+            check_pointer_leaves(hub);
+        } else {
+            check_click(hub, obs::recomp::shim::wm::kLButtonDown, obs::recomp::shim::wm::kLButtonUp);
+        }
+        CHECK(!hub.marks_no_tile());
+    }
+    // A controller has a cursor, so its click keeps the mark.
+    hub.push_pad_click(0);
+    (void)hub.begin_frame();
+    CHECK(hub.take_landing() && !hub.marks_no_tile());
+    CHECK(hub.peek_message(m, true));
+    while (hub.pending_count() != 0U) {
+        CHECK(!hub.begin_frame() && !hub.marks_no_tile());
+        CHECK(hub.peek_message(m, true));
+    }
+    hub.push_pointer_off_world(900, 500);
+    check_pointer_leaves(hub);
+
     // Two quick taps are two clicks: the first selects a tile, the second confirms it.
     for (const std::uint64_t at : {200U, 300U}) {
         hub.on_touch_down(0, 400.0f, 300.0f, at);

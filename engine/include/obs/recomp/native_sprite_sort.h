@@ -24,6 +24,17 @@ struct Sprite {
     std::uint32_t at = 0U;
 };
 
+// The last sorted list, and which of it is drawn next (see `native_sprite_quad.h`).
+struct Drawn {
+    std::vector<Sprite> sprites;
+    std::size_t next = 0U;
+};
+
+[[nodiscard]] inline Drawn& drawn() noexcept {
+    thread_local Drawn d;
+    return d;
+}
+
 namespace detail {
 
 [[nodiscard]] inline bool before(const Sprite& a, const Sprite& b) noexcept { return a.key > b.key; }
@@ -144,11 +155,13 @@ inline void sort_sprites(CpuState* s) {
     const GuestAddr order = word(word(s->gpr[4] + 8U));
     const std::uint32_t field = order == kByLayer ? 0x0CU : order == kByTexture ? 0x10U : order == kByShader ? 0x30U : 0U;
     if (field != 0U && last >= first) {
-        thread_local std::vector<Sprite> sprites;
+        std::vector<Sprite>& sprites = drawn().sprites;
+        drawn().next = 0U;
         sprites.resize((last - first) / 4U);
         const std::uint32_t sign = order == kByLayer ? 0x80000000U : 0U;
         std::atomic_thread_fence(std::memory_order_acquire);
         for (std::size_t i = 0; i < sprites.size(); ++i) {
+            if (i + 8U < sprites.size()) __builtin_prefetch(base + word(first + static_cast<std::uint32_t>(i + 8U) * 4U));
             const GuestAddr at = word(first + static_cast<std::uint32_t>(i) * 4U);
             sprites[i] = {(static_cast<std::uint64_t>(word(at + field) ^ sign) << 32U) | word(at), at};
         }
