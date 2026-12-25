@@ -125,6 +125,11 @@ void test_reuse(const obs::recomp::GameImage& image) {
         CHECK(obs::recomp::translate_game({&image}, options));
         return obs::recomp::module_path(options, image.tag, 0U);
     };
+    // A module that was loaded is read-only: like the translator, this never writes into one.
+    const auto replace_file = [](const std::string& path, const std::vector<char>& bytes) {
+        fs::remove(path);
+        return write_file(path, bytes);
+    };
     const auto bytes_of = [](const std::string& path) {
         std::vector<std::uint8_t> bytes;
         CHECK(read_file(path, bytes));
@@ -164,7 +169,7 @@ void test_reuse(const obs::recomp::GameImage& image) {
         auto tried = older;
         const std::uint32_t old_version = 1U;
         std::memcpy(tried.data() + at, &old_version, 4U);
-        CHECK(write_file(copy, tried));
+        CHECK(replace_file(copy, tried));
         obs::recomp::LoadedCode code;
         std::string err;
         if (!code.load_file(copy, &err)) continue;
@@ -180,11 +185,11 @@ void test_reuse(const obs::recomp::GameImage& image) {
 
     // Not from other code, not without a footer, and not when a single byte is damaged.
     CHECK(!reuse_module(first, copy, std::string(32U, '0')));
-    CHECK(write_file(copy, older));
+    CHECK(replace_file(copy, older));
     CHECK(!reuse_module(copy, stamped, hash));
     auto damaged = original;
     damaged[damaged.size() / 2U] = static_cast<char>(damaged[damaged.size() / 2U] ^ 1);
-    CHECK(write_file(copy, damaged));
+    CHECK(replace_file(copy, damaged));
     CHECK(!reuse_module(copy, stamped, hash));
     CHECK(!reuse_module((root / "missing.so").string(), stamped, hash));
 
@@ -195,18 +200,18 @@ void test_reuse(const obs::recomp::GameImage& image) {
     marked.insert(marked.end(), 8U, 'k');
     fs::create_directories(root / "marked");
     const std::string marked_path = (root / "marked" / fs::path(first).filename()).string();
-    CHECK(write_file(marked_path, marked));
+    CHECK(replace_file(marked_path, marked));
     CHECK(obs::recomp::seal_module(marked_path, hash));
     CHECK(bytes_of(translate("kept", "marked", 0)) == bytes_of(marked_path));
     CHECK(bytes_of(translate("not_kept", "marked", 1)) != bytes_of(marked_path));
     // As the PC does it: in the same folder, with the key of another translator.
     const fs::path key = root / "a" / ("batch_" + image.tag + "_O0.buildkey");
     CHECK(fs::exists(key));
-    CHECK(write_file(key.string(), {'o', 'l', 'd'}));
+    CHECK(replace_file(key.string(), {'o', 'l', 'd'}));
     CHECK(bytes_of(translate("a", nullptr, 0)) == original);
     // And one that is damaged there is made anew.
-    CHECK(write_file(first, damaged));
-    CHECK(write_file(key.string(), {'o', 'l', 'd'}));
+    CHECK(replace_file(first, damaged));
+    CHECK(replace_file(key.string(), {'o', 'l', 'd'}));
     CHECK(hash_of(translate("a", nullptr, 0)) == hash);
     CHECK(version_of(first) == current);
     for (const auto& entry : fs::directory_iterator(root / "a")) CHECK(entry.path().extension() != ".old");

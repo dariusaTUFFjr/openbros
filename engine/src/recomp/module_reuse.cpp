@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <string_view>
+#include <system_error>
 
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Object/ELFObjectFile.h>
@@ -40,7 +42,9 @@ bool write_sealed(const std::string& path, std::string bytes, const std::string&
     if (code_hash.size() != kHashSize) return false;
     bytes += std::string(kMagic) + code_hash;
     bytes += checksum(bytes);
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);  // a module that was loaded is read-only
+    std::ofstream f(path, std::ios::binary);
     f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     f.close();
     return static_cast<bool>(f);
