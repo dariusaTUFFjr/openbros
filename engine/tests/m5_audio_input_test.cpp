@@ -25,6 +25,7 @@
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/input_hub.h"
+#include "obs/recomp/tile_info.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/shim_irrklang.h"
 #include "obs/recomp/shim_win32.h"
@@ -336,6 +337,45 @@ void check_click(obs::recomp::shim::InputHub& hub, std::uint32_t down, std::uint
         CHECK(hub.peek_message(m, true) && m.message == expected);
     }
     check_pointer_leaves(hub);
+}
+
+// What is on a tile is shown for a finger that rests, and goes when it starts to move the map.
+void test_tile_info() {
+    using namespace obs::recomp::shim;
+    const auto call = [](const char* what) { return std::string(R"(["TooltipScreen","TooltipModule",")") + what + "\",{\"X\":1}]"; };
+    TileInfo info;
+    CHECK(!info.pass("callFromSQ", call("mouseEnterTile"), true) && !info.pass("callFromSQ", call("mouseHoverTile"), true));
+    CHECK(!info.must_close(true));  // nothing was shown
+    CHECK(info.pass("callFromSQ", call("mouseEnterTile"), false));
+    CHECK(!info.must_close(false) && info.must_close(true) && !info.must_close(true));
+    CHECK(info.pass("callFromSQ", call("mouseEnterTile"), false));
+    CHECK(info.pass("callFromSQ", std::string(TileInfo::kLeaveTile), true) && !info.must_close(true));
+    CHECK(info.pass("callFromSQ", R"(["WorldScreen","","mouseEnterTile"])", true));
+    CHECK(info.pass("preloadImage", call("mouseEnterTile"), true) && info.pass("callFromSQ", "", true));
+
+    // A finger that creeps does not rest until it stops; a trembling one does.
+    InputHub hub;
+    hub.set_drag_threshold(28.0f);
+    const auto shows = [&hub] {
+        Win32Msg m{};
+        bool moved = false;
+        for (int frame = 0; frame < 6; ++frame) {
+            while (hub.peek_message(m, true)) moved = moved || (m.message == wm::kMouseMove && !m.over_page);
+            (void)hub.begin_frame();
+        }
+        return moved;
+    };
+    hub.set_hex_config({400U, 28.0f});
+    hub.on_touch_down(0, 500.0f, 500.0f, 1000U);
+    hub.on_touch_move(0, 511.0f, 500.0f, 1300U);
+    hub.tick_hover(1450U);
+    CHECK(!shows());
+    hub.on_touch_move(0, 514.0f, 502.0f, 1500U);
+    hub.tick_hover(1700U);
+    CHECK(shows() && !hub.marks_no_tile());
+    hub.on_touch_move(0, 560.0f, 500.0f, 1800U);  // and then moves the map
+    CHECK(hub.marks_no_tile());
+    hub.on_touch_up(0, 560.0f, 500.0f, 1850U);
 }
 
 // A map under the fingers: `camera` is the game's, which may keep it inside a world.
@@ -930,6 +970,7 @@ int main() {
     test_wav_mixer_haptics_and_irrklang();
     test_input_hub_hex_gestures_and_unicode_labels();
     test_touch_camera();
+    test_tile_info();
     test_pad_cursor();
     if (g_failures != 0) {
         std::fprintf(stderr, "m5_audio_input_test: %d failure(s)\n", g_failures);

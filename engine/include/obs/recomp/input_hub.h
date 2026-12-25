@@ -308,6 +308,9 @@ public:
             p0_start_x_ = p0_x_ = gx;
             p0_start_y_ = p0_y_ = gy;
             p0_down_ms_ = now_ms;
+            rest_x_ = gx;
+            rest_y_ = gy;
+            rest_ms_ = now_ms;
             gesture_ = GestureState::pending_tap;
             only_stops_ = touch_camera_.stop();  // a tap on a map that glides is not for what passes under it
             active_pointers_ = 1;
@@ -361,6 +364,12 @@ public:
                 drag_went_far_ = false;
                 return;
             }
+            // A finger that slowly starts to move the map does not rest.
+            if (std::hypot(p0_x_ - rest_x_, p0_y_ - rest_y_) >= hex_cfg_.drag_threshold_px * 0.35f) {
+                rest_x_ = p0_x_;
+                rest_y_ = p0_y_;
+                rest_ms_ = now_ms;
+            }
             // Until then nothing on the map reacts, and while it moves no tile under the finger lights up.
             touch_camera_.move({p0_x_, p0_y_}, 0.0f, now_ms);
             if (gesture_ != GestureState::panning) return;
@@ -396,7 +405,7 @@ public:
     void tick_hover(std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mu_);
         if (active_pointers_ == 1 && gesture_ == GestureState::pending_tap &&
-            now_ms >= p0_down_ms_ && (now_ms - p0_down_ms_) >= hex_cfg_.hover_hold_ms) {
+            now_ms >= rest_ms_ && (now_ms - rest_ms_) >= hex_cfg_.hover_hold_ms) {
             gesture_ = GestureState::hovering;
             const std::int32_t ix = static_cast<std::int32_t>(std::lround(p0_x_));
             const std::int32_t iy = static_cast<std::int32_t>(std::lround(p0_y_));
@@ -518,7 +527,7 @@ public:
     // Whether the pointer is only that of a finger that taps or moves the map: no tile under it is marked then.
     [[nodiscard]] bool marks_no_tile() const {
         std::lock_guard<std::mutex> lock(mu_);
-        return (map_drag_ || tap_) && !over_page_;
+        return (map_drag_ || tap_ || touch_camera_.held()) && !over_page_;
     }
 
     // Whether a finger moves the map in this frame.
@@ -678,6 +687,8 @@ private:
     std::uint64_t p1_down_ms_ = 0U;
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
+    float rest_x_ = 0.0f, rest_y_ = 0.0f;  // where the finger lies still, and since when
+    std::uint64_t rest_ms_ = 0U;
     std::int32_t drag_from_x_ = 0, drag_from_y_ = 0;  // where the button went down
     bool drag_went_far_ = false;
     float pinch_start_dist_ = 40.0f;

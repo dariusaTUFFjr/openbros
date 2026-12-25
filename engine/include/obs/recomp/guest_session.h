@@ -55,6 +55,7 @@
 #include "obs/recomp/shim_ucrt32.h"
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
+#include "obs/recomp/tile_info.h"
 #include "obs/platform/save_writes.h"
 #include "obs/platform/saved_resolution.h"
 
@@ -223,12 +224,17 @@ public:
         coherent_->on_load_url = cbs_.on_load_url;
         coherent_->on_advance = [this, &input_hub] {
             const bool over_menu = input_hub.begin_frame();
+            if (tile_info_.must_close(input_hub.marks_no_tile()) && cbs_.on_trigger_event) {
+                cbs_.on_trigger_event("callFromSQ", std::string(shim::TileInfo::kLeaveTile));
+            }
             const auto landing = input_hub.take_landing();
             if (!known_game()) return;
             if (landing) put_pointer(rt_->arena(), (*landing)[0], (*landing)[1]);
             set_pointer_over_menu(rt_->arena(), over_menu);
         };
-        coherent_->on_trigger_event = cbs_.on_trigger_event;
+        coherent_->on_trigger_event = [this, &input_hub](const std::string& name, const std::string& args) {
+            if (tile_info_.pass(name, args, input_hub.marks_no_tile()) && cbs_.on_trigger_event) cbs_.on_trigger_event(name, args);
+        };
         coherent_->on_resolve_call = cbs_.on_resolve_call;
 
         shim::Win32Config wcfg{};
@@ -573,6 +579,7 @@ private:
 
     std::shared_ptr<obs::platform::SaveWrites> saves_ = std::make_shared<obs::platform::SaveWrites>();
     std::uint32_t oldest_translator_ = kCurrentTranslator;
+    shim::TileInfo tile_info_;
 
     // 0x51ebd5, just before that check, is the only call of 0x579540.
     void hide_cursor_before_drawing() {
