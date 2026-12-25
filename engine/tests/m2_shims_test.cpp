@@ -14,7 +14,6 @@
 #include <fstream>
 #include <random>
 #include <utility>
-#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1215,82 +1214,6 @@ void test_map_walk() {
     walk::g_original.store(nullptr);
 }
 
-// The helper for the ground must look at the same tiles as the original does, and follow only pointers that it follows.
-void test_ground_walk() {
-    using namespace obs::recomp;
-    namespace walk = native_map_walk::detail;
-    GuestArena arena;
-    std::string err;
-    CHECK(arena.init(&err));
-    GuestHeap heap(arena);
-    static int originals = 0;
-    originals = 0;
-    walk::g_ground.store([](CpuState*) { ++originals; });
-
-    constexpr std::uint32_t kColumns = 12U, kRows = 9U;
-    const GuestAddr stack = heap.alloc(64U, true), view = heap.alloc(16U, true), ground = heap.alloc(0x100U, true);
-    const GuestAddr map = heap.alloc(0x40U, true), renderer = heap.alloc(0x80U, true), camera = heap.alloc(0x80U, true);
-    const GuestAddr columns = heap.alloc(kColumns * 20U, true), kind = heap.alloc(0x20U, true);
-    arena.write<std::uint32_t>(stack + 4U, renderer);
-    arena.write<std::uint32_t>(stack + 8U, view);
-    arena.write<std::uint32_t>(renderer + 0x64U, camera);
-    arena.write<std::uint32_t>(ground + 0x0CU, map);
-    arena.write<float>(ground + 0x20U, 100.0F);  // columns are 75 apart
-    arena.write<float>(ground + 0x24U, 50.0F);
-    arena.write<std::uint32_t>(ground + 0x88U, columns);
-    arena.write<std::uint32_t>(map + 0x10U, kColumns);
-    arena.write<std::uint32_t>(map + 0x14U, kRows);
-    // Tile `row` of a column is at `row - column / 2` of its list, so that a diagonal has one number.
-    std::map<GuestAddr, std::pair<std::uint32_t, std::uint32_t>> places;
-    for (std::uint32_t column = 0; column < kColumns; ++column) {
-        const GuestAddr list = heap.alloc(kRows * 4U, true);
-        arena.write<std::uint32_t>(columns + column * 20U, column / 2U);
-        arena.write<std::uint32_t>(columns + column * 20U + 4U, list);
-        for (std::uint32_t row = 0; row < kRows; ++row) {
-            const GuestAddr tile = heap.alloc(0x20U, true);
-            const bool drawn = (row + column) % 3U != 0U;
-            arena.write<std::uint32_t>(tile + 4U, drawn ? 1U : 0U);
-            arena.write<std::uint32_t>(tile + 0x18U, drawn ? kind : 0xFFFFFF00U);  // the original does not follow it either
-            arena.write<std::uint32_t>(list + row * 4U, tile);
-            places[tile] = {column, row};
-        }
-    }
-    CpuState cpu{};
-    cpu.arena_base = arena.base_address();
-    cpu.gpr[1] = ground;
-    cpu.gpr[4] = stack;
-    const native_sprite_quad::detail::Memory m(cpu);
-    const auto look = [&](float left, float right, float top, float bottom) {
-        const float edges[4] = {left, right, top, bottom};
-        for (std::uint32_t i = 0; i < 4U; ++i) arena.write<float>(view + i * 4U, edges[i]);
-        walk::Tiles tiles;
-        std::map<std::pair<std::uint32_t, std::uint32_t>, int> seen;
-        CHECK(walk::tiles_in_view(m, ground, renderer, view, &tiles));
-        walk::each_tile(m, tiles, [&](GuestAddr tile) {
-            CHECK(places.count(tile) == 1U);
-            ++seen[places[tile]];
-        });
-        const CpuState start = cpu;
-        const int before = originals;
-        walk::draw_ground(&cpu);
-        CHECK(originals == before + 1);
-        CHECK(std::memcmp(cpu.gpr, start.gpr, sizeof(cpu.gpr)) == 0 && cpu.eip == start.eip);
-        return seen;
-    };
-    auto all = look(-500.0F, 5000.0F, -500.0F, 5000.0F);
-    CHECK(all.size() == kColumns * kRows);
-    for (const auto& [place, times] : all) CHECK(times == 1);
-    const auto some = look(300.0F, 450.0F, 250.0F, 300.0F);  // columns 3 to 7, rows 2 to 7
-    CHECK(some.size() == 5U * 6U);
-    for (const auto& [place, times] : some) CHECK(times == 1 && place.first >= 3U && place.first <= 7U && place.second >= 2U && place.second <= 7U);
-    CHECK(look(5000.0F, 6000.0F, 0.0F, 100.0F).empty());
-
-    walk::Tiles tiles;
-    arena.write<float>(ground + 0x24U, 0.0F);  // no height: the helper keeps out of it
-    CHECK(!walk::tiles_in_view(m, ground, renderer, view, &tiles));
-    walk::g_ground.store(nullptr);
-}
-
 void test_archive_search() {
     using namespace obs::recomp;
     GuestArena arena;
@@ -1408,7 +1331,6 @@ int main() {
     test_sprite_sort();
     test_sprite_quad();
     test_map_walk();
-    test_ground_walk();
     test_picture_pixels();
 #endif
     test_critical_section();

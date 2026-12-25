@@ -196,7 +196,7 @@ Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3, and
 | Automatic save backups | Made on the test phone; restoring one in the launcher is untested |
 | Leaving the app and coming back | Works on the test phone |
 | Legends mod | Works, version 20.0.10 |
-| Reforged mod | Works: campaigns, battles, saves and the editor. The world map runs at 36 to 60 frames per second |
+| Reforged mod | Works: campaigns, battles, saves and the editor. The world map runs at 30 to 60 frames per second, depending on zoom, speed and how warm the device is |
 | Other large mods | Untested |
 | Tablets | Untested |
 
