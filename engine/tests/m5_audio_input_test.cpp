@@ -338,6 +338,159 @@ void check_click(obs::recomp::shim::InputHub& hub, std::uint32_t down, std::uint
     check_pointer_leaves(hub);
 }
 
+// A map under the fingers: `camera` is the game's, which may keep it inside a world.
+void test_touch_camera() {
+    using namespace obs::recomp::shim;
+    const auto near = [](float a, float b, float by = 0.5f) { return std::fabs(a - b) <= by; };
+    struct Game {
+        InputHub hub;
+        PadCamera camera{1000.0f, 2000.0f, 3.0f, 1600, 800};
+        float edge = 1e9f;
+        void frame(float drift = 0.0f) {
+            Win32Msg m{};
+            while (hub.peek_message(m, true)) {
+                if (m.message == wm::kMouseWheel) ++wheels;
+                if (m.map_drag) camera.x += 37.0f;  // the game's own drag, whatever it does
+                if (m.message == wm::kLButtonDown && !m.map_drag) ++clicks;
+            }
+            (void)hub.begin_frame();
+            camera.x += drift;
+            if (const auto wanted = hub.touch_camera(camera, 1.0f, 4.0f, 1.0f / 60.0f)) {
+                camera = *wanted;
+                camera.x = std::min(camera.x, edge);
+                hub.touch_camera_done(camera);
+            }
+        }
+        int wheels = 0;
+        int clicks = 0;
+    };
+
+    // One finger: the place that it took hold of stays under it, at any size of the map.
+    for (const float scale : {1.0f, 3.0f, 4.0f}) {
+        Game g;
+        g.camera.scale = scale;
+        g.frame();
+        g.hub.on_touch_down(0, 800.0f, 400.0f, 1000U);
+        g.hub.on_touch_move(0, 820.0f, 400.0f, 1070U);
+        const PadPoint place = g.camera.to_world({820.0f, 400.0f});
+        for (int i = 1; i <= 20; ++i) {
+            const PadPoint finger{820.0f - 11.0f * static_cast<float>(i), 400.0f + 6.0f * static_cast<float>(i)};
+            g.hub.on_touch_move(0, finger.x, finger.y, 1070U + 16U * static_cast<std::uint64_t>(i));
+            g.frame();
+            const PadPoint under = g.camera.to_world(finger);
+            CHECK(near(under.x, place.x) && near(under.y, place.y));
+        }
+        // Let go in motion it glides on in the same direction, ever slower, and comes to a stop.
+        const float x = g.camera.x;
+        const float y = g.camera.y;
+        g.hub.on_touch_up(0, 600.0f, 520.0f, 1070U + 16U * 21U);
+        float before = 1e9f;
+        float last = x;
+        for (int i = 0; i < 40; ++i) {
+            g.frame();
+            const float step = g.camera.x - last;
+            CHECK(step > 0.0f && step < before);
+            before = step;
+            last = g.camera.x;
+        }
+        CHECK(g.camera.x > x + 60.0f * scale && g.camera.y > y + 30.0f * scale);
+        for (int i = 0; i < 200; ++i) g.frame();
+        last = g.camera.x;
+        g.frame();
+        CHECK(g.camera.x == last && g.clicks == 0);
+    }
+
+    // A finger that rested before it left throws nothing. A finger on a gliding map stops it and clicks nothing.
+    {
+        const auto swipe = [](Game& g, std::uint64_t at, std::uint64_t rest) {
+            g.frame();
+            g.hub.on_touch_down(0, 800.0f, 400.0f, at);
+            for (std::uint64_t i = 1; i <= 10; ++i) {
+                g.hub.on_touch_move(0, 800.0f + 20.0f * static_cast<float>(i), 400.0f, at + 60U + 10U * i);
+                g.frame();
+            }
+            g.hub.on_touch_up(0, 1000.0f, 400.0f, at + 165U + rest);
+        };
+        Game rested;
+        swipe(rested, 1000U, 400U);
+        const float x = rested.camera.x;
+        for (int i = 0; i < 30; ++i) rested.frame();
+        CHECK(near(rested.camera.x, x));
+
+        Game caught;
+        swipe(caught, 1000U, 0U);
+        for (int i = 0; i < 6; ++i) caught.frame();
+        caught.hub.on_touch_down(0, 700.0f, 300.0f, 1300U);
+        const float stopped = caught.camera.x;
+        caught.hub.on_touch_up(0, 700.0f, 300.0f, 1350U);
+        for (int i = 0; i < 20; ++i) caught.frame();
+        CHECK(near(caught.camera.x, stopped) && caught.clicks == 0);
+        caught.hub.on_touch_down(0, 700.0f, 300.0f, 2000U);
+        caught.hub.on_touch_up(0, 700.0f, 300.0f, 2050U);
+        for (int i = 0; i < 20; ++i) caught.frame();
+        CHECK(caught.clicks == 1);
+
+        // Something else that moves the camera ends the glide.
+        Game other;
+        swipe(other, 1000U, 0U);
+        for (int i = 0; i < 8; ++i) other.frame();
+        other.frame(500.0f);
+        const float there = other.camera.x;
+        other.frame();
+        CHECK(other.camera.x == there);
+
+        // At the edge of the map nothing is owed when the finger turns.
+        Game edge;
+        edge.edge = 1100.0f;
+        edge.frame();
+        edge.hub.on_touch_down(0, 800.0f, 400.0f, 1000U);
+        edge.hub.on_touch_move(0, 780.0f, 400.0f, 1070U);
+        edge.frame();
+        for (std::uint64_t i = 1; i <= 10; ++i) {
+            edge.hub.on_touch_move(0, 780.0f - 30.0f * static_cast<float>(i), 400.0f, 1070U + 10U * i);
+            edge.frame();
+        }
+        CHECK(edge.camera.x == 1100.0f);
+        edge.hub.on_touch_move(0, 490.0f, 400.0f, 1200U);
+        edge.frame();
+        CHECK(near(edge.camera.x, 1100.0f - 10.0f * 3.0f));
+    }
+
+    // Two fingers: the size follows their distance without steps, around the place between them, up to the
+    // limits of the game, and the finger that stays goes on moving the map.
+    {
+        Game g;
+        g.frame();
+        g.hub.on_touch_down(0, 700.0f, 400.0f, 1000U);
+        g.hub.on_touch_down(1, 900.0f, 400.0f, 1010U);
+        g.hub.on_touch_move(1, 920.0f, 400.0f, 1020U);
+        g.frame();
+        const PadPoint place = g.camera.to_world({810.0f, 400.0f});
+        g.hub.on_touch_move(0, 645.0f, 430.0f, 1030U);
+        g.hub.on_touch_move(1, 920.0f, 430.0f, 1030U);
+        g.frame();
+        CHECK(near(g.camera.scale, 3.0f * 220.0f / 275.0f, 0.01f));
+        const PadPoint under = g.camera.to_world({782.5f, 430.0f});
+        CHECK(near(under.x, place.x) && near(under.y, place.y));
+        g.hub.on_touch_move(1, 700.0f, 430.0f, 1040U);
+        g.frame();
+        CHECK(g.camera.scale == 4.0f);  // the smallest map
+        g.hub.on_touch_move(1, 755.0f, 430.0f, 1050U);
+        g.frame();
+        CHECK(near(g.camera.scale, 2.0f, 0.01f));  // and back without a dead way
+        CHECK(g.wheels == 0);
+        g.hub.on_touch_up(0, 645.0f, 430.0f, 1060U);
+        g.frame();
+        const float x = g.camera.x;
+        g.hub.on_touch_move(1, 805.0f, 430.0f, 1080U);
+        g.frame();
+        CHECK(near(g.camera.x, x - 50.0f * g.camera.scale));
+        g.hub.on_touch_up(1, 805.0f, 430.0f, 1500U);
+        for (int i = 0; i < 20; ++i) g.frame();
+        CHECK(g.clicks == 0);
+    }
+}
+
 void test_input_hub_hex_gestures_and_unicode_labels() {
     obs::recomp::shim::InputHub hub;
 
@@ -744,6 +897,7 @@ void test_pad_cursor() {
 int main() {
     test_wav_mixer_haptics_and_irrklang();
     test_input_hub_hex_gestures_and_unicode_labels();
+    test_touch_camera();
     test_pad_cursor();
     if (g_failures != 0) {
         std::fprintf(stderr, "m5_audio_input_test: %d failure(s)\n", g_failures);

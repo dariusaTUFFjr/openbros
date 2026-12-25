@@ -28,6 +28,7 @@
 #include "obs/recomp/guest_heap.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
+#include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/runtime.h"
 #include "obs/recomp/seh32.h"
@@ -1057,6 +1058,35 @@ void game_pixels(std::vector<std::uint8_t>& d, int w, int h, std::uint32_t flags
 }
 
 // The search for a file in an archive, against a plain look at every name.
+// The order of the numbers, whatever they begin as, and nothing lost. (That equal ones end up as in the game was
+// compared with the game's own code, which is not in this repository.)
+void test_sprite_sort() {
+    using obs::recomp::native_sprite_sort::Sprite;
+    std::uint32_t seed = 1U;
+    const auto next = [&seed] { return seed = seed * 1664525U + 1013904223U; };
+    for (const std::uint32_t count : {0U, 1U, 2U, 31U, 32U, 33U, 41U, 42U, 100U, 5000U}) {
+        for (const std::uint32_t kinds : {1U, 3U, 40U, 1000000U}) {
+            for (const int shape : {0, 1, 2}) {  // mixed, rising, falling
+                std::vector<Sprite> sprites(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const std::uint32_t value = shape == 0 ? (next() >> 8U) : shape == 1 ? i : count - i;
+                    sprites[i] = {value % kinds, i};
+                }
+                const std::vector<Sprite> all = sprites;
+                CHECK(obs::recomp::native_sprite_sort::sort(sprites.data(), sprites.data() + count, count));
+                std::vector<bool> seen(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    CHECK(i == 0U || sprites[i - 1U].key >= sprites[i].key);
+                    CHECK(sprites[i].at < count && !seen[sprites[i].at] && all[sprites[i].at].key == sprites[i].key);
+                    if (sprites[i].at < count) seen[sprites[i].at] = true;
+                }
+            }
+        }
+    }
+    std::vector<Sprite> many(100U);
+    CHECK(!obs::recomp::native_sprite_sort::sort(many.data(), many.data() + many.size(), 0));
+}
+
 void test_archive_search() {
     using namespace obs::recomp;
     GuestArena arena;
@@ -1171,6 +1201,7 @@ int main() {
 #if defined(OBS_HAS_ZLIB)
     test_native_png();
     test_archive_search();
+    test_sprite_sort();
     test_picture_pixels();
 #endif
     test_critical_section();

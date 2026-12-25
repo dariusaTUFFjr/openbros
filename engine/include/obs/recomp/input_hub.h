@@ -14,10 +14,12 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "obs/recomp/pad_cursor.h"
+#include "obs/recomp/touch_camera.h"
 
 namespace obs::recomp::shim {
 
@@ -305,6 +307,7 @@ public:
             p0_start_y_ = p0_y_ = gy;
             p0_down_ms_ = now_ms;
             gesture_ = GestureState::pending_tap;
+            only_stops_ = touch_camera_.stop();  // a tap on a map that glides is not for what passes under it
             active_pointers_ = 1;
             cursor_x_ = static_cast<std::int32_t>(std::lround(gx));
             cursor_y_ = static_cast<std::int32_t>(std::lround(gy));
@@ -322,6 +325,7 @@ public:
             pinch_moved_ = !tap;
             gesture_ = GestureState::two_finger;
             active_pointers_ = 2;
+            if (pinch_moved_) hold_camera_locked(now_ms);
         }
     }
 
@@ -346,6 +350,7 @@ public:
             if ((gesture_ == GestureState::pending_tap || gesture_ == GestureState::hovering) &&
                 dist >= hex_cfg_.drag_threshold_px && now_ms >= p0_down_ms_ + hex_cfg_.drag_delay_ms) {
                 gesture_ = GestureState::panning;
+                hold_camera_locked(now_ms);
                 push_drag_move_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
                 emit_mouse_btn_locked(kDragButton, true, ix, iy, static_cast<std::uint32_t>(now_ms));
                 queue_.back().map_drag = true;
@@ -355,16 +360,22 @@ public:
                 return;
             }
             // Until then nothing on the map reacts, and while it moves no tile under the finger lights up.
+            touch_camera_.move({p0_x_, p0_y_}, 0.0f, now_ms);
             if (gesture_ != GestureState::panning) return;
             push_drag_move_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
         } else if (active_pointers_ == 2) {
             const float dist = pinch_distance_locked();
-            if (std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_) >= hex_cfg_.drag_threshold_px ||
-                std::hypot(p1_x_ - p1_start_x_, p1_y_ - p1_start_y_) >= hex_cfg_.drag_threshold_px) {
+            if (!pinch_moved_ && (std::hypot(p0_x_ - p0_start_x_, p0_y_ - p0_start_y_) >= hex_cfg_.drag_threshold_px ||
+                                  std::hypot(p1_x_ - p1_start_x_, p1_y_ - p1_start_y_) >= hex_cfg_.drag_threshold_px)) {
                 pinch_moved_ = true;
+                hold_camera_locked(now_ms);
             }
-            // The game takes whole wheel steps only. The map's size follows the distance between the fingers,
-            // however many events that takes; more than half a step, so that a trembling finger does nothing.
+            if (camera_known_) {
+                touch_camera_.move(pinch_middle_locked(), dist, now_ms);
+                return;
+            }
+            // Without the game's camera there is its wheel, which takes whole steps only. The map's size follows the
+            // distance between the fingers, however many events that takes; more than half a step, so that a trembling finger does nothing.
             const float level = std::log(dist / pinch_start_dist_) / std::log(hex_cfg_.pinch_step);
             while (std::fabs(level - static_cast<float>(pinch_steps_)) >= 0.6f) {
                 const int step = level > static_cast<float>(pinch_steps_) ? 1 : -1;
@@ -415,16 +426,18 @@ public:
             }
             p1_id_ = -1;
             gesture_ = GestureState::consumed;
+            if (touch_camera_.held()) hold_camera_locked(now_ms);  // the finger that stays goes on moving the map
             return;
         }
 
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
             const float dist = std::hypot(gx - p0_start_x_, gy - p0_start_y_);
-            if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px) {
+            if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px && !only_stops_) {
                 emit_tap_locked(0, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
                 end_drag_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
             }
+            touch_camera_.release(now_ms);
             // Note: `GestureState::hovering` intentionally emits NO click on release!
             cursor_x_ = ix;
             cursor_y_ = iy;
@@ -439,6 +452,7 @@ public:
     void on_touch_cancel(std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mu_);
         if (gesture_ == GestureState::panning) end_drag_locked(cursor_x_, cursor_y_, static_cast<std::uint32_t>(now_ms));
+        (void)touch_camera_.stop();
         push_off_world_locked(static_cast<std::uint32_t>(now_ms));
         reset_gesture_locked();
     }
@@ -448,6 +462,8 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         queue_.clear();
         map_drag_ = false;
+        touch_camera_.forget();
+        camera_known_ = false;
         vk_down_.fill(false);
         reset_gesture_locked();
     }
@@ -485,6 +501,19 @@ public:
     [[nodiscard]] bool map_drag() const {
         std::lock_guard<std::mutex> lock(mu_);
         return map_drag_ && !over_page_;
+    }
+
+    // Once per frame with the game's camera: where the fingers want it, if they do. `touch_camera_done` then
+    // takes what the game made of it.
+    [[nodiscard]] std::optional<PadCamera> touch_camera(const PadCamera& game, float least, float most, float seconds) {
+        std::lock_guard<std::mutex> lock(mu_);
+        camera_known_ = true;
+        const bool drags = map_drag_ || std::any_of(queue_.begin(), queue_.end(), [](const Win32Msg& m) { return m.map_drag; });
+        return touch_camera_.frame(game, least, most, seconds, drags);
+    }
+    void touch_camera_done(const PadCamera& is) {
+        std::lock_guard<std::mutex> lock(mu_);
+        touch_camera_.done(is);
     }
 
     [[nodiscard]] std::size_t pending_count() const {
@@ -559,6 +588,13 @@ private:
         return std::max(40.0f, std::hypot(p1_x_ - p0_x_, p1_y_ - p0_y_));
     }
 
+    PadPoint pinch_middle_locked() const noexcept { return {(p0_x_ + p1_x_) * 0.5f, (p0_y_ + p1_y_) * 0.5f}; }
+
+    void hold_camera_locked(std::uint64_t now_ms) {
+        if (active_pointers_ == 2) touch_camera_.hold(pinch_middle_locked(), pinch_distance_locked(), now_ms);
+        else touch_camera_.hold({p0_x_, p0_y_}, 0.0f, now_ms);
+    }
+
     void reset_gesture_locked() noexcept {
         active_pointers_ = 0;
         p0_id_ = p1_id_ = -1;
@@ -619,6 +655,9 @@ private:
     float pinch_start_dist_ = 40.0f;
     int pinch_steps_ = 0;  // wheel steps sent since the second finger landed
     bool pinch_moved_ = false;
+    TouchCamera touch_camera_;
+    bool camera_known_ = false;  // the game's thread asks for the camera
+    bool only_stops_ = false;    // the finger landed on a map that was gliding
     GestureState gesture_ = GestureState::idle;
 };
 

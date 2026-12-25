@@ -43,6 +43,7 @@
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
+#include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
 #include "obs/recomp/pe32_image.h"
 #include "obs/recomp/runtime.h"
@@ -326,6 +327,7 @@ public:
             (void)native_image::install(*rt_, arena_, *heap_);
             if (known_game()) {
                 (void)native_archive::install(*rt_, arena_);
+                (void)native_sprite_sort::install(*rt_, arena_);
                 hide_cursor_before_drawing();
                 nap_while_loading();
                 mark_no_tile_while_dragging(input_hub);
@@ -571,11 +573,69 @@ private:
         rt_->replace(kBeforeCursor, kHook);
     }
 
+    // The scene that is shown, or 0. The battle's (0x666a54) and the world map's (0x7074dc) exist side by side and
+    // have the same layout. What the scripts read as `isActive` (0x4cdf70) is the first byte of the tiles (+0x08).
+    static GuestAddr shown_scene(GuestArena& a) {
+        for (const GuestAddr place : {0x007074DCU, 0x00666A54U}) {
+            const GuestAddr scene = a.is_committed(place, 4U) ? a.read<std::uint32_t>(place) : 0U;
+            const GuestAddr tiles = scene != 0U && a.is_committed(scene, 0x20U) ? a.read<std::uint32_t>(scene + 0x08U) : 0U;
+            if (tiles != 0U && a.is_committed(tiles, 4U) && a.read<std::uint8_t>(tiles) != 0U) return scene;
+        }
+        return 0U;
+    }
+
+    // Moves the camera with the fingers. Its fields as 0x52b6a0 and 0x52bc10 use them: the place (+0x08), the one
+    // it is on its way to (+0x10), the size of the map (+0x4C), the one it grows to (+0x50) and the limits of it.
+    static void move_touch_camera(CpuState& s, Runtime& rt, shim::InputHub& input) {
+        constexpr GuestAddr kKeepCameraOnMap = 0x0052C1E0U;
+        constexpr GuestAddr kApplySize = 0x0052BC10U;
+        static constexpr std::uint8_t kLimits[13] = {0xF3, 0x0F, 0x10, 0x49, 0x4C, 0xF3, 0x0F, 0x10, 0x81, 0x84, 0x00, 0x00, 0x00};
+        GuestArena& a = rt.arena();
+        static const bool known = std::memcmp(a.guest_ptr(kApplySize), kLimits, sizeof(kLimits)) == 0;
+        if (!known) return;
+        const auto follow = [&a](GuestAddr p) { return p != 0U && a.is_committed(p, 4U) ? a.read<std::uint32_t>(p) : 0U; };
+        const GuestAddr scene = shown_scene(a);
+        const GuestAddr camera = scene != 0U ? follow(scene + 0x14U) : 0U;
+        if (camera == 0U || !a.is_committed(camera, 0xA0U)) return;
+
+        static thread_local std::chrono::steady_clock::time_point last{};
+        const auto now = std::chrono::steady_clock::now();
+        const float seconds = std::chrono::duration<float>(now - std::exchange(last, now)).count();
+        const auto number = [&](std::uint32_t at) { return std::bit_cast<float>(a.read<std::uint32_t>(camera + at)); };
+        const auto set = [&](std::uint32_t at, float v) { a.write<std::uint32_t>(camera + at, std::bit_cast<std::uint32_t>(v)); };
+        const auto view = [&] {
+            return shim::PadCamera{number(0x08U), number(0x0CU), number(0x4CU),
+                                   static_cast<std::int32_t>(a.read<std::uint32_t>(camera + 0x3CU)),
+                                   static_cast<std::int32_t>(a.read<std::uint32_t>(camera + 0x40U))};
+        };
+        const shim::PadCamera game = view();
+        const auto wanted = input.touch_camera(game, number(0x80U), number(0x84U), seconds);
+        if (!wanted) return;
+        const auto call = [&](GuestAddr fn) {
+            const std::uint32_t before = std::exchange(s.gpr[1], camera);
+            (void)rt.call_guest(s, fn, {});
+            if (s.unwind_esp == 0U) s.gpr[1] = before;
+        };
+        if (wanted->scale != game.scale) {
+            set(0x4CU, wanted->scale);
+            set(0x50U, wanted->scale);
+            call(kApplySize);
+            if (s.unwind_esp != 0U) return;
+        }
+        set(0x08U, wanted->x);
+        set(0x0CU, wanted->y);
+        set(0x10U, wanted->x);
+        set(0x14U, wanted->y);
+        a.write<std::uint32_t>(camera + 0x18U, 0U);
+        a.write<std::uint8_t>(camera + 0x74U, 1U);
+        if (a.read<std::uint8_t>(camera + 0x71U) != 0U) call(kKeepCameraOnMap);
+        if (s.unwind_esp == 0U) input.touch_camera_done(view());
+    }
+
     // Moves the controller's cursor and the camera, before the game marks the tile under the pointer in the same
-    // function. The scene at 0x666a54 has the tiles (+0x08), the camera (+0x14) and the map (+0x18), whose object
+    // function. The scene has the tiles (+0x08), the camera (+0x14) and the map (+0x18), whose object
     // at +0x10 finds the tile at a point of the world; 0x5182c0 itself uses them like this.
     static void move_pad_cursor(CpuState& s, Runtime& rt, shim::InputHub& input) {
-        constexpr GuestAddr kScene = 0x00666A54U;
         constexpr GuestAddr kKeepCameraOnMap = 0x0052C1E0U;
         // The camera as `PadCamera` has it: its size and its scale in 0x52c180.
         static constexpr std::uint8_t kSize[3] = {0x8B, 0x43, 0x3C};
@@ -585,7 +645,7 @@ private:
                                   std::memcmp(a.guest_ptr(0x0052C1B1U), kScale, sizeof(kScale)) == 0;
         if (!known) return;
         const auto follow = [&a](GuestAddr p) { return p != 0U && a.is_committed(p, 4U) ? a.read<std::uint32_t>(p) : 0U; };
-        const GuestAddr scene = follow(kScene);
+        const GuestAddr scene = shown_scene(a);
         if (scene == 0U) return;
         const GuestAddr tiles = follow(scene + 0x08U);
         const GuestAddr camera = follow(scene + 0x14U);
@@ -651,7 +711,10 @@ private:
         static constexpr GuestFn kHook = [](CpuState* s) {
             GuestArena& a = *arena.load(std::memory_order_acquire);
             shim::InputHub& input = *hub.load(std::memory_order_acquire);
-            move_pad_cursor(*s, *session.load(std::memory_order_acquire)->rt_, input);
+            Runtime& rt = *session.load(std::memory_order_acquire)->rt_;
+            move_touch_camera(*s, rt, input);
+            if (s->unwind_esp != 0U) return;
+            move_pad_cursor(*s, rt, input);
             if (s->unwind_esp != 0U) return;
             const bool drag = input.map_drag();
             if (drag) set_pointer_over_menu(a, true);

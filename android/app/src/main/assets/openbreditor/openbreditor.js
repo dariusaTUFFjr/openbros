@@ -205,18 +205,109 @@
         box.onscroll = function () { if (at < list.length && box.scrollTop + box.clientHeight * 2 > box.scrollHeight) more(); };
     }
 
-    // Whatever names a mod brings: a line that is too long for its place gets smaller letters, down to three quarters.
-    var fitWaits = 0;
-    function fitSoon() { if (!fitWaits) fitWaits = requestAnimationFrame(fitPage); }
+    // The page puts its own layout in order, whatever the screen, the font or the names of a mod do to it: what
+    // sticks out of its place gets smaller, what still does not fit can be scrolled, things in one row or column
+    // get one height, and a list ends as far from the right edge of its panel as it begins from the left one.
+    // All sizes are in units of the text, so a part with smaller letters is smaller as a whole.
+    var fitWaits = 0, fitAll = true, fitted = [], fitSeen = new WeakSet();
+    function fitSoon(all) {
+        if (all === true) fitAll = true;
+        if (!fitWaits) fitWaits = requestAnimationFrame(fitPage);
+    }
+    // More of a long list only adds to what was measured. Anything else can move the rest.
+    function fitChanged(changes) {
+        fitSoon(changes.some(function (c) { return c.removedNodes.length || !c.target.closest || !c.target.closest('.scroll'); }));
+    }
+    function px(n, name) { return parseFloat(getComputedStyle(n)[name]) || 0; }
+    function fix(n, name, value) {
+        fitted.push([n, name, n.style[name]]);
+        n.style[name] = value;
+    }
+    function each(selector, f) { return [].map.call(root.querySelectorAll(selector), f); }
+    // How far the parts of `block` stick out of what they lie in: [sideways, downwards].
+    function sticksOut(block) {
+        var out = [0, 0], slack = .15 * px(block, 'fontSize');
+        (function look(n, box) {
+            for (var c = n.firstElementChild; c; c = c.nextElementSibling) {
+                if (c.tagName === 'IMG' || c.tagName === 'CANVAS') continue;
+                var s = getComputedStyle(c);
+                if (s.position === 'absolute' || s.display === 'inline' || s.display === 'none') continue;
+                var r = c.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                // What was moved out on purpose, such as a scroll bar, does not count.
+                var x = Math.max(0, r.right + Math.min(0, parseFloat(s.marginRight)) - box.right) + Math.max(0, box.left - r.left + Math.min(0, parseFloat(s.marginLeft))), y = Math.max(0, r.bottom - box.bottom) + Math.max(0, box.top - r.top);
+                if (x > slack) out[0] = Math.max(out[0], x);
+                if (y > slack) out[1] = Math.max(out[1], y);
+                if (!c.matches('.scroll,.rail,.slot,.x')) look(c, r);
+            }
+        })(block, block.getBoundingClientRect());
+        return out;
+    }
+    function shrink(blocks, least, last) {
+        var parts = blocks.map(function (n) {
+            var out = sticksOut(n);
+            if (!out[0] && !out[1]) return null;
+            return [n, Math.min(n.clientWidth / (n.clientWidth + out[0]), n.clientHeight / (n.clientHeight + out[1])), px(n, 'fontSize'), n.getBoundingClientRect().width];
+        });
+        parts.forEach(function (p) {
+            if (!p) return;
+            var n = p[0], whole = n.fitFrom && n.fitFrom.of === fitted ? n.fitFrom.px : p[2], to = Math.max(least * whole, p[2] * p[1] * .995);
+            n.fitFrom = { of: fitted, px: whole };
+            if (to < p[2] - .05) {
+                if (n.classList.contains('panel') && !n.classList.contains('grow')) fix(n, 'width', p[3] + 'px');
+                fix(n, 'fontSize', to + 'px');
+            } else if (last) fix(n, 'overflow', 'auto');
+        });
+        return parts.some(Boolean);
+    }
+    function fitBlocks() {
+        var blocks = each('.head,.page>.panel,.sheet', function (n) { return n; });
+        if (sticksOut(page)[0]) shrink([page], .7);
+        for (var i = 0; i < 4 && shrink(blocks, .7, i === 3); ++i);
+        // One height for all of a kind that lie side by side or below each other.
+        var kinds = new Map();
+        each('.tabs>*,.rail>*,.btns>*,.perks>.perk,.sums .stat,.row>.b,.row>.sw', function (n) {
+            if (!kinds.has(n.parentNode)) kinds.set(n.parentNode, []);
+            kinds.get(n.parentNode).push([n, n.getBoundingClientRect().height]);
+        });
+        kinds.forEach(function (list) {
+            var high = Math.max.apply(null, list.map(function (k) { return k[1]; }));
+            list.forEach(function (k) { if (k[1] && high - k[1] > 1 && !k[0].classList.contains('sq')) { fix(k[0], 'maxHeight', 'none'); fix(k[0], 'minHeight', high + 'px'); } });
+        });
+        each('.page>.panel .scroll', function (n) {
+            var panel = n.closest('.panel'), p = panel.getBoundingClientRect(), r = n.getBoundingClientRect();
+            var inset = px(panel, 'borderLeftWidth') + px(panel, 'paddingLeft'), end = r.left + n.clientLeft + n.clientWidth - px(n, 'paddingRight');
+            return [n, p.right - inset - end, px(n, 'marginRight'), p.right - r.right, px(n, 'fontSize')];
+        }).forEach(function (m) {
+            if (m[3] > 1.6 * m[4] || Math.abs(m[1]) < 1.5 || Math.abs(m[1]) > 1.5 * m[4]) return;
+            fix(m[0], 'marginRight', m[2] - Math.min(m[1], Math.max(0, m[3])) + 'px');
+        });
+    }
+    // A line that is too long for its place gets smaller letters, down to three quarters; then it is shortened.
+    function fitLines() {
+        var fresh = each('.card,.t,.n,.b>span,.kind span,h1,h2', function (n) { return n; }).filter(function (n) { return !fitSeen.has(n) && n.offsetWidth; });
+        fresh.forEach(function (n) { fitSeen.add(n); });
+        shrink(fresh.filter(function (n) { return n.classList.contains('card'); }), .8);
+        fresh.map(function (n) {
+            if (n.classList.contains('card') || n.firstElementChild || getComputedStyle(n).whiteSpace !== 'nowrap') return null;
+            var place = n.tagName === 'SPAN' ? n.parentNode : n, room = place.clientWidth, need = n === place ? n.scrollWidth : n.offsetWidth;
+            return room > 0 && need > room + 1 ? [n, Math.max(n.className === 'n' ? .85 : .75, room / need) * px(n, 'fontSize')] : null;
+        }).forEach(function (m) { if (m) fix(m[0], 'fontSize', m[1] + 'px'); });
+    }
     function fitPage() {
         fitWaits = 0;
         if (!root) return;
-        var lines = [].filter.call(root.querySelectorAll('.card .x>.t:not([data-fit]),.man .n:not([data-fit]),.kind span:not([data-fit]),.b>span:not([data-fit]),h2:not([data-fit])'), function (n) { return n.clientWidth || n.offsetWidth; });
-        var sizes = lines.map(function (n) {
-            var place = n.tagName === 'SPAN' ? n.parentNode : n, room = place.clientWidth, need = n === place ? n.scrollWidth : n.offsetWidth;
-            return need > room + 1 && room > 0 ? Math.max(n.className === 'n' ? .85 : .75, room / need) * parseFloat(getComputedStyle(n).fontSize) : 0;
-        });
-        lines.forEach(function (n, i) { n.setAttribute('data-fit', ''); if (sizes[i]) n.style.fontSize = sizes[i] + 'px'; });
+        // It only makes things nicer: the page works without it.
+        try {
+            if (fitAll) {
+                fitAll = false;
+                fitted.reverse().forEach(function (f) { f[0].style[f[1]] = f[2]; });
+                fitted = [];
+                fitSeen = new WeakSet();
+                fitBlocks();
+            }
+            fitLines();
+        } catch (e) { console.warn('OpenBreditor: ' + e.message); }
         markEnds();
     }
     // Marks the lists that go on above or below.
@@ -997,8 +1088,7 @@
         // As many whole brothers as there is room for.
         var em = parseFloat(getComputedStyle(root).fontSize), room = roster.clientHeight, count = Math.max(1, Math.floor((room + .6 * em) / (8.6 * em)));
         roster.style.setProperty('--man', (room - (count - 1) * .6 * em) / count + 'px');
-        [].forEach.call(root.querySelectorAll('[data-fit]'), function (n) { n.removeAttribute('data-fit'); n.style.fontSize = ''; });
-        fitSoon();
+        fitSoon(true);
     }
     function open() {
         if (root) return;
@@ -1027,7 +1117,7 @@
         size();
         window.addEventListener('resize', size);
         root.addEventListener('scroll', function (e) { if (e.target.classList && (e.target === roster || e.target.classList.contains('scroll'))) markEnd(e.target); }, true);
-        new MutationObserver(fitSoon).observe(root, { childList: true, subtree: true });
+        new MutationObserver(fitChanged).observe(root, { childList: true, subtree: true });
         if (window.OpenBrosNative && window.OpenBrosNative.editor) window.OpenBrosNative.editor(true);
         drawTabs();
         ask('open').then(function () { return reload(); }).catch(function (e) {

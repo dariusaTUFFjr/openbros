@@ -275,6 +275,16 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
             work.info.replaceable.push_back(kFindArchiveEntry);
             work.info.single_thread.emplace_back(image.content_hash == kGame1523 ? 0x005845B0U : 0x005857D0U,
                                                  0x005AC440U);
+            // What turns the sprites and the ground in view into vertices, for the main thread alone: hundreds of
+            // thousands of small writes a frame when the world map is zoomed out.
+            if (image.content_hash == kGame1523) {
+                work.info.single_thread.insert(work.info.single_thread.end(),
+                                               {{0x005297F0U, 0x0052A618U},    // sprites
+                                                {0x0052E0C0U, 0x0052E390U},    // the batch they go into
+                                                {0x0052F260U, 0x0052F548U},    // a sorted list of them
+                                                {0x00555200U, 0x00558818U},    // the ground
+                                                {0x00559A00U, 0x00559B58U}});  // the objects of a piece of the map
+            }
         }
         for (std::size_t i = 0U; i < work.parts; ++i) parts.push_back({&work, i});
     }
