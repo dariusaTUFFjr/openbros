@@ -2,18 +2,22 @@
 // real GLES 3.2 compilation of CAS & FSR RCAS shaders, SessionLog record/replay,
 // ScriptedInputDriver soak playback, and GlCallCapture.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <sstream>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "obs/graphics/gl_capture.h"
 #include "obs/graphics/gles32_backend.h"
 #include "obs/graphics/postfx_shaders.h"
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
+#include "obs/platform/script_sampler.h"
 #include "obs/platform/smaps_summary.h"
 #include "obs/recomp/input_hub.h"
 #include "obs/recomp/scripted_input.h"
@@ -202,6 +206,55 @@ void test_gl_call_capture() {
     CHECK(json.find("2400") != std::string::npos);
 }
 
+// The script engine's list of running functions, laid out as in GOG 1.5.2.3.
+void test_script_sampler() {
+    using S = obs::platform::ScriptSampler;
+    std::map<std::uint32_t, std::uint32_t> mem;
+    const S::Read read = [&mem](std::uint32_t addr, void* out, std::size_t size) {
+        std::vector<char> bytes(size, 0);
+        for (std::size_t i = 0U; i < size; ++i) {
+            const std::uint32_t at = addr + static_cast<std::uint32_t>(i);
+            if (at < 0x1000U) return false;
+            if (const auto it = mem.find(at & ~3U); it != mem.end()) bytes[i] = static_cast<char>(it->second >> (8U * (at & 3U)));
+        }
+        std::copy(bytes.begin(), bytes.end(), static_cast<char*>(out));
+        return true;
+    };
+    const auto put_text = [&mem](std::uint32_t at, const std::string& s) {
+        for (std::uint32_t i = 0U; i < s.size(); ++i) {
+            mem[(at + 0x1CU + i) & ~3U] |= static_cast<std::uint32_t>(static_cast<unsigned char>(s[i])) << (8U * ((at + 0x1CU + i) & 3U));
+        }
+    };
+    CHECK(S::running(read).empty());  // no script engine yet
+    mem[S::kEngine] = 0x10000U;
+    mem[0x10038U] = 0x11000U;
+    CHECK(S::running(read).empty());  // no script runs
+    mem[0x11060U] = 0x12000U;
+    mem[0x11064U] = 2U;
+    mem[0x12008U] = S::kClosure;
+    mem[0x1200CU] = 0x13000U;
+    mem[0x13020U] = 0x14000U;
+    mem[0x14018U] = S::kString;
+    mem[0x1401CU] = 0x15000U;
+    mem[0x14020U] = S::kString;
+    mem[0x14024U] = 0x16000U;
+    put_text(0x15000U, "scripts/ai/think.nut");
+    put_text(0x16000U, "onEvaluate");
+    mem[0x12000U + S::kFrameSize + 8U] = S::kNativeClosure;
+    mem[0x12000U + S::kFrameSize + 12U] = 0x17000U;
+    mem[0x17038U] = S::kString;
+    mem[0x1703CU] = 0x18000U;
+    put_text(0x18000U, "rand");
+    const std::vector<std::string> names = S::running(read);
+    CHECK(names.size() == 2U && names[0] == "rand\t(game)" && names[1] == "onEvaluate\tscripts/ai/think.nut");
+    mem[0x14020U] = 0U;  // a function without a name
+    CHECK(S::running(read)[1] == "?\tscripts/ai/think.nut");
+    mem[0x1200CU] = 0x10U;  // the list changed while it was read
+    CHECK(S::running(read).size() == 1U);
+    mem[0x11064U] = 0xFFFFFFFFU;
+    CHECK(S::running(read).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +265,7 @@ int main() {
 
     test_thermal_frame_pacer_and_adpf();
     test_smaps_summary();
+    test_script_sampler();
     test_postfx_gles32_shaders();
     test_session_replay_and_scripted_input(tmp);
     test_gl_call_capture();

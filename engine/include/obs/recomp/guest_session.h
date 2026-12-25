@@ -520,6 +520,8 @@ public:
     // Whether the game is writing a save right now.
     [[nodiscard]] bool saving() const { return saves_->busy(); }
 
+    // Where the guest's address 0 is in this process, for tools that measure from outside.
+    [[nodiscard]] std::uint64_t guest_base() const noexcept { return arena_.base_address(); }
     [[nodiscard]] std::size_t function_count() const noexcept { return rt_ ? rt_->function_count() : 0U; }
     [[nodiscard]] std::size_t presented_frames() const noexcept { return presented_frames_.load(std::memory_order_acquire); }
     [[nodiscard]] CouiAssetArchive& coui_archive() noexcept { return coui_archive_; }

@@ -28,6 +28,7 @@
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
 #include "obs/platform/sampler.h"
+#include "obs/platform/script_sampler.h"
 #include "obs/platform/smaps_summary.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/coherent_coui_loader.h"
@@ -35,6 +36,9 @@
 #include "obs/recomp/input_hub.h"
 
 #ifdef __ANDROID__
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -433,7 +437,16 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
                             running->function_count());
         std::string stop_reason;
         const auto sampler = obs::platform::ThreadSampler::start_if_wanted(scfg.user_docs_dir + "/../profile");
+        // Read through the kernel, which answers with an error where the game has freed its memory.
+        auto scripts = obs::platform::ScriptSampler::start_if_wanted(
+            scfg.user_docs_dir + "/../profile",
+            [base = running->guest_base(), pid = ::getpid()](std::uint32_t addr, void* out, std::size_t size) {
+                iovec to{out, size};
+                iovec from{reinterpret_cast<void*>(base + addr), size};
+                return ::process_vm_readv(pid, &to, 1U, &from, 1U, 0U) == static_cast<ssize_t>(size);
+            });
         (void)running->run(&stop_reason);
+        scripts.reset();
         std::unique_ptr<obs::recomp::GuestSession> done;
         {
             std::lock_guard<std::mutex> lock(st.mu);
