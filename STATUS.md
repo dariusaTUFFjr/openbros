@@ -1,6 +1,8 @@
 # OpenBros Status Ledger
 
-## Now: early development, first real use on a phone
+> A log of what was built and measured, kept as a record. The [README](README.md) says what works now.
+
+## First real use on a phone
 Tested on one phone only (OPPO CPH2599, Android 16). The lists further down record what was built and
 which automated checks it passed; they do not mean that everything works well in play.
 

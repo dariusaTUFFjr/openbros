@@ -1,5 +1,8 @@
 # OpenBros Roadmap (M0–M7)
 
+> The plan from the start of the project, kept as a record. Some of it was built in another way or dropped, for example the
+> button dock (`VisualControlsEditor`), the launcher with four tabs and its nine languages. The [README](README.md) says what is there.
+
 Every milestone ends with a measurable host-side or on-device proof before moving forward.
 This roadmap reflects our verified M0 binary/asset audit of Battle Brothers v1.5.2.3 and all locked
 design decisions.

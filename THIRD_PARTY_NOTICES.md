@@ -5,8 +5,8 @@ No copyrighted Battle Brothers binaries, scripts, textures, audio, or UI assets 
 in this repository.
 
 - **OpenWSE2** (`https://github.com/dariusaTUFFjr/openwse2`) — MIT License. Donor codebase for
-  static x86→LLVM→ARM64 recompilation runtime concepts, SAF VFS, AAudio output, Compose launcher,
-  `SaveManager`, and `VisualControlsEditor`.
+  static x86→LLVM→ARM64 recompilation runtime concepts, SAF VFS, AAudio output, Compose launcher
+  and `SaveManager`.
 - **LLVM & LLD (LLVM 18)** — Apache-2.0 WITH LLVM-exception. Translates the game from x86 to
   ARM64 and links the result, on the PC and in the app. Its licence goes into the app as `licences/LLVM-LICENSE.txt`.
 - **Zydis** — MIT License, original author Florian Bernd. Reads the game's x86

@@ -1,5 +1,7 @@
 # OpenBros Technical Architecture
 
+> Written as a design. Details can differ from the code by now; the [README](../README.md) says what works.
+
 OpenBros is a 1:1 Android port of **Battle Brothers** built by adapting [OpenWSE2](https://github.com/dariusaTUFFjr/openwse2)'s
 static x86→LLVM→ARM64 recompiler and Android launcher infrastructure to 32-bit PE32, OpenGL ES 3.2,
 Android `WebView`, and AAudio.
@@ -167,5 +169,7 @@ of desktop WebKit/ICU/Renoir DLLs.
   atomic PC↔Android `SaveManager`.
 - **Build & Prep Workflow:** A Windows/WSL script on the PC (`prepare_for_phone.ps1`) translates and
   hashes `BattleBrothers.exe`, `msvcp140.dll`, and `vcruntime140.dll`; the app checks and imports the
-  result (`PreparedZipManifest.kt`). The app itself has no translator. Android 10+ (API 29) on an ARM64
+  result (`PreparedZipManifest.kt`). The app also has the translator (`PhoneTranslator.kt`) and makes the same files on the
+  device. Each file ends with a hash of the code it was made from, so that preparing again only translates parts
+  that changed (`module_reuse.cpp`). Android 10+ (API 29) on an ARM64
   processor of ARMv8.1 with LSE and LRCPC, about 2018 or later.

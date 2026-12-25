@@ -7,18 +7,24 @@ and tablets. No streaming, and no Windows emulator running underneath: the game'
 to ARM64 once, on the phone itself or on your PC, then started from a launcher built for touch screens.
 
 > [!WARNING]
-> **Early development.** Campaigns and battles can be played on a real phone, also with the Legends mod, but
+> **This is a beta.** Campaigns and battles can be played on a real phone, also with the Legends mod, but
 > only one phone has been tested so far. Expect crashes and missing pieces. See [Project status](#project-status).
 
 ## Screenshots
 
 Taken on a phone, with the Legends mod.
 
-![The OpenBros launcher with its main menu](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.1.0-m7/launcher.jpg)
+![The OpenBros launcher with its main menu](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/launcher.jpg)
 
 | World map | Battle | Marketplace |
 | --- | --- | --- |
-| ![The company travelling on the world map](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.1.0-m7/world-map.jpg) | ![A battle against direwolves on the hex grid](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.1.0-m7/battle.jpg) | ![Buying and selling in a town's marketplace](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.1.0-m7/marketplace.jpg) |
+| ![The company travelling on the world map](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/world-map.jpg) | ![A battle against direwolves on the hex grid](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/battle.jpg) | ![Buying and selling in a town's marketplace](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/marketplace.jpg) |
+
+OpenBreditor, the editor for your brothers and your stash:
+
+| Gear and stash | Perks | Attributes |
+| --- | --- | --- |
+| ![A brother in the middle of his gear, with his attributes and the stash](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-gear.jpg) | ![The perks of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-perks.jpg) | ![The attributes and talents of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-attributes.jpg) |
 
 ## The game
 
@@ -43,7 +49,8 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | Button | What it does |
 | --- | --- |
 | **Play** | Starts the game. |
-| **Saved Games** | Import, export, delete and restore saves. |
+| **Saved Games** | Your saves, sorted by mod profile. Import, export, delete and restore them, one by one or all in one zip. |
+| **OpenBreditor** | Edit the brothers of any save. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
 | **Options** | Game menu size, frame rate, screen shape, vibration and save backups. |
 | **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
@@ -56,13 +63,21 @@ deletes the file. The launcher reads what your mods say about each other: it lis
 and leaves what to do about it to you. The profiles do not include any mods: add mod zips to the `data` folder of your game, then
 use **Sync Again** in **Game Files**.
 
+**OpenBreditor.** An editor for your brothers that runs inside the game. Choose a save in the launcher, or open it from
+the game's menu during a campaign. The first page has your brother in the middle with everything he wears, his
+attributes, and the company's stash, where you can add any item. Other pages change attributes and talents, traits, backgrounds and
+injuries, perks, looks, and nearly every other value the game keeps about him. It has no list of its own: it asks the
+running game which items, traits and perks exist, so it also finds those that mods add. An edit that the game or a mod
+refuses is taken back, and **Undo** goes back step by step. Nothing is written until you tap **Save**, and you can save
+under a new name.
+
 **Save backups.** Before the game overwrites a save, the old version is kept as a backup, up to three per
-save, also for Ironman. You can restore the latest one in **Saved Games**, or copy all saves to a folder
+save, also for Ironman. You can restore any of them in **Saved Games**, or copy all saves to a folder
 of your choice.
 
 > [!IMPORTANT]
-> Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Export anything
-> you care about first.
+> Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Use **Export All**
+> in **Saved Games** first.
 
 **Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
 fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
@@ -78,19 +93,20 @@ small as on a PC.
 
 ## Trying it out
 
-This is for testers and developers. Expect problems, and export saves you care about.
+This is a beta. Expect problems, and export saves you care about.
 
 **You need**
 
-- An ARM64 device with Android 10 or newer, with room for a second copy of the game's data
+- An ARM64 device with Android 10 or newer and a processor from about 2018 or later, with room for a second copy
+  of the game's data
 - The DRM-free GOG version of Battle Brothers, installed on a PC or copied from one
 
 **1. Install the launcher**
 
 Download the APK from the [latest release](https://github.com/dariusaTUFFjr/openbros/releases/latest) and
 install it. For newer test builds, signed-in GitHub users can download `openbros-arm64-debug-apk` from a
-successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can build the
-project in `android/`.
+successful [CI run](https://github.com/dariusaTUFFjr/openbros/actions/workflows/ci.yml), or you can
+[build it yourself](#building-the-app).
 
 **2. Import and play**
 
@@ -101,15 +117,25 @@ project in `android/`.
 4. When the menu appears, tap **Play**.
 
 After a game update, sync the folder again in **Game Files**. If OpenBros says that the code was made with an
-older version, tap **Prepare Here**.
+older version, tap **Prepare Here**: some mods can crash the older code. Only the parts that changed are translated again.
 
-The first release and the apps from CI runs are test builds called **OpenBros Test**. A later signed version
+The beta and the apps from CI runs are called **OpenBros Beta** on your device. A later signed version
 will install as a separate app with its own data, so export your saves before you switch.
 
 ### Preparing on a PC instead
 
 This makes the same files. It helps if your device has little memory, or if you set up several devices. You need
-Windows with WSL2 (Ubuntu, with LLVM/LLD 18, Clang 18, CMake and Mesa GLES).
+Windows with WSL2 (Ubuntu 24.04). Install the tools there once:
+
+```powershell
+wsl -u root -e bash -c "apt update && apt install -y build-essential cmake python3 llvm-18-dev liblld-18-dev clang-18 lld-18 zlib1g-dev libzstd-dev libxml2-dev libedit-dev libffi-dev libncurses-dev libcurl4-openssl-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri"
+```
+
+Get the code:
+
+```powershell
+git clone https://github.com/dariusaTUFFjr/openbros.git
+```
 
 From the repository folder, build the translator. The script expects WSL to run as root and builds in
 `/root/openbros/build-recomp`:
@@ -124,6 +150,8 @@ Then translate your copy of the game:
 .\tools\prepare_for_phone.ps1 -GameDir "C:\GOG Games\Battle Brothers" -RunWslCrossCompile
 ```
 
+`tools\prepare_for_phone.bat "C:\GOG Games\Battle Brothers"` does the same.
+
 This creates `openbros-prepared.zip` in the game folder. Don't leave out `-RunWslCrossCompile`, or the zip will
 contain no translated code. If the zip is in the folder that you choose in the launcher, it is imported and
 nothing is prepared on the device. Otherwise, tap **Import Zip** and choose it.
@@ -132,9 +160,22 @@ nothing is prepared on the device. Otherwise, tap **Import Zip** and choose it.
 > Only import a prepared zip that **you** made. It contains native code that runs inside the app, and
 > its checksums detect damage, not tampering. A zip made from the game is also not yours to share.
 
+### Building the app
+
+You need JDK 17, Gradle 8.10.2, the Android SDK (platform 35) and its NDK. The translator that goes into the app is built first, on
+Linux or in WSL; this takes a while, because it builds LLVM:
+
+```bash
+export ANDROID_NDK=/path/to/the/ndk
+bash tools/build_android_llvm.sh ~/openbros-llvm-android
+bash tools/build_android_translator.sh ~/openbros-llvm-android
+```
+
+Then run `gradle :app:assembleDebug` in `android/`. The [CI workflow](.github/workflows/ci.yml) has every step.
+
 ## Project status
 
-Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3 and the Legends mod.
+Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3, and the Legends and Reforged mods.
 
 | Area | State |
 | --- | --- |
@@ -147,12 +188,16 @@ Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3 and 
 | Saving and loading | Work on the test phone |
 | Touch controls | Work on the test phone |
 | Gamepad | Works in menus, on the map and in battle, but only tested with a simulated gamepad |
-| Mouse and keyboard in the game | Written, untested |
+| Keyboard in the game | Works, tested with a simulated keyboard |
+| On-screen keyboard | Works on the test phone |
+| Mouse in the game | Written, untested |
+| OpenBreditor | Works on the test phone with the plain game, Legends and Reforged |
 | Sound effects and music | Played on the test phone, but not yet checked by ear |
 | Automatic save backups | Made on the test phone; restoring one in the launcher is untested |
 | Leaving the app and coming back | Works on the test phone |
 | Legends mod | Works, version 20.0.10 |
-| Reforged and other large mods | Untested |
+| Reforged mod | Works: campaigns, battles, saves and the editor. The world map runs at 36 to 60 frames per second |
+| Other large mods | Untested |
 | Tablets | Untested |
 
 ## How it works
