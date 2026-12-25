@@ -14,17 +14,17 @@ to ARM64 once, on the phone itself or on your PC, then started from a launcher b
 
 Taken on a phone, with the Legends mod.
 
-![The OpenBros launcher with its main menu](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/launcher.jpg)
+![The OpenBros launcher with its main menu](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/launcher.jpg)
 
 | World map | Battle | Marketplace |
 | --- | --- | --- |
-| ![The company travelling on the world map](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/world-map.jpg) | ![A battle against direwolves on the hex grid](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/battle.jpg) | ![Buying and selling in a town's marketplace](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/marketplace.jpg) |
+| ![The company travelling on the world map](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/world-map.jpg) | ![A battle against direwolves on the hex grid](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/battle.jpg) | ![Buying and selling in a town's marketplace](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/marketplace.jpg) |
 
 OpenBreditor, the editor for your brothers and your stash:
 
 | Gear and stash | Perks | Attributes |
 | --- | --- | --- |
-| ![A brother in the middle of his gear, with his attributes and the stash](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-gear.jpg) | ![The perks of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-perks.jpg) | ![The attributes and talents of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.2.0-beta/editor-attributes.jpg) |
+| ![A brother in the middle of his gear, with his attributes and the stash](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/editor-gear.jpg) | ![The perks of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/editor-perks.jpg) | ![The attributes and talents of a brother](https://github.com/dariusaTUFFjr/openbros/releases/download/v0.20/editor-attributes.jpg) |
 
 ## The game
 
