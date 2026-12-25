@@ -830,14 +830,49 @@ class CoherentWebViewBridge(
         pause = Math.min(1000, Math.max(150, 40 * (performance.now() - started)));
     }
 
-    // The bar with the order of turns is larger and lower than on a PC, so the page's edge cut off tall creatures.
+    // What one sees of a portrait, from its first to its last row, 0..1. undefined: still loading, null: not usable
+    var bodies = new Map();
+    function bodyOf(url) {
+        if (bodies.has(url)) return bodies.get(url);
+        if (bodies.size > 200) bodies.clear(); // a fighter has a new picture after every wound
+        bodies.set(url, undefined);
+        var img = new Image();
+        img.onload = function () {
+            var body = null;
+            try {
+                var w = img.width, h = img.height, c = document.createElement('canvas'), top = -1, end = 0;
+                c.width = w; c.height = h;
+                var g = c.getContext('2d', { willReadFrequently: true });
+                g.drawImage(img, 0, 0);
+                var d = g.getImageData(0, 0, w, h).data;
+                for (var y = 0; y < h; ++y) {
+                    var seen = 0;
+                    for (var x = 0; x < w; ++x) if (d[4 * (y * w + x) + 3] > 128) ++seen;
+                    if (seen < 3) continue;
+                    if (top < 0) top = y;
+                    end = y + 1;
+                }
+                if (end) body = { top: top / h, end: end / h };
+            } catch (e) { body = null; }
+            bodies.set(url, body);
+            plan(30);
+        };
+        img.onerror = function () { bodies.set(url, null); };
+        img.src = url.replace(/^coui:\/\//i, location.origin + '/');
+        return undefined;
+    }
+
+    // In the order of turns the game puts the middle of every portrait at one height. Creatures of mods have pictures
+    // of many sizes, so they stood higher and lower, and the screen's edge cut off tall ones. Here all stand on one line.
     function portraits() {
+        var line = 102, highest = -26, edge = 113; // in a place for a portrait, which is 130 high
         [].map.call(document.querySelectorAll('.turnsequencebar-module .image-layer>.entity-image'), function (img) {
-            var layer = img.parentNode, b = img.getBoundingClientRect(), k = layer.getBoundingClientRect().height / layer.offsetHeight;
+            var layer = img.parentNode, high = img.offsetHeight, body = high && img.src ? bodyOf(img.src) : null;
+            if (!body || img.offsetParent !== layer) return null;
+            var by = line - (img.offsetTop + body.end * high), head = img.offsetTop + body.top * high + by;
+            if (head < highest) by += Math.min(highest - head, edge - line); // else it covers the skills above the bar
             var was = parseFloat((layer.style.translate || '').split(' ')[1]) || 0;
-            if (!b.height || !(k > 0)) return null;
-            var by = Math.min(0, (innerHeight - b.bottom) / k + was);
-            return Math.abs(by - was) < 0.5 || by < -0.3 * b.height / k ? null : [layer, by];
+            return Math.abs(by - was) < 0.5 || Math.abs(by) > 70 ? null : [layer, by];
         }).forEach(function (j) {
             if (j) j[0].style.setProperty('translate', '0 ' + j[1].toFixed(1) + 'px');
         });
