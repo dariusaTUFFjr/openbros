@@ -621,6 +621,16 @@ class CoherentWebViewBridge(
             }
             return clips.get(e);
         }
+        // The same at the right, where a name in a mod's wide font runs out of the card that shows it.
+        var sides = new Map();
+        function side(e) {
+            if (e === w || e.matches('.aciSb_cnt,.jspContainer,.scroll-container,.jspPane')) return Infinity;
+            if (!sides.has(e)) {
+                var cuts = getComputedStyle(e).overflowX === 'hidden';
+                sides.set(e, Math.min(side(e.parentElement), cuts ? e.getBoundingClientRect().right : Infinity));
+            }
+            return sides.get(e);
+        }
         while ((n = walker.nextNode()) && count < 1500) {
             if (!/\S/.test(n.nodeValue)) continue;
             var e = n.parentElement;
@@ -643,6 +653,11 @@ class CoherentWebViewBridge(
                     jobs.push([block, 'font-size', Math.max(0.7, block.clientWidth / block.scrollWidth) * parseFloat(s.fontSize) + 'px']);
                     continue;
                 }
+                var room = block.getBoundingClientRect().width;
+                if (room && t.width > room + 1 && t.right > side(block) - 1 && !block.closest('input,textarea')) {
+                    jobs.push([block, 'font-size', Math.max(0.65, 0.98 * room / t.width) * parseFloat(s.fontSize) + 'px']);
+                    continue;
+                }
                 // A line that is only a little too long for its list, which gets a second scroll bar from it.
                 var list = s.whiteSpace === 'nowrap' && block.closest('.aciSb_cnt');
                 var past = list ? t.right + 2 - list.getBoundingClientRect().right : 0;
@@ -653,6 +668,8 @@ class CoherentWebViewBridge(
                 if (left < 1.7 * r && left > -r) jobs.push([block, 'padding-left', parseFloat(getComputedStyle(block).paddingLeft) + edge - left + 'px']);
             }
         }
+        // Of two lines in one box the longer one decides: `change` takes only the first size for it.
+        jobs.sort(function (a, b) { return (a[1] === 'font-size' ? parseFloat(a[2]) : 1e4) - (b[1] === 'font-size' ? parseFloat(b[2]) : 1e4); });
         jobs.forEach(function (j) {
             change(w, j[0], j[1], j[2]);
             if (j[1] !== 'font-size') change(w, j[0], 'box-sizing', 'border-box');
@@ -730,6 +747,7 @@ class CoherentWebViewBridge(
 (function () {
     // Puts the text of every button into the middle of what one sees of its picture. The game placed its texts for its
     // own font, picture and page engine; mods bring other fonts and pictures. So both are measured, not known.
+    var TEXTS = '.ui-control[class*="button"]>.label,[class*="progressbar-container"]>[class*="progressbar-label"]';
     var arts = new Map(), done = new WeakMap(), fonts = 0, timer = 0, pause = 150, pen = null;
 
     // Which part of a picture's height is solid, 0..1. Shadows and glow around a button do not count.
@@ -794,7 +812,7 @@ class CoherentWebViewBridge(
 
     function pass() {
         timer = 0;
-        var started = performance.now(), all = document.querySelectorAll('.ui-control[class*="button"]>.label'), jobs = [];
+        var started = performance.now(), all = document.querySelectorAll(TEXTS), jobs = [];
         for (var i = 0; i < all.length; ++i) {
             var label = all[i], button = label.parentNode, high = button.offsetHeight;
             if (!high || !/\S/.test(label.textContent)) continue;
@@ -808,7 +826,21 @@ class CoherentWebViewBridge(
             if (j[2]) j[0].style.setProperty('translate', '0 ' + j[2].toFixed(1) + 'px');
             else j[0].style.removeProperty('translate');
         });
+        portraits();
         pause = Math.min(1000, Math.max(150, 40 * (performance.now() - started)));
+    }
+
+    // The bar with the order of turns is larger and lower than on a PC, so the page's edge cut off tall creatures.
+    function portraits() {
+        [].map.call(document.querySelectorAll('.turnsequencebar-module .image-layer>.entity-image'), function (img) {
+            var layer = img.parentNode, b = img.getBoundingClientRect(), k = layer.getBoundingClientRect().height / layer.offsetHeight;
+            var was = parseFloat((layer.style.translate || '').split(' ')[1]) || 0;
+            if (!b.height || !(k > 0)) return null;
+            var by = Math.min(0, (innerHeight - b.bottom) / k + was);
+            return Math.abs(by - was) < 0.5 || by < -0.3 * b.height / k ? null : [layer, by];
+        }).forEach(function (j) {
+            if (j) j[0].style.setProperty('translate', '0 ' + j[1].toFixed(1) + 'px');
+        });
     }
     function plan(ms) { if (!timer) timer = setTimeout(pass, ms); }
 
