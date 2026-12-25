@@ -222,7 +222,7 @@ class CoherentWebViewBridge(
         val at = head?.range?.last?.plus(1) ?: 0
         val inject = "<meta name=\"viewport\" content=\"${viewport()}\"/>" +
             "<style>$PAGE_CSS${ControllerPage.CSS}</style>" +
-            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script>" +
+            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script><script>$TEXT_CENTERER_JS</script>" +
             "<script>${ControllerPage.JS}</script>" + editorPage()
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
@@ -408,9 +408,7 @@ class CoherentWebViewBridge(
             "html .default-font-medium,html .title-font-medium,html .text-font-medium,html .description-font-medium{font-size:calc(1.6rem + .12rem*var(--obs-large))}" +
             "html .default-font-normal,html .title-font-normal,html .text-font-normal,html .description-font-normal{font-size:calc(1.8rem + .12rem*var(--obs-large))}"
 
-        // The second rule centres the text of the main menu's buttons: their picture sits lower than others.
         private const val PAGE_CSS = "img:not([src]),img[src=''],img.obs-no-picture{opacity:0!important}" +
-            ".ui-control.button-4>.label{margin-top:0.8rem!important}" +
             // The talent stars stick out above their bars.
             ".character-screen .l-stats-row-icon-column>img.talent{top:0.2rem!important;" +
             "transform:scale(0.85);transform-origin:left top}" +
@@ -716,6 +714,109 @@ class CoherentWebViewBridge(
         document.addEventListener(type, function () { plan(pause); }, true);
     });
     addEventListener('resize', function () { seen = new WeakMap(); plan(120); });
+})();
+"""
+
+        /** Keeps scaled parts of the page scaled, and centres the texts of all buttons. Runs in the page. */
+        private const val TEXT_CENTERER_JS = """
+(function () {
+    // The game's animations have a mode for phones that puts a `transform` of its own on what fades or moves. That
+    // took away the size that a scaled part of the page has, for as long as it lasted.
+    document.addEventListener('DOMContentLoaded', function () {
+        var v = window.jQuery && jQuery.Velocity;
+        if (v && v.defaults) v.defaults.mobileHA = false;
+    });
+})();
+(function () {
+    // Puts the text of every button into the middle of what one sees of its picture. The game placed its texts for its
+    // own font, picture and page engine; mods bring other fonts and pictures. So both are measured, not known.
+    var arts = new Map(), done = new WeakMap(), fonts = 0, timer = 0, pause = 150, pen = null;
+
+    // Which part of a picture's height is solid, 0..1. Shadows and glow around a button do not count.
+    function solidPart(img) {
+        var w = Math.min(64, img.width), h = img.height, c = document.createElement('canvas');
+        if (!w || !h || h > 400) return null;
+        c.width = w; c.height = h;
+        var g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(img, 0, 0, w, h);
+        var d = g.getImageData(0, 0, w, h).data, top = -1, end = -1;
+        for (var y = 0; y < h; ++y) {
+            var solid = 0;
+            for (var x = 0; x < w; ++x) if (d[4 * (y * w + x) + 3] > 200) ++solid;
+            if (solid < 0.6 * w) continue;
+            if (top < 0) top = y;
+            end = y + 1;
+        }
+        return end - top < 0.3 * h ? null : { top: top / h, end: end / h };
+    }
+    function artOf(url) { // undefined: still loading, null: not usable
+        if (arts.has(url)) return arts.get(url);
+        arts.set(url, undefined);
+        var img = new Image();
+        img.onload = function () {
+            var part = null;
+            try { part = solidPart(img); } catch (e) { part = null; }
+            arts.set(url, part);
+            plan(30);
+        };
+        img.onerror = function () { arts.set(url, null); };
+        img.src = url.replace(/^coui:\/\//i, location.origin + '/');
+        return undefined;
+    }
+
+    // The middle of the capitals in this one line of text, on the page.
+    function middleOf(range, s) {
+        var t = range.getBoundingClientRect();
+        pen = pen || document.createElement('canvas').getContext('2d');
+        pen.font = s.fontStyle + ' ' + s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily;
+        var m = pen.measureText('E'), high = m.fontBoundingBoxAscent + m.fontBoundingBoxDescent;
+        if (!high || !t.height) return NaN;
+        return t.top + t.height * (m.fontBoundingBoxAscent - m.actualBoundingBoxAscent / 2) / high;
+    }
+
+    // How far the text has to move, in the page's own units. 0 where it is not certain.
+    function shiftOf(button, label, now) {
+        var range = document.createRange(), s = getComputedStyle(label), b = getComputedStyle(button);
+        range.selectNodeContents(label);
+        if (range.getClientRects().length !== 1 || label.childElementCount) return 0;
+        var url = /^url\("([^"]+)"\)$/.exec(b.backgroundImage), box = button.getBoundingClientRect();
+        if (!url || !button.offsetHeight) return 0;
+        var art = artOf(url[1]);
+        if (art === undefined) return undefined;
+        if (!art) return 0;
+        var size = b.backgroundSize.split(' '), high = parseFloat(size[1] || ''), k = box.height / button.offsetHeight;
+        if (/%$/.test(size[1])) high *= button.offsetHeight / 100;
+        if (!(high > 0) || !/^0(%|px)$/.test(b.backgroundPositionY || '0%')) return 0;
+        var middle = middleOf(range, s), off = (box.top + (art.top + art.end) / 2 * high * k - middle) / k + now;
+        // A text far from the middle was meant to be there.
+        return !isFinite(off) || Math.abs(off) > 0.3 * high ? 0 : Math.abs(off) < 0.5 ? 0 : off;
+    }
+
+    function pass() {
+        timer = 0;
+        var started = performance.now(), all = document.querySelectorAll('.ui-control[class*="button"]>.label'), jobs = [];
+        for (var i = 0; i < all.length; ++i) {
+            var label = all[i], button = label.parentNode, high = button.offsetHeight;
+            if (!high || !/\S/.test(label.textContent)) continue;
+            var key = fonts + ':' + high + ':' + label.offsetHeight + ':' + label.offsetWidth + ':' + label.className, old = done.get(label);
+            if (old && old.key === key || button.matches('.is-active,:active')) continue; // a pressed text is lower for a moment
+            var by = shiftOf(button, label, old ? old.by : 0);
+            if (by !== undefined) jobs.push([label, key, by]);
+        }
+        jobs.forEach(function (j) {
+            done.set(j[0], { key: j[1], by: j[2] });
+            if (j[2]) j[0].style.setProperty('translate', '0 ' + j[2].toFixed(1) + 'px');
+            else j[0].style.removeProperty('translate');
+        });
+        pause = Math.min(1000, Math.max(150, 40 * (performance.now() - started)));
+    }
+    function plan(ms) { if (!timer) timer = setTimeout(pass, ms); }
+
+    new MutationObserver(function () { plan(pause); }).observe(document.documentElement,
+        { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+    document.addEventListener('transitionend', function () { plan(pause); }, true);
+    document.fonts.addEventListener('loadingdone', function () { ++fonts; plan(30); });
+    addEventListener('resize', function () { ++fonts; plan(pause); });
 })();
 """
 
