@@ -1011,6 +1011,64 @@ void test_native_png() {
     CHECK(arena.read<std::uint32_t>(out + 8U) == 4U);
     CHECK(pixels != 0U && arena.read<std::uint32_t>(pixels) == 0xFF090909U);
     CHECK(load(20U) == 0U && passed_on == 1);
+
+    // A second time the pixels come from the storage, and only if every one of them is right.
+    const auto dir = std::filesystem::temp_directory_path() / "openbros_m2_pictures";
+    std::filesystem::remove_all(dir);
+    PictureCache::Limits limits;
+    limits.smallest = 1U;
+    limits.keep_free = 0U;
+    limits.most = 200U;
+    const auto files = [&dir] {
+        std::vector<std::filesystem::path> all;
+        for (const auto& e : std::filesystem::directory_iterator(dir)) all.push_back(e.path());
+        return all;
+    };
+    const auto load_with_cache = [&] {
+        PictureCache cache(dir.string(), limits);
+        native_image::use_cache(&cache);
+        const GuestAddr p = load(static_cast<std::uint32_t>(file.size()));
+        native_image::use_cache(nullptr);
+        return p != 0U ? arena.read<std::uint32_t>(p + 12U) : 0U;
+    };
+    CHECK(load_with_cache() == 0xFF090909U && files().size() == 1U);
+    CHECK(load_with_cache() == 0xFF090909U && files().size() == 1U);
+    const auto change = [&](std::uint32_t pixel) {
+        std::fstream f(files().at(0), std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(24 + 12);
+        f.write(reinterpret_cast<const char*>(&pixel), 4);
+    };
+    change(0x12345678U);  // damaged: unpacked again, and kept again
+    CHECK(load_with_cache() == 0xFF090909U && files().size() == 1U);
+    std::filesystem::resize_file(files().at(0), 30U);
+    CHECK(load_with_cache() == 0xFF090909U && files().size() == 1U);
+    {
+        PictureCache cache(dir.string(), limits);
+        std::vector<std::uint8_t> a(60U, 1U), c(200U, 3U), got(60U);
+        cache.keep("a", a.data(), a.size());
+        cache.keep("too-large", c.data(), c.size());
+        CHECK(!cache.load("never", got.data(), got.size()));
+    }
+    {
+        PictureCache cache(dir.string(), limits);
+        std::vector<std::uint8_t> b(60U, 2U), got(60U), more(61U);
+        CHECK(cache.load("a", got.data(), got.size()) && got[59] == 1U);
+        CHECK(!cache.load("a", more.data(), more.size()));  // another size
+        cache.keep("b", b.data(), b.size());
+        cache.keep("c", b.data(), b.size());
+    }
+    std::uintmax_t bytes = 0U;
+    for (const auto& f : files()) bytes += std::filesystem::file_size(f);
+    CHECK(bytes <= limits.most && files().size() == 2U);  // the ones used last are still there
+    CHECK(std::filesystem::exists(dir / "c") && !std::filesystem::exists(dir / "too-large"));
+    limits.keep_free = ~std::uint64_t{0U} / 2U;  // no space left: nothing new
+    {
+        PictureCache cache(dir.string(), limits);
+        std::vector<std::uint8_t> d(8U, 4U);
+        cache.keep("d", d.data(), d.size());
+    }
+    CHECK(!std::filesystem::exists(dir / "d"));
+    std::filesystem::remove_all(dir);
 }
 
 // What the game does to a decoded picture, statement by statement.

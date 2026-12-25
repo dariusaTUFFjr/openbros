@@ -18,6 +18,7 @@
 
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/guest_heap.h"
+#include "obs/recomp/picture_cache.h"
 #include "obs/recomp/picture_pixels.h"
 #include "obs/recomp/runtime.h"
 
@@ -166,6 +167,7 @@ namespace detail {
 inline std::atomic<GuestFn> g_original{nullptr};
 inline std::atomic<GuestHeap*> g_heap{nullptr};
 inline std::atomic<GuestFn> g_load_picture{nullptr};
+inline std::atomic<PictureCache*> g_cache{nullptr};
 inline thread_local GuestAddr t_picture = 0U;  // the picture object that this thread loads
 
 inline constexpr GuestAddr kLoadPicture = 0x00532340U;    // 1.5.1.8 and 1.5.2.3
@@ -204,19 +206,31 @@ inline void load_from_memory(CpuState* s) {
         (wanted == 0U || wanted == 4U || wanted == png.channels)) {
         const std::uint32_t channels = wanted != 0U ? wanted : png.channels;
         GuestHeap& heap = *g_heap.load(std::memory_order_acquire);
-        const GuestAddr pixels = heap.alloc(std::size_t{png.width} * png.height * channels, false);
-        if (pixels != 0U && decode(png, reinterpret_cast<std::uint8_t*>(base + pixels), channels)) {
+        const std::size_t size = std::size_t{png.width} * png.height * channels;
+        const GuestAddr pixels = heap.alloc(size, false);
+        std::uint8_t* const out = reinterpret_cast<std::uint8_t*>(base + pixels);
+        std::uint32_t flags = 0U;
+        const bool prepare = t_picture != 0U && word(0U) == kPictureDecoded && channels == 4U;
+        if (prepare) std::memcpy(&flags, base + t_picture + kPictureFlags, 4U);
+        constexpr std::uint32_t kPrepared = kPremultiply | kFillClear | kFlip;
+        PictureCache* const cache = g_cache.load(std::memory_order_acquire);
+        std::string name;
+        if (pixels != 0U && cache != nullptr && cache->wants(size)) {
+            name = PictureCache::name_of(reinterpret_cast<const std::uint8_t*>(base + word(1U)), word(2U),
+                                         (flags & kPrepared) | channels << 8U);
+        }
+        const bool kept = !name.empty() && cache->load(name, out, size);
+        if (kept || (pixels != 0U && decode(png, out, channels))) {
             const std::uint32_t results[3] = {png.width, png.height, channels};
             for (std::uint32_t i = 0U; i < 3U; ++i) {
                 if (word(3U + i) != 0U) std::memcpy(base + word(3U + i), &results[i], 4U);
             }
-            if (t_picture != 0U && word(0U) == kPictureDecoded && channels == 4U) {
-                std::uint32_t flags = 0U;
-                std::memcpy(&flags, base + t_picture + kPictureFlags, 4U);
-                prepare_pixels(reinterpret_cast<std::uint32_t*>(base + pixels), png.width, png.height, flags);
-                flags &= ~(kPremultiply | kFillClear | kFlip);
+            if (prepare) {
+                if (!kept) prepare_pixels(reinterpret_cast<std::uint32_t*>(base + pixels), png.width, png.height, flags);
+                flags &= ~kPrepared;
                 std::memcpy(base + t_picture + kPictureFlags, &flags, 4U);
             }
+            if (!kept && !name.empty()) cache->keep(name, out, size);
             std::atomic_thread_fence(std::memory_order_acq_rel);
             s->gpr[0] = pixels;
             s->eip = word(0U);
@@ -229,6 +243,9 @@ inline void load_from_memory(CpuState* s) {
 }
 
 }  // namespace detail
+
+// Where unpacked pictures are kept from now on. Null for nowhere, which must be so before `cache` is destroyed.
+inline void use_cache(PictureCache* cache) { detail::g_cache.store(cache, std::memory_order_release); }
 
 // Call after the translated code is loaded. Does nothing if the function is not at its known place.
 inline bool install(Runtime& rt, GuestArena& arena, GuestHeap& heap) {

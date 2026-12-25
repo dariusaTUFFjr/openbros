@@ -775,6 +775,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 installDir,
                 userDocsDir,
                 recompCacheDir,
+                java.io.File(cacheDir, "pictures").path,
                 ironmanBackup
             )
         } else {

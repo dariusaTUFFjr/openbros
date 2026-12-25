@@ -83,6 +83,7 @@ object OpenBrosNative {
         installDir: String,
         userDocsDir: String,
         recompCacheDir: String,
+        pictureCacheDir: String,
         backupSaves: Boolean
     ): Int
 

@@ -840,7 +840,7 @@ class CoherentWebViewBridge(
         img.onload = function () {
             var body = null;
             try {
-                var w = img.width, h = img.height, c = document.createElement('canvas'), top = -1, end = 0;
+                var w = img.width, h = img.height, c = document.createElement('canvas'), top = -1, end = 0, most = 0, rows = [];
                 c.width = w; c.height = h;
                 var g = c.getContext('2d', { willReadFrequently: true });
                 g.drawImage(img, 0, 0);
@@ -848,10 +848,12 @@ class CoherentWebViewBridge(
                 for (var y = 0; y < h; ++y) {
                     var seen = 0;
                     for (var x = 0; x < w; ++x) if (d[4 * (y * w + x) + 3] > 128) ++seen;
-                    if (seen < 3) continue;
-                    if (top < 0) top = y;
-                    end = y + 1;
+                    rows.push(seen);
+                    most = Math.max(most, seen);
+                    if (top < 0 && seen > 2) top = y;
                 }
+                // The feet end where the body does: the shaft of an axe or hammer often reaches lower.
+                for (end = h; end > 0 && rows[end - 1] < Math.max(3, 0.3 * most);) --end;
                 if (end) body = { top: top / h, end: end / h };
             } catch (e) { body = null; }
             bodies.set(url, body);

@@ -69,6 +69,7 @@ struct GuestSessionConfig {
     std::string install_dir;       // Path containing `win32/BattleBrothers.exe` and `data/`
     std::string user_docs_dir;     // Writable Battle Brothers Documents/saves/log directory
     std::string recomp_cache_dir;  // Directory holding translated `batch_*.so` modules
+    std::string picture_cache_dir;  // For the unpacked pixels of large pictures. Empty: none are kept
     bool auto_fire_registration_finished = false;
     bool backup_saves = true;      // Keep `.bak1`..`.bak3` of a `.sav` the game overwrites
 };
@@ -97,6 +98,7 @@ public:
     // Guest worker threads run translated code on arena memory: end them before anything is freed.
     ~GuestSession() {
         if (win32_) win32_->stop_and_join();
+        native_image::use_cache(nullptr);
     }
 
     GuestSession(const GuestSession&) = delete;
@@ -338,6 +340,10 @@ public:
                 return false;
             }
             (void)native_image::install(*rt_, arena_, *heap_);
+            if (!cfg.picture_cache_dir.empty()) {
+                pictures_ = std::make_unique<PictureCache>(cfg.picture_cache_dir);
+                native_image::use_cache(pictures_.get());
+            }
             if (known_game()) {
                 (void)native_archive::install(*rt_, arena_);
                 (void)native_sprite_sort::install(*rt_, arena_);
@@ -583,6 +589,7 @@ private:
 
     std::shared_ptr<obs::platform::SaveWrites> saves_ = std::make_shared<obs::platform::SaveWrites>();
     std::uint32_t oldest_translator_ = kCurrentTranslator;
+    std::unique_ptr<PictureCache> pictures_;
     shim::TileInfo tile_info_;
 
     // 0x51ebd5, just before that check, is the only call of 0x579540.

@@ -469,7 +469,7 @@ JNIEXPORT jint JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     JNIEnv* env, jclass cls, jobject surface, jint width, jint height,
     jint fps_cap, jstring j_install_dir, jstring j_user_docs_dir, jstring j_recomp_cache_dir,
-    jboolean backup_saves) {
+    jstring j_picture_cache_dir, jboolean backup_saves) {
     cache_jni_refs(env, cls);
     auto& st = state();
     std::lock_guard<std::mutex> lifecycle(st.lifecycle_mu);
@@ -482,6 +482,7 @@ Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     scfg.install_dir = jstr_to_utf8(env, j_install_dir);
     scfg.user_docs_dir = jstr_to_utf8(env, j_user_docs_dir);
     scfg.recomp_cache_dir = jstr_to_utf8(env, j_recomp_cache_dir);
+    scfg.picture_cache_dir = jstr_to_utf8(env, j_picture_cache_dir);
     scfg.backup_saves = backup_saves == JNI_TRUE;
     {
         std::lock_guard<std::mutex> lock(st.mu);
