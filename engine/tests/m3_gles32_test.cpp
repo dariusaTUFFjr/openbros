@@ -512,6 +512,45 @@ void test_end_to_end_guest_gles32_render() {
         glDrawArrays(GL_TRIANGLES, 0, 3);
         CHECK(glGetError() == GL_NO_ERROR);
 
+        // Zoomed out, a large picture gets two smaller copies, once; a new picture has none again.
+        {
+            const auto filter = [] {
+                GLint f = 0;
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &f);
+                return f;
+            };
+            const std::vector<std::uint32_t> picture(256U * 256U, 0xFF204060U);
+            GLuint ids[2] = {};
+            glGenTextures(2, ids);
+            for (const GLuint id : ids) {
+                gl.bind_texture(GL_TEXTURE_2D, id);
+                const int size = id == ids[0] ? 256 : 64;
+                gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture.data());
+                gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            }
+            gl.bind_texture(GL_TEXTURE_2D, ids[0]);
+            CHECK(filter() == GL_LINEAR);
+            gl.set_far_view(true);
+            gl.bind_texture(GL_TEXTURE_2D, ids[1]);
+            CHECK(filter() == GL_LINEAR);
+            gl.bind_texture(GL_TEXTURE_2D, ids[0]);
+            CHECK(filter() == GL_LINEAR_MIPMAP_NEAREST);
+            GLint width = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 2, GL_TEXTURE_WIDTH, &width);
+            CHECK(width == 64);
+            gl.set_far_view(false);
+            gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture.data());
+            gl.bind_texture(GL_TEXTURE_2D, ids[0]);
+            CHECK(filter() == GL_LINEAR);
+            gl.set_far_view(true);
+            gl.bind_texture(GL_TEXTURE_2D, ids[0]);
+            CHECK(filter() == GL_LINEAR_MIPMAP_NEAREST);
+            gl.set_far_view(false);
+            glDeleteTextures(2, ids);
+            for (const GLuint id : ids) gl.erase_texture_meta(id);
+            CHECK(glGetError() == GL_NO_ERROR);
+        }
+
         // The app leaves the screen and comes back: the context and its objects survive.
         CHECK(gl.set_native_window(nullptr));
         CHECK(glIsBuffer(vbo) == GL_TRUE);

@@ -31,6 +31,8 @@ struct TexMeta {
     std::int32_t width = 0;
     std::int32_t height = 0;
     std::uint32_t internal_format = 0x1908U;  // GL_RGBA
+    bool picture = false;  // large, and drawn from memory rather than by the GPU
+    bool shrunk = false;   // has the smaller copies of `set_far_view`
 };
 
 struct AttribSnapshot {
@@ -371,8 +373,16 @@ public:
 #if defined(OBS_HAS_GLES32)
         if (!ready_) return;
         glBindTexture(target, tex);
+        if (far_view_budget_ > 0 && target == GL_TEXTURE_2D) shrink_bound_texture();
 #endif
     }
+
+    // Call once a frame. While the map is drawn much smaller than its pictures are, every pixel of the screen reads
+    // a place of a sprite sheet that is far from the last one, and a phone's GPU spends the frame on fetching them:
+    // 15 fps with all of the world map in view. The pictures that are drawn then get copies of 1/2 and 1/4 of
+    // their size, a few pictures a frame. At its own size a picture looks as before. No smaller copies: the sprites
+    // of a sheet lie next to each other and would run into each other.
+    void set_far_view(bool on) noexcept { far_view_budget_ = on ? 4 : 0; }
 
     void active_texture(std::uint32_t unit) {
         if (unit >= 0x84C0U && (unit - 0x84C0U) < bound_tex_2d_.size()) {
@@ -395,6 +405,7 @@ public:
         }
 #if defined(OBS_HAS_GLES32)
         if (!ready_) return;
+        if (target == GL_TEXTURE_2D && level == 0) forget_small_copies();
         std::vector<std::uint8_t> scratch;
         GLint gl_int = internal_fmt;
         GLenum gl_fmt = format;
@@ -455,6 +466,9 @@ public:
         if (const GLenum err = glGetError(); err != GL_NO_ERROR) {
             std::fprintf(stderr, "[gl] glTexImage2D err=0x%x target=0x%x int=0x%x %dx%d fmt=0x%x type=0x%x\n",
                          err, target, gl_int, width, height, gl_fmt, gl_type);
+        } else if (target == GL_TEXTURE_2D && level == 0 && pixels != nullptr && gl_int == GL_RGBA8 &&
+                   width >= 256 && height >= 256) {
+            if (TexMeta* const meta = bound_meta()) meta->picture = true;
         }
 #else
         (void)format; (void)type; (void)pixels;
@@ -489,6 +503,7 @@ public:
             gl_fmt = GL_RED;
         }
         glTexSubImage2D(target, level, xoff, yoff, width, height, gl_fmt, gl_type, upload_ptr);
+        if (target == GL_TEXTURE_2D && level == 0) forget_small_copies();
 #else
         (void)target; (void)level; (void)xoff; (void)yoff; (void)width; (void)height;
         (void)format; (void)type; (void)pixels;
@@ -508,6 +523,40 @@ public:
         (void)target;
 #endif
     }
+
+#if defined(OBS_HAS_GLES32)
+    TexMeta* bound_meta() {
+        if (active_tex_unit_ >= bound_tex_2d_.size()) return nullptr;
+        const auto it = tex_meta_.find(bound_tex_2d_[active_tex_unit_]);
+        return it == tex_meta_.end() ? nullptr : &it->second;
+    }
+
+    void shrink_bound_texture() {
+        TexMeta* const meta = bound_meta();
+        if (meta == nullptr || !meta->picture || meta->shrunk) return;
+        GLint filter = 0;
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
+        if (filter != GL_LINEAR) {  // the game makes copies of its own, or wants hard edges
+            meta->picture = false;
+            return;
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+        meta->shrunk = true;
+        --far_view_budget_;
+    }
+
+    // The bound texture has another picture now: its copies are of the old one.
+    void forget_small_copies() {
+        GLint levels = 0;
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &levels);
+        if (levels != 2) return;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+        if (TexMeta* const meta = bound_meta()) meta->shrunk = false;
+    }
+#endif
 
     bool get_tex_level_param_iv(std::uint32_t target, std::int32_t level, std::uint32_t pname,
                                 std::int32_t* out) const {
@@ -646,6 +695,7 @@ private:
     std::uint32_t bound_read_fbo_ = 0U;
     std::uint32_t active_tex_unit_ = 0U;
     std::array<std::uint32_t, 32> bound_tex_2d_{};
+    int far_view_budget_ = 0;
     std::chrono::steady_clock::time_point frame_done_{};
     std::array<std::int32_t, 4> guest_viewport_ = {0, 0, 1920, 1080};
     std::array<std::int32_t, 4> guest_scissor_ = {0, 0, 1920, 1080};

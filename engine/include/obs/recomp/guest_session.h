@@ -330,7 +330,7 @@ public:
                 (void)native_sprite_sort::install(*rt_, arena_);
                 hide_cursor_before_drawing();
                 nap_while_loading();
-                mark_no_tile_while_dragging(input_hub);
+                mark_no_tile_while_dragging(input_hub, gles);
             } else {
                 notice(Notice::unknown_game, {});
             }
@@ -584,6 +584,13 @@ private:
         return 0U;
     }
 
+    // How many units of the map a pixel of the screen shows: more when it is zoomed out.
+    static float map_scale(GuestArena& a) {
+        const GuestAddr scene = shown_scene(a);
+        const GuestAddr camera = scene != 0U ? a.read<std::uint32_t>(scene + 0x14U) : 0U;
+        return camera != 0U && a.is_committed(camera, 0x50U) ? std::bit_cast<float>(a.read<std::uint32_t>(camera + 0x4CU)) : 1.0f;
+    }
+
     // Moves the camera with the fingers. Its fields as 0x52b6a0 and 0x52bc10 use them: the place (+0x08), the one
     // it is on its way to (+0x10), the size of the map (+0x4C), the one it grows to (+0x50) and the limits of it.
     static void move_touch_camera(CpuState& s, Runtime& rt, shim::InputHub& input) {
@@ -701,17 +708,19 @@ private:
 
     // 0x5182c0 marks the tile under the pointer, unless the pointer is on a menu (`set_pointer_over_menu`). It is
     // told so while a finger moves the map. Only this function: scripts read the same note and would not move it.
-    void mark_no_tile_while_dragging(shim::InputHub& input_hub) {
+    void mark_no_tile_while_dragging(shim::InputHub& input_hub, obs::graphics::Gles32Backend& gles) {
         constexpr GuestAddr kMarkTile = 0x005182C0U;  // GOG 1.5.1.8 and 1.5.2.3
         static constexpr std::uint8_t kCheck[11] = {0xA1, 0x40, 0x6A, 0x66, 0x00, 0x8B, 0x40, 0x0C, 0x8A, 0x40, 0x38};
         static std::atomic<GuestFn> original{nullptr};
         static std::atomic<GuestArena*> arena{nullptr};
         static std::atomic<shim::InputHub*> hub{nullptr};
         static std::atomic<GuestSession*> session{nullptr};
+        static std::atomic<obs::graphics::Gles32Backend*> graphics{nullptr};
         static constexpr GuestFn kHook = [](CpuState* s) {
             GuestArena& a = *arena.load(std::memory_order_acquire);
             shim::InputHub& input = *hub.load(std::memory_order_acquire);
             Runtime& rt = *session.load(std::memory_order_acquire)->rt_;
+            graphics.load(std::memory_order_acquire)->set_far_view(map_scale(a) > 1.5f);
             move_touch_camera(*s, rt, input);
             if (s->unwind_esp != 0U) return;
             move_pad_cursor(*s, rt, input);
@@ -723,6 +732,7 @@ private:
         };
         arena.store(&arena_, std::memory_order_release);
         hub.store(&input_hub, std::memory_order_release);
+        graphics.store(&gles, std::memory_order_release);
         session.store(this, std::memory_order_release);
         const GuestFn translated = rt_->find(kMarkTile);
         if (translated == nullptr || translated == kHook) return;
