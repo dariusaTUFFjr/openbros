@@ -301,6 +301,7 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
             // What turns the sprites and the ground in view into vertices, for the main thread alone: hundreds of
             // thousands of small writes a frame when the world map is zoomed out.
             if (image.content_hash == kGame1523) {
+                work.info.replaceable.push_back(kScriptGet);
                 work.info.single_thread.insert(work.info.single_thread.end(),
                                                {{0x005297F0U, 0x0052A618U},    // sprites
                                                 {0x0052E0C0U, 0x0052E390U},    // the batch they go into

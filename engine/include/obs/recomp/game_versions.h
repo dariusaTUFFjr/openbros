@@ -17,4 +17,7 @@ inline constexpr std::uint64_t kGame1523 = 10080614720492504614ULL;  // GOG 1.5.
 // `zip_find_entry` in both versions: `native_archive.h` takes its place.
 inline constexpr std::uint32_t kFindArchiveEntry = 0x0042EBF0U;
 
+// `SQVM::Get` in 1.5.2.3: `native_script_get.h` takes its place.
+inline constexpr std::uint32_t kScriptGet = 0x0058F110U;
+
 }  // namespace obs::recomp

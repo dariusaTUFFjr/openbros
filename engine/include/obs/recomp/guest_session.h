@@ -44,6 +44,7 @@
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_map_walk.h"
+#include "obs/recomp/native_script_get.h"
 #include "obs/recomp/native_sprite_quad.h"
 #include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
@@ -349,6 +350,7 @@ public:
                 (void)native_sprite_sort::install(*rt_, arena_);
                 (void)native_sprite_quad::install(*rt_, arena_);
                 (void)native_map_walk::install(*rt_, arena_);
+                (void)native_script_get::install(*rt_, arena_);
                 hide_cursor_before_drawing();
                 nap_while_loading();
                 mark_no_tile_for_fingers(input_hub, gles);

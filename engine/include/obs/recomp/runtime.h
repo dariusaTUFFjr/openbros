@@ -39,7 +39,7 @@ inline constexpr std::uint32_t kTranslationAbi = 3U;
 
 // Raise it whenever the translator writes other code. Older modules still run: the player is asked to prepare the
 // game again. Modules from version 6 on carry it as `obs_translator_version`.
-inline constexpr std::uint32_t kCurrentTranslator = 9U;
+inline constexpr std::uint32_t kCurrentTranslator = 10U;
 
 // A call to a known address outside the module. Every module exports its rows as `obs_link_table`;
 // `Runtime::link` fills the cells once, so that these calls need no lookup.

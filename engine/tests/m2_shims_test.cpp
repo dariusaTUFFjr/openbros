@@ -29,6 +29,7 @@
 #include "obs/recomp/native_crt.h"
 #include "obs/recomp/native_archive.h"
 #include "obs/recomp/native_map_walk.h"
+#include "obs/recomp/native_script_get.h"
 #include "obs/recomp/native_sprite_quad.h"
 #include "obs/recomp/native_sprite_sort.h"
 #include "obs/recomp/native_image.h"
@@ -1272,6 +1273,185 @@ void test_map_walk() {
     walk::g_original.store(nullptr);
 }
 
+// Looking up a name must find what the game's own function finds, count the users of values as it does, and leave to it
+// whatever is no table.
+void test_script_get() {
+    using namespace obs::recomp;
+    namespace script = native_script_get::detail;
+    using script::Value;
+    static int originals, asked_parents, no_names, freed;
+    static std::uint32_t parents_say;
+    originals = asked_parents = no_names = freed = 0;
+    GuestArena arena;
+    std::string err;
+    CHECK(arena.init(&err));
+    GuestHeap heap(arena);
+    Runtime rt(arena);
+    CHECK(!native_script_get::install(rt, arena));  // the game is not there
+
+    const auto leave = [](CpuState* s, std::uint32_t arguments) {
+        s->eip = static_cast<Runtime*>(s->hooks->context)->arena().read<std::uint32_t>(s->gpr[4]);
+        s->gpr[4] += 4U + arguments;
+    };
+    static const auto g_leave = leave;
+    script::g_original.store([](CpuState*) { ++originals; });
+    script::g_ask_parents.store([](CpuState* s) {
+        ++asked_parents;
+        s->gpr[0] = parents_say;
+        g_leave(s, 12U);
+    });
+    script::g_no_such_name.store([](CpuState* s) {
+        ++no_names;
+        s->gpr[0] = 77U;
+        g_leave(s, 4U);
+    });
+    constexpr GuestAddr kFree = 0x00584BB0U;
+    const FnRow free_row = {kFree, 0U, [](CpuState* s) {
+                                ++freed;
+                                g_leave(s, 0U);
+                            }};
+    rt.add_table(&free_row, 1U);
+
+    const auto put = [&](GuestAddr at, std::uint32_t v) { CHECK(arena.write<std::uint32_t>(at, v)); };
+    const auto word = [&](GuestAddr at) { return arena.read<std::uint32_t>(at); };
+    const GuestAddr methods = heap.alloc(32U, true);
+    put(methods + 4U, kFree);
+    const auto object = [&](std::uint32_t type) {
+        const GuestAddr at = heap.alloc(0x40U, true);
+        put(at, methods);
+        put(at + 4U, 1U);
+        return Value{type, at};
+    };
+    const auto text = [&](std::uint32_t hash) {
+        const Value v = object(script::kString);
+        put(v.data + 0x18U, hash);
+        return v;
+    };
+    // Four places: with more names than that some share one.
+    const auto table = [&](GuestAddr parent) {
+        const Value v = object(script::kTable);
+        CHECK(arena.commit_range(script::kTableMethods, 32U, &err));
+        put(v.data, script::kTableMethods);
+        put(v.data + 0x18U, parent);
+        const GuestAddr places = heap.alloc(4U * 20U, true);
+        for (std::uint32_t i = 0; i < 4U; ++i) put(places + i * 20U + 8U, script::kNull);
+        put(v.data + 0x20U, places);
+        put(v.data + 0x24U, 4U);
+        return v.data;
+    };
+    const auto add = [&](GuestAddr to, Value name, std::uint32_t hash, Value value) {
+        GuestAddr at = word(to + 0x20U) + (hash & 3U) * 20U;
+        if (word(at + 8U) != script::kNull) {
+            const GuestAddr more = heap.alloc(20U, true);
+            put(more + 0x10U, word(at + 0x10U));
+            put(at + 0x10U, more);
+            at = more;
+        }
+        arena.write(at, value);
+        arena.write(at + 8U, name);
+    };
+
+    const GuestAddr grandparent = table(0U), parent = table(grandparent), self_table = table(parent);
+    const GuestAddr every = table(0U), root = table(0U);
+    const Value own = text(5U), up = text(9U), top = text(13U), len = text(6U), global = text(21U), none = text(17U), handler = text(8U);
+    const Value weak = text(33U), counted = object(0x08000040U), target = object(0x08000040U), link = object(script::kWeakReference);
+    arena.write(link.data + 0x0CU, target);
+    add(self_table, own, 5U, {script::kInteger, 1U});
+    add(self_table, weak, 33U, link);
+    add(self_table, {script::kInteger, 0xFFFFFFFFU}, 0xFFFFFFFFU, {script::kInteger, 6U});
+    add(self_table, {script::kBool, 1U}, 1U, {script::kInteger, 7U});
+    add(self_table, {0x08000040U, 0x9000U}, 0x9000U >> 3U, {script::kInteger, 8U});
+    add(parent, own, 5U, {script::kInteger, 2U});
+    add(parent, up, 9U, counted);
+    add(grandparent, top, 13U, {script::kInteger, 3U});
+    add(every, len, 6U, {script::kInteger, 4U});
+    add(root, global, 21U, {script::kInteger, 5U});
+
+    const GuestAddr vm = heap.alloc(0x100U, true), shared = heap.alloc(0x100U, true), list = heap.alloc(16U, true);
+    const GuestAddr names = heap.alloc(0x80U, true);
+    put(vm + 0x8CU, shared);
+    put(vm + 0x34U, root);
+    put(shared, list);
+    put(shared + 0x54U, every);
+    put(list, names);
+    arena.write(names + 7U * 8U, handler);
+
+    const GuestAddr stack = heap.alloc(4096U, true) + 2048U, self = heap.alloc(8U), key = heap.alloc(8U), to = heap.alloc(8U);
+    CpuState cpu{};
+    cpu.arena_base = arena.base_address();
+    cpu.hooks = rt.hooks();
+    const auto get = [&](Value name, std::uint32_t self_index = 0U, std::uint32_t raw = 0U, Value object_type = {}, std::uint32_t back = 0x0058CACEU) {
+        arena.write(self, object_type.type != 0U ? object_type : Value{script::kTable, self_table});
+        arena.write(key, name);
+        const std::uint32_t words[6] = {back, self, key, to, raw, self_index};
+        for (std::uint32_t i = 0; i < 6U; ++i) put(stack + i * 4U, words[i]);
+        for (std::uint32_t i = 0; i < 8U; ++i) cpu.gpr[i] = 0x100U + i;
+        cpu.gpr[1] = vm;
+        cpu.gpr[4] = stack;
+        const int before = originals;
+        script::get(&cpu);
+        CHECK(cpu.gpr[3] == 0x103U && cpu.gpr[5] == 0x105U && cpu.gpr[6] == 0x106U && cpu.gpr[7] == 0x107U);
+        if (originals != before) return 2;
+        CHECK(cpu.gpr[4] == stack + 0x18U && cpu.eip == back);
+        return static_cast<int>(cpu.gpr[0] & 0xFFU);
+    };
+    const auto holds = [&](Value v) {
+        const Value got = arena.read<Value>(to);
+        return got.type == v.type && got.data == v.data;
+    };
+    arena.write(to, Value{script::kNull, 0U});
+    CHECK(get(own) == 1 && holds({script::kInteger, 1U}));  // not its parent's
+    CHECK(get(up) == 1 && holds(counted) && word(counted.data + 4U) == 2U);
+    CHECK(get(weak) == 1 && holds(target) && word(target.data + 4U) == 2U && word(counted.data + 4U) == 1U);
+    CHECK(get(top, 5U) == 1 && holds({script::kInteger, 3U}) && word(target.data + 4U) == 1U);
+    CHECK(get(len, 5U) == 1 && holds({script::kInteger, 4U}));
+    CHECK(get(global) == 1 && holds({script::kInteger, 5U}));
+    CHECK(get({script::kInteger, 0xFFFFFFFFU}) == 1 && holds({script::kInteger, 6U}));
+    CHECK(get({script::kBool, 1U}) == 1 && holds({script::kInteger, 7U}));
+    CHECK(get({0x08000040U, 0x9000U}) == 1 && holds({script::kInteger, 8U}));
+    CHECK(get({script::kInteger, 1U}, 5U) == 0);  // the same number and place as `true`, but another type
+    CHECK(no_names == 1 && freed == 0 && holds({script::kInteger, 8U}));
+    CHECK(get(global, 5U) == 0 && no_names == 2);
+    CHECK(get(none) == 0 && no_names == 3);
+    CHECK(get(none, 666U, 0U, {}, script::kInAskParents) == 0 && no_names == 3);  // nobody would read the text
+
+    // The value that lay there goes with its last user.
+    put(target.data + 4U, 1U);
+    arena.write(to, target);
+    CHECK(get(own) == 1 && freed == 1 && word(target.data + 4U) == 0U && holds({script::kInteger, 1U}));
+
+    // Left to the original.
+    CHECK(get(own, 0U, 1U) == 2);
+    CHECK(get(own, 0U, 0U, {0x0A008000U, self_table}) == 2);
+    CHECK(get({script::kFloat, 0x3F800000U}) == 2 && get({script::kNull, 0U}) == 2);
+    CHECK(asked_parents == 0);
+
+    // A handler: only asked when no table has the name, and what it says counts.
+    add(grandparent, handler, 8U, {0x08000100U, 0x9000U});
+    CHECK(get(top) == 1 && asked_parents == 0);
+    parents_say = 0U;
+    CHECK(get(none) == 1 && asked_parents == 1);
+    parents_say = 2U;
+    CHECK(get(none) == 0 && asked_parents == 2 && no_names == 3);
+    parents_say = 1U;
+    CHECK(get(none) == 0 && asked_parents == 3 && no_names == 4);
+    CHECK(get(len) == 1 && asked_parents == 4 && holds({script::kInteger, 4U}));
+    // A handler of the table that was asked itself is not for it.
+    CHECK(get(none, 0U, 0U, {script::kTable, grandparent}) == 0 && asked_parents == 4 && no_names == 5);
+
+    rt.request_stop();  // control goes elsewhere: no more is done
+    script::g_ask_parents.store([](CpuState* s) { s->eip = Runtime::kFaultEip; });
+    const int before = no_names;
+    arena.write(self, Value{script::kTable, self_table});
+    cpu.gpr[1] = vm;
+    cpu.gpr[4] = stack;
+    script::get(&cpu);
+    CHECK(cpu.eip == Runtime::kFaultEip && no_names == before);
+    script::g_original.store(nullptr);
+    script::g_ask_parents.store(nullptr);
+    script::g_no_such_name.store(nullptr);
+}
+
 void test_archive_search() {
     using namespace obs::recomp;
     GuestArena arena;
@@ -1389,6 +1569,7 @@ int main() {
     test_sprite_sort();
     test_sprite_quad();
     test_map_walk();
+    test_script_get();
     test_picture_pixels();
 #endif
     test_critical_section();
