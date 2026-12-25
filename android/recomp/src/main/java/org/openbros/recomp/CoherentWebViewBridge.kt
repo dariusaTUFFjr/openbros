@@ -839,21 +839,40 @@ class CoherentWebViewBridge(
                     toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
                     toPage('TooltipModule', 'mouseHoverTile', 0, ['X', 'Y']);
                     toPage('TacticalScreenOrientationOverlayModule', 'updatePosition', 1, ['x', 'y', 'yOffset']);
-                    ['mouseEnterTile', 'mouseHoverTile'].forEach(function(method) {
-                        var proto = window.TooltipModule && window.TooltipModule.prototype;
-                        var original = proto && proto[method];
-                        if (original) proto[method] = function() {
-                            tooltips = this;
-                            if (pointerOnWorld) original.apply(this, arguments);
-                        };
-                    });
+                    // The game names a tile once and then only says that the pointer is still there. So a tile that
+                    // was named before a finger rested on it, or whose tooltip a touch closed, is named again.
+                    var proto = window.TooltipModule && window.TooltipModule.prototype;
+                    var enter = proto && proto.mouseEnterTile, hover = proto && proto.mouseHoverTile;
+                    var leave = proto && proto.mouseLeaveTile;
+                    if (!enter || !hover || !leave) return;
+                    proto.mouseEnterTile = function() {
+                        tooltips = this;
+                        tile = arguments;
+                        named = pointerOnWorld;
+                        if (named) enter.apply(this, arguments);
+                    };
+                    proto.mouseHoverTile = function() {
+                        tooltips = this;
+                        if (!pointerOnWorld) return;
+                        if (!named && tile) {
+                            named = true;
+                            enter.apply(this, tile);
+                        }
+                        hover.apply(this, arguments);
+                    };
+                    proto.mouseLeaveTile = function() {
+                        tile = null;
+                        leave.apply(this, arguments);
+                    };
                 });
                 // The page opens a tile's tooltip some time after the pointer got there, and the game does
                 // not close it when a finger lifts. One that a finger was held for stays until the next touch.
-                var pointerOnWorld = true, tooltips = null;
+                var pointerOnWorld = true, tooltips = null, tile = null, named = false;
                 window.__obsWorldPointer = function(state) {
                     pointerOnWorld = state === 'ON';
-                    if (tooltips && !(state === 'LIFTED' && tooltips.mIsVisible)) tooltips.hideTileTooltip();
+                    if (!tooltips || (state === 'LIFTED' && tooltips.mIsVisible)) return;
+                    named = false;
+                    tooltips.hideTileTooltip();
                 };
 
                 // The game clears a picture with an empty address, for which Chromium draws a frame.
