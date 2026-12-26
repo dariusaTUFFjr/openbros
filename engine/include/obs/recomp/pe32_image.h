@@ -330,8 +330,8 @@ inline bool validate_unencrypted_pe32(const std::uint8_t* f, std::size_t n, cons
     if (img.find_section(".bind") != nullptr) {
         if (error != nullptr) {
             *error =
-                "SteamStub DRM detected (`.bind` section present). OpenBros requires an "
-                "unencrypted DRM-free GOG BattleBrothers.exe and will not bypass DRM.";
+                "this is the Steam copy: its program is locked with copy protection (SteamStub, `.bind` section). "
+                "OpenBros does not remove copy protection and needs the DRM-free GOG version.";
         }
         return false;
     }

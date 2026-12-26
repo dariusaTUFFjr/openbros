@@ -37,7 +37,12 @@ OpenBros is an attempt to bring that same PC version, with its DLCs, saves and m
 
 **You need to own the game.** OpenBros includes no game files. It is built around the
 [GOG version](https://www.gog.com/en/game/battle_brothers); v1.5.2.3 is the version used for
-testing. The Steam executable is DRM-protected and is refused.
+testing.
+
+**The Steam version does not work.** OpenBros is not a new engine that only reads the game's data files: it
+translates the game's own program, `BattleBrothers.exe`, into code for your device. Steam encrypts exactly that
+file with its copy protection. OpenBros does not remove copy protection, so the launcher tells you and stops. The
+GOG version is the same game without it.
 
 ## The launcher
 

@@ -108,6 +108,7 @@ import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
 import org.openbros.android.launcher.EditorFiles
+import org.openbros.android.launcher.GameProgram
 import org.openbros.android.launcher.ModCompat
 import org.openbros.android.launcher.ModIssue
 import org.openbros.android.launcher.ModPacks
@@ -1130,6 +1131,8 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
     if (binaries.size < PROGRAMS.size || data.none { it.second == "data_001.dat" }) {
         return "This is not the game folder. Choose the one that contains \"win32\" and \"data\"."
     }
+    val program = binaries.first { it.second == PROGRAMS[0] }.first
+    if (context.contentResolver.openInputStream(program.uri)?.use(GameProgram::isSteamLocked) == true) return GameProgram.STEAM_COPY
 
     val dataDir = File(destInstallDir, "data")
     val todo = (binaries.map { (doc, name) -> doc to File(destInstallDir, "win32/$name") } +

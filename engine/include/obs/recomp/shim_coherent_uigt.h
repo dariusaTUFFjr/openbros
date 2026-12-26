@@ -144,15 +144,21 @@ public:
     // Thread-safe entry point for Android WebView `window.OpenBrosNative.call(id, name, argsJson)`.
     // Queued calls are drained on the guest game thread during `UISystem::Advance()` (+0x18).
     void enqueue_js_call(int call_id, std::string name, std::string args_json) {
-        std::lock_guard<std::mutex> lock(call_queue_mu_);
-        pending_js_calls_.push_back({call_id, std::move(name), std::move(args_json)});
+        {
+            const std::lock_guard<std::mutex> lock(call_queue_mu_);
+            pending_js_calls_.push_back({call_id, std::move(name), std::move(args_json)});
+        }
+        page_asked_.notify_all();
     }
 
     // Any thread. The game answers during its next frame.
     std::shared_ptr<ResourceRequest> request_resource(std::string url) {
         auto request = std::make_shared<ResourceRequest>(std::move(url));
-        std::lock_guard<std::mutex> lock(call_queue_mu_);
-        pending_resources_.push_back(request);
+        {
+            const std::lock_guard<std::mutex> lock(call_queue_mu_);
+            pending_resources_.push_back(request);
+        }
+        page_asked_.notify_all();
         return request;
     }
 
@@ -225,6 +231,7 @@ public:
     // `registrationFinished` guest IEventHandler right after `ViewListener::OnReadyForBindings()`
     // so Battle Brothers transitions out of UI-registration wait into live gameplay/menu rendering.
     bool auto_fire_registration_finished = false;
+    std::chrono::milliseconds main_menu_patience{30'000};  // see `wait_for_main_menu`
 
     // Binds any of the 34 `CoherentUIGT.dll` IAT imports at `slot_va`.
     bool bind_iat(std::uint32_t slot_va, const std::string& name) {
@@ -644,27 +651,61 @@ private:
             }
             // Drain any pending JS -> C++ `engine.call` invocations safely on the game thread.
             if (on_advance) on_advance();
-            std::deque<PendingJsCall> batch;
-            std::deque<std::shared_ptr<ResourceRequest>> resources;
-            {
-                std::lock_guard<std::mutex> lock(call_queue_mu_);
-                batch.swap(pending_js_calls_);
-                resources.swap(pending_resources_);
-            }
-            for (const auto& call : batch) {
-                if (s.unwind_esp != 0U) break;
-                const std::string res = dispatch_js_call(s, call.name, call.args_json);
-                if (on_resolve_call) on_resolve_call(call.call_id, res);
-            }
-            for (const auto& request : resources) {
-                if (s.unwind_esp == 0U) serve_resource(s, *request);
-                request->finish(false, {});  // no-op if it was answered
-            }
+            main_menu_opening_ = false;
+            in_advance_ = true;
+            answer_page(s);
+            wait_for_main_menu(s);
+            in_advance_ = false;
             rt_.return_from_import(s, 0U);
         };
 
         ui_system_va_ = alloc_vtable_object("UISystem", slots);
         return ui_system_va_;
+    }
+
+    // Game thread: everything the page has asked for so far.
+    void answer_page(CpuState& s) {
+        std::deque<PendingJsCall> batch;
+        std::deque<std::shared_ptr<ResourceRequest>> resources;
+        {
+            const std::lock_guard<std::mutex> lock(call_queue_mu_);
+            batch.swap(pending_js_calls_);
+            resources.swap(pending_resources_);
+        }
+        for (const auto& call : batch) {
+            if (s.unwind_esp != 0U) break;
+            if (call.args_json.find("\"onScreenShown\"") != std::string::npos) ++screens_shown_;
+            const std::string res = dispatch_js_call(s, call.name, call.args_json);
+            if (on_resolve_call) on_resolve_call(call.call_id, res);
+        }
+        for (const auto& request : resources) {
+            if (s.unwind_esp == 0U) serve_resource(s, *request);
+            request->finish(false, {});  // no-op if it was answered
+        }
+    }
+
+    // In the original the page runs inside the game: `MainMenuScreen.show` answers "onScreenShown" before
+    // `TriggerEvent` returns, and that answer ends the campaign's world. Here the page answers some frames later. The
+    // main menu has already emptied the company by then, so the old world's next update would see a company with no
+    // men, declare the campaign lost and, in Ironman, delete the save that "Save & Quit" has just written.
+    // So a campaign that is left for the main menu goes no further until the page has answered.
+    void wait_for_main_menu(CpuState& s) {
+        if (!main_menu_opening_) return;
+        const auto give_up = std::chrono::steady_clock::now() + main_menu_patience;
+        while (screens_shown_ == shown_before_main_menu_ && s.unwind_esp == 0U && !rt_.stopping()) {
+            {
+                std::unique_lock<std::mutex> lock(call_queue_mu_);
+                // Short waits: a stop of the game does not wake this one.
+                page_asked_.wait_for(lock, std::chrono::milliseconds(50),
+                                     [this] { return !pending_js_calls_.empty() || !pending_resources_.empty(); });
+            }
+            answer_page(s);
+            if (std::chrono::steady_clock::now() >= give_up) {
+                std::fprintf(stderr, "[coherent] the page did not show the main menu in time\n");
+                break;
+            }
+        }
+        main_menu_opening_ = false;
     }
 
     // `ResourceHandler::OnResourceRequest(const ResourceRequestUIGT*, ResourceResponseUIGT*)` (+0x04,
@@ -821,6 +862,10 @@ private:
         // Diagnostic history only: bounded, a campaign triggers events for hours.
         if (triggered_events_.size() >= 256U) triggered_events_.erase(triggered_events_.begin(), triggered_events_.begin() + 128);
         triggered_events_.push_back({name, json_args});
+        if (in_advance_ && name == "callFromSQ" && json_args.rfind(R"(["MainMenuScreen","","show")", 0) == 0U) {
+            main_menu_opening_ = true;
+            shown_before_main_menu_ = screens_shown_;
+        }
         if (on_trigger_event) on_trigger_event(name, json_args);
     }
 
@@ -1074,6 +1119,12 @@ private:
     Reader reader_;
     std::vector<GuestAddr> temp_arg_allocs_;
     std::mutex call_queue_mu_;
+    std::condition_variable page_asked_;
+    // Game thread only, see `wait_for_main_menu`.
+    bool in_advance_ = false;
+    bool main_menu_opening_ = false;
+    std::uint32_t screens_shown_ = 0U;
+    std::uint32_t shown_before_main_menu_ = 0U;
     std::deque<PendingJsCall> pending_js_calls_;
     std::deque<std::shared_ptr<ResourceRequest>> pending_resources_;
     std::unordered_map<std::string, CoherentBoundHandler> bound_handlers_;

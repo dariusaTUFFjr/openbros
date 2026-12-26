@@ -12,10 +12,13 @@
 //      `EndEvent()` (+0x78) produce exact valid JSON for `ui/screens.js`.
 //   4. `URLParse` on `coui://ui/main.html` and `set_ui_scale(1.25f)` event delivery.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "obs/recomp/cpu_state.h"
@@ -218,6 +221,56 @@ void test_coherent_uigt_abi_and_binder() {
     CHECK(coherent.triggered_events()[2].json_args == "[5]");
     CHECK(coherent.triggered_events()[3].name == "outer");
     CHECK(coherent.triggered_events()[3].json_args == "[1,2]");
+
+    // 6. Leaving a campaign: the frame that shows the main menu ends only after the page has answered. Otherwise the
+    // old world updates once more without its men, and an Ironman save is deleted.
+    int answered = 0;
+    static std::function<void(obs::recomp::CpuState&)> handle;
+    handle = [&](obs::recomp::CpuState& s) {
+        if (++answered == 1) {  // the loading screen covers the world: the game shows the main menu
+            const auto call = [&](std::uint32_t off, const std::vector<std::uint32_t>& args) {
+                obs::recomp::CpuState inner = s;
+                inner.gpr[4] -= 0x100U;
+                call_thiscall_vtable(rt, inner, binder_va, off, args);
+            };
+            call(0x74U, {heap.alloc_cstr("callFromSQ"), 4U});
+            call(0x14U, {heap.alloc_cstr("MainMenuScreen")});
+            call(0x14U, {heap.alloc_cstr("")});
+            call(0x14U, {heap.alloc_cstr("show")});
+            call(0x40U, {0U});
+            call(0x78U, {});
+        }
+        rt.return_from_import(s, 4U);
+    };
+    const std::uint32_t handler_va = coherent.find_bound_handler("asyncCallSQ");
+    const std::uint32_t handler_vtbl = heap.alloc(16U, true);
+    constexpr std::uint32_t kInvoke = 0x00512340U;
+    rt.replace(kInvoke, [](obs::recomp::CpuState* s) { handle(*s); });
+    arena.write<std::uint32_t>(handler_vtbl + 4U, kInvoke);
+    arena.write<std::uint32_t>(handler_va, handler_vtbl);
+    std::thread page;
+    coherent.on_trigger_event = [&](const std::string&, const std::string& args) {
+        CHECK(args == "[\"MainMenuScreen\",\"\",\"show\",false]");
+        page = std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            coherent.enqueue_js_call(2, "asyncCallSQ", "[18,\"onScreenShown\"]");
+        });
+    };
+    coherent.enqueue_js_call(1, "asyncCallSQ", "[3,\"onScreenShown\"]");
+    call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
+    CHECK(answered == 2);
+    if (page.joinable()) page.join();
+
+    // A page that never answers does not hold the game for ever, and other frames do not wait at all.
+    coherent.on_trigger_event = nullptr;
+    coherent.main_menu_patience = std::chrono::milliseconds(60);
+    answered = 0;
+    coherent.enqueue_js_call(3, "asyncCallSQ", "[3,\"onScreenShown\"]");
+    call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
+    CHECK(answered == 1);
+    coherent.main_menu_patience = std::chrono::hours(1);
+    call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
+    CHECK(answered == 1);
 }
 
 }  // namespace

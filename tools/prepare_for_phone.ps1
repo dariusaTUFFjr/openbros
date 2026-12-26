@@ -66,7 +66,7 @@ try {
         $stream.Position = $peOffset + 24 + $optionalSize + 40 * $i
         $sectionName = [System.Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)).TrimEnd([char]0)
         if ($sectionName -eq ".bind") {
-            throw "Refused SteamStub/DRM-packed BattleBrothers.exe (.bind section detected). OpenBros requires DRM-free GOG Battle Brothers."
+            throw "This is the Steam copy of the game. Steam locks BattleBrothers.exe with copy protection (SteamStub), and OpenBros has to read that file to make the Android version. OpenBros does not remove copy protection, so it needs the GOG version, which has none."
         }
     }
     Write-Host "  [OK] Confirmed DRM-free PE32 (no .bind section)."
