@@ -31,8 +31,8 @@ android {
         applicationId = "org.openbros.android"
         minSdk = 29 // Android 10+ ARM64
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.20-beta"
+        versionCode = 4
+        versionName = "0.30-beta"
         manifestPlaceholders["appLabel"] = "OpenBros"
 
         ndk {
