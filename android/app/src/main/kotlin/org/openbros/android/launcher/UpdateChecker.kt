@@ -2,6 +2,7 @@ package org.openbros.android.launcher
 
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -14,14 +15,15 @@ data class AvailableUpdate(
 )
 
 /**
- * Checks GitHub Releases (`dariusaTUFFjr/openbros`) for newer signed APKs
- * (ported from OpenWSE2 `UpdateChecker.kt`). Fails silently offline.
+ * Asks GitHub for the latest release of OpenBros. It only tells the player: nothing is downloaded or installed.
+ * GitHub's answer is kept in a file whose date is that of the check, so a known update also shows offline.
  */
 object UpdateChecker {
     const val LATEST_RELEASE_API_URL =
         "https://api.github.com/repos/dariusaTUFFjr/openbros/releases/latest"
     const val ALLOWED_RELEASE_URL_PREFIX =
         "https://github.com/dariusaTUFFjr/openbros/releases/"
+    private const val CHECK_EVERY_MS = 12 * 60 * 60 * 1000L
     private const val CONNECT_TIMEOUT_MS = 5000
     private const val READ_TIMEOUT_MS = 5000
     private const val MAX_RESPONSE_BYTES = 256 * 1024
@@ -76,18 +78,42 @@ object UpdateChecker {
             else -> return null
         }
         val versionLabel = if (tagName.startsWith("v", ignoreCase = true)) tagName else "v$tagName"
-        val body = obj.optString("body", "").replace("\r\n", "\n").trim()
-        val notes = if (body.length <= MAX_NOTES_CHARS) body else body.take(MAX_NOTES_CHARS).trimEnd() + "…"
+        val body = plainText(obj.optString("body", ""))
+        val notes = if (body.length <= MAX_NOTES_CHARS) body else body.take(MAX_NOTES_CHARS).trimEnd() + "..."
         return AvailableUpdate(tagName, versionLabel, releaseUrl, notes)
     }
 
-    fun fetchAvailableUpdate(
-        currentVersion: String,
-        apiUrl: String = LATEST_RELEASE_API_URL
-    ): AvailableUpdate? {
+    /** Release notes are Markdown; the launcher shows plain text. */
+    internal fun plainText(markdown: String): String = markdown.replace("\r\n", "\n")
+        .replace(Regex("!\\[[^\\]]*\\]\\([^)]*\\)"), "")
+        .replace(Regex("\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
+        .replace(Regex("(?m)^ {0,3}(#{1,6}|>)[ \\t]*(\\[!\\w+\\])?"), "")
+        .replace(Regex("(?m)^([ \\t]*)[*-] "), "$1\u2022 ")
+        .replace("**", "").replace("`", "")
+        .replace(Regex("\n{3,}"), "\n\n")
+        .trim()
+
+    /** The newer version that GitHub told of last time, if there is one. */
+    fun known(answer: File, currentVersion: String): AvailableUpdate? =
+        runCatching { answer.readText() }.getOrNull()?.let { parseLatestRelease(it, currentVersion) }
+
+    fun isDue(answer: File, nowMs: Long): Boolean = nowMs - answer.lastModified() !in 0 until CHECK_EVERY_MS
+
+    /** Not on the main thread. False if GitHub could not be asked; what was known before then stays. */
+    fun refresh(answer: File, currentVersion: String, fetch: (String) -> String? = ::fetchLatestRelease): Boolean {
+        val text = fetch(currentVersion) ?: return false
+        if (runCatching { JSONObject(text).getString("tag_name") }.getOrNull().isNullOrBlank()) return false
+        val part = File(answer.path + ".part")
+        return runCatching {
+            part.writeText(text)
+            part.renameTo(answer)
+        }.getOrDefault(false)
+    }
+
+    private fun fetchLatestRelease(currentVersion: String): String? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(apiUrl).openConnection() as? HttpURLConnection) ?: return null
+            conn = (URL(LATEST_RELEASE_API_URL).openConnection() as? HttpURLConnection) ?: return null
             conn.requestMethod = "GET"
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
@@ -107,7 +133,7 @@ object UpdateChecker {
                     out.write(buf, 0, n)
                 }
             }
-            parseLatestRelease(out.toString(Charsets.UTF_8.name()), currentVersion)
+            out.toString(Charsets.UTF_8.name())
         } catch (_: Exception) {
             null
         } finally {

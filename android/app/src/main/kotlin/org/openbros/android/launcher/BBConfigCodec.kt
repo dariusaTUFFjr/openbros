@@ -18,6 +18,7 @@ data class OpenBrosConfig(
     val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 (uncapped)
     val combatHaptics: Boolean = true,
     val ironmanCrashBackup: Boolean = true,
+    val updateCheck: Boolean = true,            // asks GitHub for a newer OpenBros, twice a day at most
     val hardwareCursor: Boolean = true,
     val installTreeUri: String = "",
     val saveMirrorTreeUri: String = "",
@@ -37,6 +38,7 @@ object BBConfigCodec {
             fpsCap = p.getInt("fps_cap", 60),
             combatHaptics = p.getBoolean("combat_haptics", true),
             ironmanCrashBackup = p.getBoolean("ironman_crash_backup", true),
+            updateCheck = p.getBoolean("update_check", true),
             hardwareCursor = p.getBoolean("hardware_cursor", true),
             installTreeUri = p.getString("install_tree_uri", "").orEmpty(),
             saveMirrorTreeUri = p.getString("save_mirror_tree_uri", "").orEmpty(),
@@ -53,6 +55,7 @@ object BBConfigCodec {
             .putInt("fps_cap", cfg.fpsCap)
             .putBoolean("combat_haptics", cfg.combatHaptics)
             .putBoolean("ironman_crash_backup", cfg.ironmanCrashBackup)
+            .putBoolean("update_check", cfg.updateCheck)
             .putBoolean("hardware_cursor", cfg.hardwareCursor)
             .putString("install_tree_uri", cfg.installTreeUri)
             .putString("save_mirror_tree_uri", cfg.saveMirrorTreeUri)

@@ -3,6 +3,9 @@
 
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
 
+    <!-- Only the launcher uses it, to ask GitHub for a newer version. The game's page stays offline: see
+         `blockNetworkLoads`. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

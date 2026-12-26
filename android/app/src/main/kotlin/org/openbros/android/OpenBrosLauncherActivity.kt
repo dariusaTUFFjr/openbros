@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -107,6 +108,7 @@ import org.openbros.android.launcher.BBConfigCodec
 import org.openbros.android.launcher.BBDlcStatus
 import org.openbros.android.launcher.BBModEntry
 import org.openbros.android.launcher.BBModManager
+import org.openbros.android.launcher.AvailableUpdate
 import org.openbros.android.launcher.EditorFiles
 import org.openbros.android.launcher.GameProgram
 import org.openbros.android.launcher.ModCompat
@@ -121,6 +123,7 @@ import org.openbros.android.launcher.PreparedZipVerifier
 import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.SaveManager
 import org.openbros.android.launcher.SaveSlotEntry
+import org.openbros.android.launcher.UpdateChecker
 import org.openbros.android.launcher.UserStorage
 import org.openbros.android.launcher.ui.EditProblem
 import org.openbros.android.launcher.ui.EditorPage
@@ -400,6 +403,44 @@ private fun OpenBrosLauncherScreen(
         onDispose { lifecycle.removeObserver(observer) }
     }
 
+    val scope = rememberCoroutineScope()
+    val releaseFile = remember { File(context.filesDir, "latest_release.json") }
+    var update by remember { mutableStateOf<AvailableUpdate?>(null) }
+    var updateStatus by remember { mutableStateOf("") }
+
+    suspend fun lookForUpdate(asked: Boolean) {
+        if (asked) updateStatus = "Asking GitHub..."
+        val reached = withContext(Dispatchers.IO) {
+            (asked || UpdateChecker.isDue(releaseFile, System.currentTimeMillis())) &&
+                UpdateChecker.refresh(releaseFile, BuildConfig.VERSION_NAME)
+        }
+        update = withContext(Dispatchers.IO) { UpdateChecker.known(releaseFile, BuildConfig.VERSION_NAME) }
+        if (asked) updateStatus = when {
+            !reached -> "GitHub could not be reached."
+            update == null -> "You have the newest version."
+            else -> ""
+        }
+    }
+    LaunchedEffect(config.updateCheck) {
+        if (!config.updateCheck) {
+            update = null
+            return@LaunchedEffect
+        }
+        update = withContext(Dispatchers.IO) { UpdateChecker.known(releaseFile, BuildConfig.VERSION_NAME) }
+        lookForUpdate(asked = false)
+    }
+    fun showUpdate(found: AvailableUpdate) {
+        confirm = Confirmation(
+            "OpenBros ${found.versionLabel} is available",
+            "You have v${BuildConfig.VERSION_NAME}. The download page opens in your browser. Install the new version over " +
+                "this one: your game and saves stay." + if (found.notes.isBlank()) "" else "\n\n${found.notes}",
+            "Open Page"
+        ) {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(found.releaseUrl))) }
+                .onFailure { updateStatus = "No browser found. The page is ${found.releaseUrl}" }
+        }
+    }
+
     // Android 13+: without it the "OpenBros is running" notification stays hidden.
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -585,7 +626,11 @@ private fun OpenBrosLauncherScreen(
                             onOpen = ::goTo,
                             onQuit = onQuit
                         ) { modifier ->
-                            StatusLine(modifier, config, activeMods.size, checks, issues.count { it.breaks }, LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus)
+                            StatusLine(
+                                modifier, config, activeMods.size, checks, issues.count { it.breaks },
+                                LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus,
+                                update, ::showUpdate
+                            )
                         }
                         LauncherPage.SAVES -> PageDialog(
                             current, counted(saves.count { !it.deleted }, "save"), { goTo(LauncherPage.MENU) }
@@ -678,9 +723,12 @@ private fun OpenBrosLauncherScreen(
                             )
                         }
                         LauncherPage.OPTIONS -> PageDialog(
-                            current, "Display, controls and saves", { goTo(LauncherPage.MENU) }
+                            current, "Display, controls, saves and updates", { goTo(LauncherPage.MENU) }
                         ) {
-                            OptionsPage(config, ::updateConfig) { pickMirrorFolder.launch(null) }
+                            OptionsPage(
+                                config, ::updateConfig, { pickMirrorFolder.launch(null) },
+                                update, updateStatus, ::showUpdate
+                            ) { scope.launch { lookForUpdate(asked = true) } }
                         }
                         LauncherPage.FILES -> PageDialog(
                             current, "Import and prepare the game", { goTo(LauncherPage.MENU) }
@@ -877,7 +925,9 @@ private fun StatusLine(
     clashes: Int,
     busy: Boolean,
     progress: Float,
-    status: String
+    status: String,
+    update: AvailableUpdate?,
+    onUpdate: (AvailableUpdate) -> Unit
 ) {
     val mods = when (enabledMods) {
         0 -> "No mods"
@@ -907,6 +957,7 @@ private fun StatusLine(
             )
         }
         if (busy) BusyBar(progress)
+        if (update != null && !busy) SmallButton("Update: ${update.versionLabel}", { onUpdate(update) })
     }
 }
 
@@ -1349,7 +1400,15 @@ private fun PackCard(check: PackCheck) {
 }
 
 @Composable
-private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig) -> Unit, onPickMirror: () -> Unit) {
+private fun OptionsPage(
+    config: OpenBrosConfig,
+    onConfigChange: (OpenBrosConfig) -> Unit,
+    onPickMirror: () -> Unit,
+    update: AvailableUpdate?,
+    updateStatus: String,
+    onUpdate: (AvailableUpdate) -> Unit,
+    onLookForUpdate: () -> Unit
+) {
     val colors = LocalObsColors.current
     PageList {
         item(key = "display") {
@@ -1408,6 +1467,20 @@ private fun OptionsPage(config: OpenBrosConfig, onConfigChange: (OpenBrosConfig)
                     if (config.saveMirrorTreeUri.isBlank()) "Copy Saves To Folder" else "Change Copy Folder",
                     onPickMirror
                 )
+            }
+        }
+        item(key = "updates") {
+            MenuCard(Modifier.fillMaxWidth()) {
+                Text("Updates", color = colors.accent, style = MaterialTheme.typography.titleMedium)
+                SwitchRow(
+                    "Tell me about new versions", config.updateCheck, { onConfigChange(config.copy(updateCheck = it)) },
+                    "Asks GitHub at most twice a day. You have v${BuildConfig.VERSION_NAME}"
+                )
+                if (updateStatus.isNotBlank()) {
+                    Text(updateStatus, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+                if (update != null) SmallButton("Update: ${update.versionLabel}", { onUpdate(update) })
+                else SmallButton("Check Now", onLookForUpdate)
             }
         }
     }

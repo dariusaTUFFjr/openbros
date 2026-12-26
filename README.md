@@ -57,7 +57,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Saved Games** | Your saves, sorted by mod profile. Import, export, delete and restore them, one by one or all in one zip. |
 | **OpenBreditor** | Edit the brothers of any save. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
-| **Options** | Game menu size, frame rate, screen shape, vibration and save backups. |
+| **Options** | Game menu size, frame rate, screen shape, vibration, save backups and update notices. |
 | **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
 | **Storage** | See and clear caches and old save backups. |
 
@@ -83,6 +83,10 @@ of your choice.
 > [!IMPORTANT]
 > Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Use **Export All**
 > in **Saved Games** first.
+
+**Updates.** The launcher asks GitHub at most twice a day for a new version and shows a button when there is one. It
+only opens the download page and installs nothing by itself. This is the only thing OpenBros goes online for; you can
+turn it off in **Options**. The game itself, with its mods, stays offline.
 
 **Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
 fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text

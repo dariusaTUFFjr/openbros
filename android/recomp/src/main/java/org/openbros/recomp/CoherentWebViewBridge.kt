@@ -77,6 +77,7 @@ class CoherentWebViewBridge(
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        settings.blockNetworkLoads = true // the game and its mods have no business online
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.mediaPlaybackRequiresUserGesture = false
