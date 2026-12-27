@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.openbros.android.BuildConfig
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 
 /** What a zip brings and what it asks for. */
 class ModFacts(
@@ -22,7 +21,7 @@ class ModFacts(
 object ModIndex {
     /** Another version of the app may read more out of the same zip. */
     private val READER = "${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE}"
-    private val known = ConcurrentHashMap<String, ModFacts>()
+    private val known = HashMap<String, ModFacts>() // only [of] uses it
 
     @Synchronized
     fun of(zips: List<File>, store: File): Map<File, ModFacts> {
