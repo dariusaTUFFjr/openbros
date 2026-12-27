@@ -1197,6 +1197,7 @@ class CoherentWebViewBridge(
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
                     if (name === 'setUIScale') return; // the page's width sets the size
+                    if (lateOnes.length) lateOnes = lateOnes.filter(function(l) { return !toPage(l[0], l[1], 0, ['x', 'y', 'scale']); });
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
                 // The game sends positions in its own pixels, `gameWidth` to a screen.
@@ -1206,20 +1207,27 @@ class CoherentWebViewBridge(
                     var meta = document.querySelector('meta[name=viewport]');
                     if (meta && meta.content !== viewport) meta.content = viewport;
                 };
+                // What Reforged draws on the map. Mods' scripts load after the page, so these are looked for until they are there.
+                var lateOnes = [['RF_HitchanceOverlay', 'setLabels'], ['RF_HitchanceOverlay', 'updatePositions'], ['RF_ScoutingOverlay', 'setBars']];
+                /** [index]: which argument has the position, or a list of them. */
                 function toPage(owner, method, index, keys) {
                     var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
-                    if (!original) return;
+                    if (!original) return false;
+                    function converted(from) {
+                        if (!from || typeof from !== 'object') return from;
+                        if (Array.isArray(from)) return from.map(converted);
+                        var copy = Object.assign({}, from);
+                        keys.forEach(function(k) {
+                            if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
+                        });
+                        return copy;
+                    }
                     proto[method] = function() {
-                        var args = Array.prototype.slice.call(arguments), from = args[index];
-                        if (from && typeof from === 'object' && gameWidth > 0) {
-                            var copy = Object.assign({}, from);
-                            keys.forEach(function(k) {
-                                if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
-                            });
-                            args[index] = copy;
-                        }
+                        var args = Array.prototype.slice.call(arguments);
+                        if (gameWidth > 0) args[index] = converted(args[index]);
                         return original.apply(this, args);
                     };
+                    return true;
                 }
                 document.addEventListener('DOMContentLoaded', function() {
                     toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
