@@ -1198,36 +1198,42 @@ class CoherentWebViewBridge(
                 };
                 window.__obsTrigger = function(name, args) {
                     if (!engine || !engine.trigger) return;
-                    if (name === 'setUIScale') return; // the page's width sets the size
-                    if (lateOnes.length) lateOnes = lateOnes.filter(function(l) { return !toPage(l[0], l[1], 0, ['x', 'y', 'scale']); });
+                    if (name === 'setUIScale') { // the page's width sets the size
+                        uiScale = Number(Array.isArray(args) ? args[0] : args) || 1;
+                        return;
+                    }
+                    if (lateOnes.length) lateOnes = lateOnes.filter(function(l) {
+                        return !toPage(l[0], l[1], 0, ['x', 'y', 'scale'], function() { return uiScale; });
+                    });
                     mapTooltips();
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
                 // The game sends positions in its own pixels, `gameWidth` to a screen.
-                var gameWidth = 0;
+                var gameWidth = 0, uiScale = 1;
                 window.__obsSetWidth = function(viewport, game) {
                     gameWidth = game;
                     var meta = document.querySelector('meta[name=viewport]');
                     if (meta && meta.content !== viewport) meta.content = viewport;
                 };
                 // What Reforged draws on the map. Mods' scripts load after the page, so these are looked for until they are there.
+                // It has divided its positions and sizes by the scale in the game's options already.
                 var lateOnes = [['RF_HitchanceOverlay', 'setLabels'], ['RF_HitchanceOverlay', 'updatePositions'], ['RF_ScoutingOverlay', 'setBars']];
-                function inPage(from, keys) {
+                function inPage(from, keys, scale) {
                     if (!from || typeof from !== 'object' || gameWidth <= 0) return from;
-                    if (Array.isArray(from)) return from.map(function(one) { return inPage(one, keys); });
+                    if (Array.isArray(from)) return from.map(function(one) { return inPage(one, keys, scale); });
                     var copy = Object.assign({}, from);
                     keys.forEach(function(k) {
-                        if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
+                        if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth * (scale || 1);
                     });
                     return copy;
                 }
                 /** [index]: which argument has the position, or a list of them. */
-                function toPage(owner, method, index, keys) {
+                function toPage(owner, method, index, keys, scale) {
                     var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
                     if (!original) return false;
                     proto[method] = function() {
                         var args = Array.prototype.slice.call(arguments);
-                        args[index] = inPage(args[index], keys);
+                        args[index] = inPage(args[index], keys, scale && scale());
                         return original.apply(this, args);
                     };
                     return true;
@@ -1265,6 +1271,7 @@ class CoherentWebViewBridge(
                     }, function() {
                         tile = null;
                         leave.call(this);
+                        if (byFinger && pointerOnWorld) closeInfo(); // the finger has moved on, whether the box has locked or not
                     }].map(function(own, i) {
                         return function() {
                             if (inTileCall) return theirs[i].apply(this, arguments); // a mod's function that calls the one before it
@@ -1363,7 +1370,12 @@ class CoherentWebViewBridge(
                     var x = fx * window.innerWidth, y = fy * window.innerHeight;
                     var isUi = window.__obsIsUi(x, y);
                     if (!isUi && finger) isUi = !!buttonNear(x, y, 6);
-                    if (!isUi) hover(null, x, y); // a touch on the map closes a menu's tooltip
+                    byFinger = !!finger;
+                    if (finger) guardInfo();
+                    if (!isUi) { // a touch on the map closes a menu's tooltip
+                        hover(null, x, y);
+                        if (finger) closeInfo();
+                    }
                     return isUi;
                 };
 
@@ -1510,8 +1522,60 @@ class CoherentWebViewBridge(
                     pressTarget = null;
                 }
 
+                // Info boxes. The page closes one when the pointer leaves what it belongs to. Nested Tooltips, a mod, then
+                // only looks once whether the pointer is still at that place, which it is for a finger that lifts or begins
+                // to drag, and keeps a box that has locked. So a touch closes them itself.
+                var byFinger = false; // the last pointer was a finger
+                function nestedTips() {
+                    var tips = window.MSU && window.MSU.NestedTooltip;
+                    return tips && tips.TooltipStack && tips.Events && tips.createTooltip ? tips : null;
+                }
+                function closeInfo() {
+                    try {
+                        var tips = nestedTips(), module = window.Screens && window.Screens.TooltipScreen && window.Screens.TooltipScreen.mTooltipModule;
+                        if (tips) {
+                            tips.Events.cancelTimer('SHOW');
+                            tips.Events.cancelTimer('HIDE');
+                            tips.TooltipStack.clear();
+                        } else if (module && module.mContainer) module.hideTooltip();
+                    } catch (e) { console.warn('Info box: ' + e); }
+                }
+                function infoLocked() {
+                    var tips = nestedTips();
+                    return !!tips && tips.TooltipStack.isLocked();
+                }
+                // Called for every touch, as the scripts of mods load after the page.
+                var askGame = null, tipsSeen = null;
+                function guardInfo() {
+                    var proto = window.TooltipModule && window.TooltipModule.prototype, tips = nestedTips();
+                    if (proto && proto.notifyBackendQueryTooltipData && proto.notifyBackendQueryTooltipData !== askGame) {
+                        var ask = proto.notifyBackendQueryTooltipData;
+                        proto.notifyBackendQueryTooltipData = askGame = function(what, answer) {
+                            var onMap = !!what && /^tile/.test(what.contentType);
+                            return ask.call(this, what, typeof answer !== 'function' ? answer : function() {
+                                // The game's answer may arrive after the finger has gone.
+                                if (!byFinger || (onMap ? pointerOnWorld : hovered)) return answer.apply(this, arguments);
+                            });
+                        };
+                    }
+                    if (!tips || tips === tipsSeen) return;
+                    tipsSeen = tips;
+                    // Reforged shows the item that is worn beside this one when Shift is pressed, which a finger cannot do:
+                    // then it comes once the box has been held until it locks.
+                    var windows = tips.Companions, locked = windows && windows.showLocked;
+                    if (locked) windows.showLocked = function(box) {
+                        locked.apply(this, arguments);
+                        var compare = window.Reforged && window.Reforged.ItemComparison;
+                        if (!byFinger || !active || !compare || !compare.getMode || !compare.requestComparison) return;
+                        try {
+                            if (tips.TooltipStack.getStack()[0] === box && compare.getMode() === 'On Keypress') compare.requestComparison(box);
+                        } catch (e) { console.warn('Item comparison: ' + e); }
+                    };
+                }
+
                 // 4. Gamepad cursor
                 window.__obsPointer = function(type, fx, fy, value) {
+                    byFinger = false;
                     var x = fx * window.innerWidth, y = fy * window.innerHeight;
                     var el = document.elementFromPoint(x, y);
                     if (type === 'wheel') { wheel(el, x, y, value); return; }
@@ -1526,6 +1590,8 @@ class CoherentWebViewBridge(
                 var timer = null, held = false, moved = false, active = false, button = 0;
                 var startX = 0, startY = 0, startTime = 0, scroller = null, scrollTop = 0, lit = null;
                 var touchedList = null, touchedItem = null;
+                var itemDrag = false; // no info box opens for what an item is dragged over
+                var inInfo = false, onLink = false; // the finger is on an info box, on a link in it
                 var finger = 0, lastX = 0, lastY = 0; // another finger must not take over from the first
                 var DRAGGABLE = '[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h';
 
@@ -1546,10 +1612,15 @@ class CoherentWebViewBridge(
                     light(null);
                     if (!active) return;
                     active = false;
+                    var left = moved && !stillOn(x, y);
                     if (scroller) scroller = null;
                     endSlide();
                     if (pressed) release(click ? pressTarget : document.elementFromPoint(x, y), x, y, button, click);
                     hover(null, x, y);
+                    // One that was held until it locked stays until the next touch, for the links in it.
+                    if (!inInfo && (!held || left || !infoLocked())) closeInfo();
+                    else if (nestedTips()) nestedTips().Events.cancelTimer('HIDE');
+                    itemDrag = false;
                 }
                 // In a list the press waits a moment, as in Android's own lists: the finger may be about to scroll,
                 // and the row under it must not react to that.
@@ -1630,9 +1701,17 @@ class CoherentWebViewBridge(
                     var target = document.elementFromPoint(x, y);
                     if (!buttonOf(target) && !(target && getComputedStyle(target).cursor === 'pointer')) target = buttonNear(x, y, 10) || target;
                     pressTarget = target;
+                    byFinger = true;
+                    guardInfo();
+                    itemDrag = false;
+                    // A press on an info box closes it, and one on a link in it would before the link's own box opens.
+                    inInfo = !!target && !!target.closest('.msu-nested-tooltip');
+                    onLink = inInfo && !!target.closest('.msu-nested-tooltip-source');
+                    if (!inInfo) closeInfo();
                     waitingPress = function() {
                         hover(target, x, y);
                         fireMouse(target, 'mousemove', x, y, 0);
+                        if (onLink) return;
                         press(target, x, y, button);
                         if (target && target.tagName === 'INPUT' && target.type === 'range' && !target.disabled) {
                             slider = target;
@@ -1668,7 +1747,11 @@ class CoherentWebViewBridge(
                     var x = lastX = t.clientX, y = lastY = t.clientY;
                     if (!moved && Math.hypot(x - startX, y - startY) > 8 * window.__obsDp) {
                         moved = true;
-                        if (!stillOn(x, y)) clearTimeout(timer);
+                        if (!stillOn(x, y)) {
+                            clearTimeout(timer);
+                            closeInfo();
+                            inInfo = onLink = false;
+                        }
                         var list = touchedList;
                         if (list &&
                             Math.abs(y - startY) > Math.abs(x - startX)) {
@@ -1687,6 +1770,11 @@ class CoherentWebViewBridge(
                             }
                         }
                         if (!scroller) pressNow();
+                        if (!scroller && touchedItem && !touchedItem.matches('.aciSb_bar_v, .aciSb_bar_h')) {
+                            itemDrag = true;
+                            hover(null, x, y);
+                            closeInfo();
+                        }
                     }
                     if (scroller) {
                         e.stopImmediatePropagation();
@@ -1701,8 +1789,8 @@ class CoherentWebViewBridge(
                     // On a button the finger keeps it, also where it only touched the edge.
                     var on = !moved || stillOn(x, y), el = on ? pressTarget : document.elementFromPoint(x, y);
                     light(on && !held && pressTarget ? buttonOf(pressTarget) : null);
-                    hover(el, x, y);
-                    fireMouse(el || pressTarget, 'mousemove', x, y, button);
+                    if (!itemDrag) hover(el, x, y);
+                    if (!onLink) fireMouse(el || pressTarget, 'mousemove', x, y, button);
                 }
                 document.addEventListener('touchmove', touchMoved, { passive: false, capture: true });
 
