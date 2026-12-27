@@ -21,8 +21,9 @@ data class BBModEntry(
     val sizeBytes: Long,
     val enabled: Boolean,
     val isFramework: Boolean,
-    /** Which of the scripts that `ModPacks` knows it has. */
-    val scripts: Set<String> = emptySet()
+    /** The mods in it, and what they ask for: see [ModFacts]. */
+    val ids: Set<String> = emptySet(),
+    val needs: List<ModRule> = emptyList()
 )
 
 /**
@@ -30,7 +31,7 @@ data class BBModEntry(
  *
  * Unlike Warband (`Modules/<Name>/`), Battle Brothers mounts stacked `data/<mod>.zip` mods via PhysFS.
  * Disabling a mod NEVER deletes or moves the user's `.zip` — instead, the disabled archive name is
- * written to `hidden_mods.txt` and passed to `obs::platform::ModHideList` in `Win32Shim`/`CachingVfs`.
+ * written to `hidden_mods.txt` and passed to `obs::platform::ModHideList` in `Win32Shim`.
  */
 object BBModManager {
     private val OFFICIAL_DLCS: List<Pair<String, String>> = listOf(
@@ -95,9 +96,9 @@ object BBModManager {
         val zips = (dataDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.name.lowercase().endsWith(".zip") && !EditorFiles.isOurs(it.name) }
             .sortedBy { it.name.lowercase() }
-            .associateWith(ModPacks::scriptsIn)
-        val chosen = ModPacks.of(profileName)?.let { ModPacks.choose(it, zips) }
-        return zips.map { (file, scripts) ->
+            .let { ModIndex.of(it, File(UserStorage.userDir(filesDir), "mods_index.json")) }
+        val chosen = ModPacks.chosenFor(profileName, zips)
+        return zips.map { (file, facts) ->
             val lower = file.name.lowercase()
             val isFramework = lower.contains("mod_hooks") || lower.contains("msu") ||
                 lower.contains("modern_hooks") || lower.contains("stdlib")
@@ -108,11 +109,12 @@ object BBModManager {
             }
             BBModEntry(
                 fileName = file.name,
-                displayName = ModPacks.nameOf(scripts) ?: prettifyModName(file.name),
+                displayName = ModPacks.nameOf(facts.ids) ?: prettifyModName(file.name),
                 sizeBytes = file.length(),
                 enabled = enabled,
                 isFramework = isFramework,
-                scripts = scripts
+                ids = facts.ids,
+                needs = facts.needs
             )
         }
     }
@@ -183,7 +185,9 @@ object BBModManager {
     fun keepOff(filesDir: File, before: Set<String>, now: Set<String>) {
         if (!hiddenModsFile(filesDir, CUSTOM).isFile) return
         val hidden = loadHiddenMods(filesDir, CUSTOM)
-        val gone = before.filter { it !in now && it.lowercase() in hidden }.map(::prettifyModName).toSet()
+        val (off, on) = before.partition { it.lowercase() in hidden }
+        // With two versions there, the player had only the other one off.
+        val gone = off.filter { it !in now }.map(::prettifyModName).toSet() - on.map(::prettifyModName).toSet()
         val updated = now.filter { it !in before && prettifyModName(it) in gone }
         if (updated.isNotEmpty()) saveHiddenMods(filesDir, CUSTOM, hidden + updated)
     }

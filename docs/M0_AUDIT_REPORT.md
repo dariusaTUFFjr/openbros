@@ -1,6 +1,6 @@
 # M0 Binary, Asset & OpenWSE2 Verification Audit
 
-**Scope:** early audit of Battle Brothers v1.5.2.3. The project now targets the DRM-free GOG v1.5.1.8 build recorded in `gog_m0_manifest.json`; figures differ between the two.
+**Scope:** a record of the first audit, kept as it was. Its figures are not those of the version that OpenBros runs now (GOG 1.5.2.3).
 **Donor Codebase:** [`openwse2`](https://github.com/dariusaTUFFjr/openwse2) (@ `2dd98a8`)
 
 ---

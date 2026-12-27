@@ -449,6 +449,58 @@ void test_touch_camera() {
         CHECK(g.camera.x == last && g.clicks == 0);
     }
 
+    // The way since the last frame counts, also when the finger has left before the next one.
+    {
+        Game g;
+        g.frame();
+        g.hub.on_touch_down(0, 800.0f, 400.0f, 1000U);
+        g.hub.on_touch_move(0, 820.0f, 400.0f, 1070U);
+        const PadPoint place = g.camera.to_world({820.0f, 400.0f});
+        g.frame();
+        g.hub.on_touch_move(0, 900.0f, 440.0f, 1080U);
+        g.hub.on_touch_up(0, 900.0f, 440.0f, 1400U);  // after a rest: no glide
+        g.frame();
+        g.frame();
+        const PadPoint under = g.camera.to_world({900.0f, 440.0f});
+        CHECK(near(under.x, place.x) && near(under.y, place.y));
+
+        // Nor does a second finger that lands lose it.
+        g.hub.on_touch_down(0, 800.0f, 400.0f, 2000U);
+        g.hub.on_touch_move(0, 820.0f, 400.0f, 2070U);
+        g.frame();
+        const PadPoint held = g.camera.to_world({820.0f, 400.0f});
+        g.hub.on_touch_move(0, 900.0f, 400.0f, 2080U);
+        g.hub.on_touch_down(1, 1100.0f, 400.0f, 2081U);
+        g.frame();
+        const PadPoint now = g.camera.to_world({900.0f, 400.0f});
+        CHECK(near(now.x, held.x) && near(now.y, held.y));
+
+        // The two leave one after the other: no throw.
+        g.hub.on_touch_move(0, 860.0f, 400.0f, 2100U);
+        g.hub.on_touch_move(1, 1140.0f, 400.0f, 2100U);
+        g.hub.on_touch_up(1, 1140.0f, 400.0f, 2110U);
+        g.hub.on_touch_move(0, 850.0f, 400.0f, 2120U);
+        g.hub.on_touch_move(0, 830.0f, 400.0f, 2130U);
+        g.hub.on_touch_move(0, 800.0f, 400.0f, 2140U);
+        g.hub.on_touch_up(0, 800.0f, 400.0f, 2145U);
+        g.frame();
+        const float x = g.camera.x;
+        for (int i = 0; i < 20; ++i) g.frame();
+        CHECK(near(g.camera.x, x));
+        CHECK(g.clicks == 0);
+    }
+
+    // A quick tap counts although the frame that sees its end is late and has shown the tile info already.
+    {
+        Game g;
+        g.frame();
+        g.hub.on_touch_down(0, 800.0f, 400.0f, 1000U);
+        g.hub.tick_hover(3000U);
+        g.hub.on_touch_up(0, 800.0f, 400.0f, 1080U);
+        for (int i = 0; i < 8; ++i) g.frame();
+        CHECK(g.clicks == 1);
+    }
+
     // A finger that rested before it left throws nothing. A finger on a gliding map stops it and clicks nothing.
     {
         const auto swipe = [](Game& g, std::uint64_t at, std::uint64_t rest) {

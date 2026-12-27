@@ -2,7 +2,8 @@
 # Builds LLVM and LLD for Android, which the translator in the app is made of: about half an hour and 6 GB.
 #   ANDROID_NDK=<folder> tools/build_android_llvm.sh <folder for the result>
 set -euo pipefail
-LLVM_HOME="$1"
+mkdir -p "$1"
+LLVM_HOME="$(cd "$1" && pwd)"  # cmake runs elsewhere
 LLVM_COMMIT=c13b7485b87909fcf739f62cfa382b55407433c0  # llvmorg-18.1.3, the version that Ubuntu 24.04 has
 JOBS="$(nproc)"
 : "${ANDROID_NDK:?Set ANDROID_NDK to the folder of the NDK}"
@@ -33,5 +34,4 @@ cmake -S "$work/src/llvm" -B "$work/android" "${ANDROID[@]}" -DCMAKE_BUILD_TYPE=
     -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_PIC=ON \
     "-DCMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
 cmake --build "$work/android" -j"$JOBS" --target install -- -k 0
-mkdir -p "$LLVM_HOME"
 cp "$work/src/llvm/LICENSE.TXT" "$LLVM_HOME/"

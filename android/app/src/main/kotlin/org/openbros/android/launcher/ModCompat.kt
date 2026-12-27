@@ -18,13 +18,13 @@ class ModCompat(private val mods: List<BBModEntry>, private val rules: Map<Strin
     /** A mod that is on says nothing readable: it may be the one that seems to be missing. */
     private val unsure = on.any { of(it).hidden }
 
-    private val big: Set<String> = ModPacks.active(on.mapNotNull(byFile::get)).mapTo(HashSet()) { it.mods.first().script }
-    private fun isBig(file: String) = byFile[file]?.scripts.orEmpty().any { it in big }
+    private val big: Set<String> = ModPacks.active(on.mapNotNull(byFile::get)).mapTo(HashSet()) { it.mods.first().id }
+    private fun isBig(file: String) = byFile[file]?.ids.orEmpty().any { it in big }
 
     /** The big mods that are on, with what they need. */
     private fun mainParts(): Set<String> {
-        val scripts = ModPacks.active(on.mapNotNull(byFile::get)).flatMap { it.mods }.map { it.script }
-        return on.filterTo(HashSet()) { file -> byFile[file]?.scripts.orEmpty().any { it in scripts } }
+        val ids = ModPacks.active(on.mapNotNull(byFile::get)).flatMap { it.mods }.map { it.id }
+        return on.filterTo(HashSet()) { file -> byFile[file]?.ids.orEmpty().any { it in ids } }
     }
 
     fun issues(): List<ModIssue> {
@@ -72,7 +72,7 @@ class ModCompat(private val mods: List<BBModEntry>, private val rules: Map<Strin
                 if (other == file || !bad.matches(of(other).ids.getValue(bad.id))) continue
                 out += clash(file, other, bad.reason)
             }
-            for ((start, reason) in rule.badFiles) for (other in on) if (other != file && other.startsWith(start)) out += clash(file, other, reason)
+            for ((start, reason) in rule.badFiles) for (other in on) if (other != file && other.startsWith(start, ignoreCase = true)) out += clash(file, other, reason)
             for (known in rule.known) for (other in on) if (other != file && other !in main) trouble(file, other, known, here.keys)?.let { out += it }
         }
         return out.distinctBy { it.text }
@@ -107,7 +107,10 @@ class ModCompat(private val mods: List<BBModEntry>, private val rules: Map<Strin
     }
 
     /** `1.2` as `1.2.0`: that is how Legends compares them. */
-    private fun full(version: String): String = version + ".0".repeat((2 - version.count { it == '.' }).coerceAtLeast(0))
+    private fun full(version: String): String {
+        val numbers = version.substringBefore('-')
+        return numbers + ".0".repeat((2 - numbers.count { it == '.' }).coerceAtLeast(0)) + version.drop(numbers.length)
+    }
 
     private fun nameOfId(id: String): String = ModPacks.nameOfId(id)
         ?: mods.firstOrNull { id in of(it.fileName).ids }?.displayName ?: id

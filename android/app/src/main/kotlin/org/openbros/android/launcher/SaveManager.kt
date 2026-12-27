@@ -255,7 +255,7 @@ object SaveManager {
             // Names that are not UTF-8 say so by lacking a mark. Any bytes are a name in this character set.
             ZipInputStream(input, Charsets.ISO_8859_1).use { zip ->
                 for (entry in generateSequence { zip.nextEntry }) {
-                    val name = entry.name.substringAfterLast('/')
+                    val name = plainName(entry.name).substringAfterLast('/')
                     if (entry.isDirectory || !name.endsWith(".sav", ignoreCase = true)) continue
                     val bytes = zip.readUpTo(MAX_SAVE_BYTES + 1)
                     if (freeBytes() < bytes.size + SPARE_BYTES) {
@@ -276,6 +276,14 @@ object SaveManager {
         }
         val bad = (if (refused.isEmpty()) "" else " Refused: ${refused.joinToString()}.") + stopped
         return (added > 0) to (if (added > 0) "Imported $added ${if (added == 1) "save" else "saves"}.$bad" else "No save was imported from this zip.$bad")
+    }
+
+    /** Many programs write UTF-8 without saying so. What is not that stays as it was read. */
+    internal fun plainName(name: String): String {
+        if (name.any { it.code > 0xFF }) return name
+        return runCatching {
+            Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(name.toByteArray(Charsets.ISO_8859_1))).toString()
+        }.getOrDefault(name)
     }
 
     fun importSaveFromUri(
@@ -376,21 +384,33 @@ object SaveManager {
         )
     }
 
-    /** Writes a new file first and only then removes the old copy. */
+    /** Writes a new file first and only then removes the old copy. Without room for both, the old copy stays. */
     private fun copyToMirror(context: Context, sav: File, dir: DocumentFile, old: DocumentFile?, leftOver: DocumentFile?): Boolean {
         fun write(doc: DocumentFile): Boolean {
             val out = context.contentResolver.openOutputStream(doc.uri, "wt") ?: return false
             out.use { sav.inputStream().use { input -> input.copyTo(it, 1 shl 16) } }
             return doc.length().let { it == 0L || it == sav.length() }
         }
-        leftOver?.delete()
+        // With no other copy there, one that could not get its name the last time is all there is.
+        if (old != null) leftOver?.delete()
         val part = dir.createFile("application/octet-stream", "${sav.name}.part")
-        if (part != null && runCatching { write(part) }.getOrDefault(false)) {
-            if ((old == null || old.delete()) && runCatching { part.renameTo(sav.name) }.getOrDefault(false)) return true
+        val whole = part != null && runCatching { write(part) }.getOrDefault(false)
+        if (!whole) part?.delete()
+        if (old != null && (!whole || !old.delete())) {
+            part?.delete()
+            return false
         }
-        // No room for both, or a provider that cannot rename.
-        val doc = dir.findFile(sav.name) ?: dir.createFile("application/octet-stream", sav.name) ?: return false
-        return write(doc).also { if (it) part?.delete() }
+        // A provider that cannot rename gets a second copy under the right name.
+        val named = whole && runCatching { part!!.renameTo(sav.name) }.getOrDefault(false)
+        val done = named || runCatching {
+            val doc = dir.createFile("application/octet-stream", sav.name)
+            doc != null && (write(doc) || run { doc.delete(); false })
+        }.getOrDefault(false)
+        if (done) {
+            if (!named) part?.delete()
+            if (old == null) leftOver?.delete()
+        }
+        return done
     }
 
     fun backupBytesUsed(filesDir: File): Long {

@@ -671,6 +671,14 @@ void test_saves_through_the_shims() {
     CHECK(call(fclose, {arena.read<std::uint32_t>(fp)}) == 0U && text(file) == "three");
     CHECK(text(file.string() + ".bak1") == "tw" && text(file.string() + ".bak2") == "one");
 
+    // A file that is cut where the game stopped writing.
+    CHECK(win32->bind(0x00606024U, "KERNEL32.dll", "SetEndOfFile"));
+    const auto cfg_name = heap.alloc_cstr("C:\\Users\\Player\\Documents\\config.cfg");
+    { std::ofstream(tmp / "docs" / "config.cfg") << "a long old text"; }
+    const std::uint32_t open = call(create, {cfg_name, 0xC0000000U, 0U, 0U, 3U, 0x80U, 0U});
+    CHECK(call(write, {open, heap.alloc_cstr("new"), 3U, count, 0U}) == 1U && call(0x00606024U, {open}) == 1U);
+    CHECK(call(close, {open}) == 1U && text(tmp / "docs" / "config.cfg") == "new");
+
     // CREATE_NEW leaves a file alone, OPEN_EXISTING and TRUNCATE_EXISTING make none.
     CHECK(call(create, {name, 0x40000000U, 0U, 0U, 1U, 0x80U, 0U}) == 0xFFFFFFFFU && call(error, {}) == 80U);
     const auto none = heap.alloc_cstr("C:\\Users\\Player\\Documents\\none.sav");
@@ -1061,14 +1069,21 @@ void test_native_png() {
     std::uintmax_t bytes = 0U;
     for (const auto& f : files()) bytes += std::filesystem::file_size(f);
     CHECK(bytes <= limits.most && files().size() == 2U);  // the ones used last are still there
-    CHECK(std::filesystem::exists(dir / "c") && !std::filesystem::exists(dir / "too-large"));
+    // Not "c": there is room for only two of the three that this run needs.
+    CHECK(std::filesystem::exists(dir / "a") && std::filesystem::exists(dir / "b") && !std::filesystem::exists(dir / "too-large"));
+    {
+        PictureCache cache(dir.string(), limits);
+        std::vector<std::uint8_t> c(60U, 3U);
+        cache.keep("c", c.data(), c.size());
+    }
+    CHECK(std::filesystem::exists(dir / "c") && files().size() == 2U);  // nobody needed those of the last run
     limits.keep_free = ~std::uint64_t{0U} / 2U;  // no space left: nothing new
     {
         PictureCache cache(dir.string(), limits);
         std::vector<std::uint8_t> d(8U, 4U);
         cache.keep("d", d.data(), d.size());
     }
-    CHECK(!std::filesystem::exists(dir / "d"));
+    CHECK(files().empty());  // and the old ones make room for everything else
     std::filesystem::remove_all(dir);
 }
 
@@ -1413,7 +1428,7 @@ void test_script_get() {
     CHECK(no_names == 1 && freed == 0 && holds({script::kInteger, 8U}));
     CHECK(get(global, 5U) == 0 && no_names == 2);
     CHECK(get(none) == 0 && no_names == 3);
-    CHECK(get(none, 666U, 0U, {}, script::kInAskParents) == 0 && no_names == 3);  // nobody would read the text
+    CHECK(get(none, 666U, 0U, {}, 0x0058F4B6U) == 0 && no_names == 4);  // also for a parent that is asked
 
     // The value that lay there goes with its last user.
     put(target.data + 4U, 1U);
@@ -1432,12 +1447,12 @@ void test_script_get() {
     parents_say = 0U;
     CHECK(get(none) == 1 && asked_parents == 1);
     parents_say = 2U;
-    CHECK(get(none) == 0 && asked_parents == 2 && no_names == 3);
+    CHECK(get(none) == 0 && asked_parents == 2 && no_names == 4);
     parents_say = 1U;
-    CHECK(get(none) == 0 && asked_parents == 3 && no_names == 4);
+    CHECK(get(none) == 0 && asked_parents == 3 && no_names == 5);
     CHECK(get(len) == 1 && asked_parents == 4 && holds({script::kInteger, 4U}));
     // A handler of the table that was asked itself is not for it.
-    CHECK(get(none, 0U, 0U, {script::kTable, grandparent}) == 0 && asked_parents == 4 && no_names == 5);
+    CHECK(get(none, 0U, 0U, {script::kTable, grandparent}) == 0 && asked_parents == 4 && no_names == 6);
 
     rt.request_stop();  // control goes elsewhere: no more is done
     script::g_ask_parents.store([](CpuState* s) { s->eip = Runtime::kFaultEip; });
@@ -1462,11 +1477,18 @@ void test_archive_search() {
     CHECK(arena.commit_range(0x00428000U, 0x7000U, &err));
     static std::uint32_t errors = 0U;
     static std::uint32_t error_text = 0U;
+    static bool stops = false;
     errors = 0U;
     const FnRow rows[2] = {{0x004280C0U, 0U,
                             [](CpuState* s) {
                                 ++errors;
-                                std::memcpy(&error_text, reinterpret_cast<const char*>(static_cast<std::uintptr_t>(s->arena_base)) + s->gpr[4] + 4U, 4U);
+                                const char* const top = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(s->arena_base)) + s->gpr[4];
+                                std::memcpy(&error_text, top + 4U, 4U);
+                                if (stops) {  // the game is ending: control does not come back here
+                                    s->eip = Runtime::kFaultEip;
+                                    return;
+                                }
+                                std::memcpy(&s->eip, top, 4U);
                                 s->gpr[0] = 77U;
                                 s->gpr[4] += 4U;
                             }},
@@ -1535,6 +1557,15 @@ void test_archive_search() {
             }
         }
     }
+    // The game ends while it notes the error: control must stay where that put it.
+    const std::uint32_t words[3] = {0x0040DEADU, path, 0U};
+    std::memcpy(arena.guest_ptr(path), "none", 5U);
+    std::memcpy(arena.guest_ptr(stack), words, sizeof(words));
+    cpu.gpr[4] = stack;
+    cpu.gpr[2] = info;
+    stops = true;
+    rt.hooks()->dispatch(&cpu, 0x0042EBF0U);
+    CHECK(cpu.eip == Runtime::kFaultEip);
 }
 
 void test_picture_pixels() {

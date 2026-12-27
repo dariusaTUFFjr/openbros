@@ -3,7 +3,7 @@
   PC-side Battle Brothers ARM64 preparation script for OpenBros (`openbros-prepared.zip`).
   Hashes all 3 DRM-free GOG binaries (`BattleBrothers.exe`, `msvcp140.dll`, `vcruntime140.dll`),
   rejects SteamStub/encrypted binaries, generates `manifest.json` with SHA-256 digests for every
-  compiled ARM64 `.so` + `.key` + optional `obs_pgo.txt`, and packages `openbros-prepared.zip`.
+  compiled ARM64 `.so` + optional `obs_pgo.txt`, and packages `openbros-prepared.zip`.
 
 .EXAMPLE
   .\tools\prepare_for_phone.ps1 -GameDir "C:\GOG Games\Battle Brothers" -CacheDir ".\arm64_cache" -OutZip ".\openbros-prepared.zip"
@@ -104,7 +104,7 @@ try {
     $fileHashes = [ordered]@{}
     if (-not [string]::IsNullOrWhiteSpace($CacheDir) -and (Test-Path -LiteralPath $CacheDir)) {
         $parts = @(Get-ChildItem -LiteralPath $CacheDir -File | Where-Object {
-            $_.Name -match '^(batch_(bb|msvcp140|vcruntime140)_O\d+_\d+\.so|(bb_exe|msvcp140|vcruntime140)_(w|hot_)\d+\.(so|key))$'
+            $_.Name -match "^batch_(bb|msvcp140|vcruntime140)_O${OptLevel}_\d+\.so`$"
         } | Sort-Object Name)
         foreach ($p in $parts) {
             Copy-Item -LiteralPath $p.FullName -Destination (Join-Path $staging $p.Name)
@@ -114,8 +114,10 @@ try {
     }
 
     foreach ($image in @("bb", "msvcp140", "vcruntime140")) {
-        if (-not ($fileHashes.Keys | Where-Object { $_ -like "batch_${image}_*.so" -or $_ -match "^(${image}|${image}_exe)_.*\.so$" })) {
-            throw "No translated ARM64 code for '$image'. Pass -RunWslCrossCompile, or -CacheDir with a finished ARM64 cache. No zip was created."
+        # The translator writes the mark when every part of a file is there.
+        $finished = -not [string]::IsNullOrWhiteSpace($CacheDir) -and (Test-Path -LiteralPath (Join-Path $CacheDir "batch_${image}_O${OptLevel}.done"))
+        if (-not $finished -or -not ($fileHashes.Keys | Where-Object { $_ -like "batch_${image}_*.so" })) {
+            throw "No finished translated ARM64 code for '$image'. Pass -RunWslCrossCompile, or -CacheDir with a finished ARM64 cache. No zip was created."
         }
     }
 

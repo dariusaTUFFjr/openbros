@@ -264,6 +264,7 @@ Lifted double_shift(Ctx& c, const DInsn32& d) {
     Value* one = cint(a, 1);
     Value* cf = left ? c.B.CreateAnd(c.B.CreateLShr(a, c.B.CreateSub(cint(a, n), cnt)), one)
                      : c.B.CreateAnd(c.B.CreateLShr(a, c.B.CreateSub(cnt, one)), one);
+    if (n == 16U) cf = c.B.CreateFreeze(cf);  // for a count above 16 any value will do, but it must be one
     set_flag_if(c, CF, nz, cf);
     set_flag_if(c, OF, nz, c.B.CreateXor(c.B.CreateLShr(a, n - 1), c.B.CreateLShr(r, n - 1)));
     Value* zf = c.flag(ZF);
@@ -316,12 +317,17 @@ Lifted muldiv(Ctx& c, const DInsn32& d) {
     Value* dividend = c.B.CreateOr(c.B.CreateShl(c.B.CreateZExt(hi, w), n), c.B.CreateZExt(lo, w));
     Value* divisor = ext(src);
     Value* zero = c.B.CreateICmpEQ(src, cint(src, 0));
+    if (sgn) {  // the one quotient that does not even fit the double width
+        Value* smallest = llvm::ConstantInt::get(w, llvm::APInt::getSignedMinValue(2U * n));
+        zero = c.B.CreateOr(zero, c.B.CreateAnd(c.B.CreateICmpEQ(dividend, smallest),
+                                                c.B.CreateICmpEQ(divisor, llvm::ConstantInt::getSigned(w, -1))));
+    }
     llvm::BasicBlock* de = llvm::BasicBlock::Create(c.C, "div_error", c.F);
     llvm::BasicBlock* ok = llvm::BasicBlock::Create(c.C, "div_ok", c.F);
     llvm::BasicBlock* ok2 = llvm::BasicBlock::Create(c.C, "div_fits", c.F);
     c.B.CreateCondBr(zero, de, ok);
     c.B.SetInsertPoint(de);
-    c.emit_unsupported(d.va, "#DE divide by zero");
+    c.emit_unsupported(d.va, "#DE divide by zero, or by -1");
     c.B.SetInsertPoint(ok);
     Value* q = sgn ? c.B.CreateSDiv(dividend, divisor) : c.B.CreateUDiv(dividend, divisor);
     Value* r = sgn ? c.B.CreateSRem(dividend, divisor) : c.B.CreateURem(dividend, divisor);
@@ -539,10 +545,13 @@ Lifted lift_int(Ctx& c, const DInsn32& d) {
                                         llvm::AtomicOrdering::SequentiallyConsistent);
             } else {
                 old = c.read(d, 0);
-                c.write(d, 0, B.CreateAdd(old, src));
             }
-            c.set_add_flags(old, src, B.CreateAdd(old, src));
+            Value* sum = B.CreateAdd(old, src);
+            c.set_add_flags(old, src, sum);
+            const bool in_register = d.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER;
+            if (!in_register && !is_lock(d)) c.write(d, 0, sum);  // its address may use the other register
             c.write(d, 1, old);
+            if (in_register) c.write(d, 0, sum);  // last: both may be the same one
             return Lifted::yes;
         }
         case ZYDIS_MNEMONIC_CMPXCHG: {

@@ -83,7 +83,15 @@
 
     // Changes that wait a moment for more taps. Whatever leaves the page sends them first.
     var waiting = [];
-    function flush() { waiting.splice(0).forEach(function (f) { f(); }); }
+    function flush() {
+        leaveField(root);
+        waiting.splice(0).forEach(function (f) { f(); });
+    }
+    // A text counts when its field is left, and one that goes away with its page is not left by itself.
+    function leaveField(within) {
+        var field = document.activeElement;
+        if (field && within && field !== within && within.contains(field)) field.blur();
+    }
 
     // A number with - and +, which repeat while held, and to type into.
     function number(value, set, opt) {
@@ -111,6 +119,7 @@
             commit(true);
         }
         field.onchange = field.onblur = function () {
+            if (field.value === show(value)) { if (waiting.indexOf(send) >= 0) send(); return; } // what is shown may be rounded
             var v = opt.float ? parseFloat(field.value) : parseInt(field.value, 10);
             if (!isNaN(v)) value = Math.min(max, Math.max(min, v));
             field.value = show(value);
@@ -145,6 +154,7 @@
     }
     function textField(value, set, area) {
         var f = el(area ? 'textarea' : 'input', { value: value, spellcheck: false });
+        value = f.value; // a field has its own line ends
         f.onchange = f.onblur = function () { if (f.value !== value) { value = f.value; set(value); } };
         if (!area) f.onkeydown = function (e) { if (e.keyCode === 13) f.blur(); };
         return f;
@@ -336,7 +346,7 @@
         sheets.push(veil);
         return veil;
     }
-    function closeSheet() { var s = sheets.pop(); if (s) s.remove(); return !!s; }
+    function closeSheet() { var s = sheets.pop(); if (s) { leaveField(s); s.remove(); } return !!s; }
     function confirm(title, message, yes, action) {
         sheet(title, null, el('div.t', null, message), [button(yes, function () { closeSheet(); action(); }, 'main')]);
     }
@@ -344,7 +354,6 @@
     // ---- State ----
 
     function bro() { return S.bro; }
-    function here() { return S && S.id; }
     function fail(e) {
         console.warn('OpenBreditor: ' + e.message);
         toast(e.message, true);
@@ -553,7 +562,8 @@
         var picture = new Image();
         picture.onload = function () {
             var w = picture.naturalWidth, h = picture.naturalHeight, canvas = document.createElement('canvas');
-            if (!w || !h || w * h > 65536 || !box.isConnected) return;
+            if (!box.isConnected) return;
+            if (!w || !h || w * h > 65536) { fill(box, face(b).firstChild); return; }
             canvas.width = w; canvas.height = h;
             var g = canvas.getContext('2d');
             g.drawImage(picture, 0, 0);
@@ -569,9 +579,68 @@
                 if (box.isConnected) fill(box, face(b).firstChild);
             });
         };
+        picture.onerror = function () { if (box.isConnected) fill(box, face(b).firstChild); };
         // The address of the page itself: only its pictures can be read.
         picture.src = location.origin + '/procedural/' + wanted;
         return box;
+    }
+    // What one sees of a picture, in its own pixels. The feet end where the body does: a weapon may hang lower.
+    function seen(picture) {
+        var w = picture.naturalWidth, h = picture.naturalHeight, c = document.createElement('canvas');
+        if (!w || !h || w * h > 262144) return null;
+        c.width = w; c.height = h;
+        var g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(picture, 0, 0);
+        var d = g.getImageData(0, 0, w, h).data, rows = [], most = 0, left = w, right = 0, top = -1, end = h;
+        for (var y = 0; y < h; ++y) {
+            var n = 0;
+            for (var x = 0; x < w; ++x) if (d[4 * (y * w + x) + 3] > 100) { ++n; if (x < left) left = x; if (x >= right) right = x + 1; }
+            rows.push(n);
+            most = Math.max(most, n);
+            if (top < 0 && n > 2) top = y;
+        }
+        while (end > 0 && rows[end - 1] < Math.max(3, 0.3 * most)) --end;
+        return end > top && top >= 0 ? { left: left, right: right, top: top, end: end } : null;
+    }
+    // Every man in the list has the same scale and stands on the same line. The game's pictures have margins of many
+    // sizes, so that a man with a wide helmet was smaller than the others.
+    var sizing = 0;
+    function sizeMen() {
+        sizing = 0;
+        var list = Object.keys(men).map(function (id) { return men[id]; }).filter(function (m) { return m.seen; });
+        var box = list.length && list[0].box.querySelector('.face'), W = box && box.clientWidth, H = box && box.clientHeight;
+        if (!W || !H) { list.forEach(showNew); return; }
+        function fits(m) { return Math.min(W / (m.seen.right - m.seen.left), H / (m.seen.end - m.seen.top)); }
+        var all = list.map(fits).sort(function (a, b) { return a - b; });
+        // The largest man decides, unless he is a giant: that one alone is drawn smaller.
+        var scale = Math.max(all[0], 0.8 * all[all.length >> 1]);
+        list.forEach(function (m) {
+            var k = Math.min(scale, fits(m)), s = m.picture.style;
+            s.width = m.picture.naturalWidth * k + 'px'; s.height = m.picture.naturalHeight * k + 'px';
+            s.left = (W - (m.seen.left + m.seen.right) * k) / 2 + 'px'; s.top = H - m.seen.end * k + 'px';
+            showNew(m);
+        });
+    }
+    function showNew(man) {
+        man.picture.style.opacity = '';
+        if (man.last) man.last.remove();
+        man.last = null;
+    }
+    function sizeSoon() { if (!sizing) sizing = setTimeout(sizeMen, 30); }
+    // His last picture stays until the new one is ready.
+    function measured(man, b, last) {
+        var picture = man.picture = img(undefined);
+        picture.style.opacity = 0; // until its size is known
+        picture.onload = function () {
+            try { man.seen = seen(picture); } catch (e) { man.seen = null; }
+            if (!man.seen) showNew(man);
+            sizeSoon();
+        };
+        picture.onerror = function () { if (man.last) picture.remove(); else picture.style.opacity = ''; };
+        man.last = last && (last.last || last.picture);
+        // The address of the page itself: only its pictures can be read.
+        picture.src = location.origin + '/procedural/' + shot(b);
+        return el('div.face', null, man.last || null, picture);
     }
     // Only what is different is drawn again: a large company has many pictures.
     var men = {};
@@ -588,13 +657,15 @@
                     S.id = b.id; S.slot = null;
                     drawRoster();
                     reload(true).catch(fail);
-                } }, face(b), el('div.n', null, b.name), el('div.l', null, String(b.level))) };
+                } }, el('div.n', null, b.name), el('div.l', null, String(b.level))) };
+                man.box.insertBefore(measured(man, b, old[b.id]), man.box.firstChild);
             }
             man.box.classList.toggle('on', b.id === S.id);
             men[b.id] = man;
             return man.box;
         });
         if (list.length !== roster.children.length || list.some(function (e, i) { return roster.children[i] !== e; })) { fill(roster, list); roster.scrollTop = top; }
+        sizeSoon();
         // Someone new is at the end of the list.
         var now = men[S.id] && men[S.id].box;
         if (now && (now.offsetTop < roster.scrollTop || now.offsetTop + now.offsetHeight > roster.scrollTop + roster.clientHeight + 2)) roster.scrollTop = now.offsetTop;
@@ -760,19 +831,30 @@
     function valueSheet(item, worn) {
         var body = el('div', null, loadingNote('...'));
         sheet(item.name, img(ITEMS + item.icon, 'ic'), body, []);
-        ask('itemValues', { id: worn ? S.bro.brief.id : null, item: item.id }).then(function (values) {
+        function values() { return ask('itemValues', { id: worn ? S.bro.brief.id : null, item: item.id }); }
+        function show(values) {
             fill(body, el('div.s.dim', { style: 'margin-bottom:.4em' }, 'These are the values that the game saves for this item.' + (values.length < 4 ? ' Named items have more.' : '')),
                 values.map(function (v) {
                     return valueRow(v, function (value) { edit('setItemValue', { id: worn ? S.bro.brief.id : null, item: item.id, key: v.key, value: value, label: item.name }).then(function (good) {
                         // The item is another one after an edit that was taken back.
-                        if (!good) while (closeSheet());
-                    }); });
+                        if (!good) { while (closeSheet()); return; }
+                        // One value can change another, such as the condition and its highest.
+                        v.value = value;
+                        return ask_again(values);
+                    }).catch(fail); });
                 }));
-        }).catch(function (e) { fill(body, loadingNote(e.message)); });
+        }
+        function ask_again(old) {
+            return values().then(function (now) {
+                var same = now.length === old.length && now.every(function (n, i) { return n.key === old[i].key && (n.value === old[i].value || Math.abs(n.value - old[i].value) < 1e-3); });
+                if (!same && body.isConnected) show(now);
+            });
+        }
+        values().then(show).catch(function (e) { fill(body, loadingNote(e.message)); });
     }
     function valueRow(v, set) {
         var field = v.kind === 'bool' ? toggle(v.value, set) : v.kind === 'string' ? textField(v.value, set)
-            : number(v.value, set, { float: v.kind === 'float', step: v.kind === 'float' && Math.abs(v.value) < 5 ? 0.05 : 1 });
+            : number(v.value, set, { min: -2147483647, max: 2147483647, float: v.kind === 'float', step: v.kind === 'float' && Math.abs(v.value) < 5 ? 0.05 : 1 });
         if (v.kind === 'string') field = el('div', { style: 'width:50%' }, field);
         return el('div.card.between', { style: 'margin-bottom:.35em' }, el('span.t', null, words(v.key)), field);
     }
@@ -805,7 +887,7 @@
         function setText(key) { return function (v) { edit('setText', { key: key, value: v, label: key }); }; }
         fill(page,
             el('div.panel.grow', null, el('h2', null, 'Attributes and Talents'), el('div.scroll', null, el('div.cards.talents', null, cards),
-                el('h2', null, 'Story'), textField(plain(b.story ? b.story.text.replace(/^\{|\}$/g, '') : ''), setText('story'), true))),
+                el('h2', null, 'Story'), textField(b.story ? b.story.text.replace(/^\{([^{}|]*)\}$/, '$1') : '', setText('story'), true))),
             el('div.panel.side2', null, el('div.scroll', null,
                 el('div.row', { style: 'margin:.2em 0 .6em' }, el('div.grow', null, el('div.s.dim', null, 'Name'), textField(b.brief.name, setText('name'))),
                     el('div.grow', null, el('div.s.dim', null, 'Title'), textField(b.brief.title, setText('title')))), side)));
@@ -1030,12 +1112,17 @@
                 return el('div.card', { style: 'margin-bottom:.4em' }, img(ICONS + c.icon + '.png', 'ic'), el('div.x', null, el('div.t', null, c.name)), number(c.value, function (v) {
                     S.changed = true;
                     ask('setCompany', { key: c.key, value: v }).then(function (now) { if (now !== v) { toast('The company can have ' + now + ' at most.'); draw(true); } }).catch(fail);
-                }, { min: 0, step: c.key === 'Money' ? 100 : 5 }));
+                }, { min: 0, max: 2000000000, step: c.key === 'Money' ? 100 : 5 }));
             }));
         }).catch(fail);
         var id = b.brief.id;
         ask('more', { id: id }).then(function (r) {
-            if (S && S.id === id) S.id = b.brief.id = r.id;
+            if (S && S.id === id && r.id !== id) { // he was put back, as another one
+                S.bros.forEach(function (x) { if (x.id === id) x.id = r.id; });
+                S.id = b.brief.id = r.id;
+                pictureOf[r.id] = ++pictures;
+                drawRoster();
+            }
             if (!right.isConnected) return;
             fill(right, el('div.s.dim', null, 'Everything else that the save keeps, by its name in the game. Names from mods appear here on their own.'), r.groups.map(function (g) {
                 return el('div', null, el('h2', null, g.name), g.problem ? el('div.t.dim', null, g.problem) : g.values.map(function (v) {
@@ -1064,13 +1151,14 @@
                 if (!name) { toast('The save needs a name.', true); return; }
                 field.blur(); // the phone's keyboard goes
                 closeSheet();
-                if (saves && there && !own(there)) confirm('Replace ' + there.file + '?', 'That save is of ' + (there.company || 'another company') + ', not of ' + S.company + '.', 'Replace', function () { write(name); });
+                // Only the save that was loaded is replaced without asking.
+                if (there && !(own(there) && saveName && name.toLowerCase() === saveName.toLowerCase())) confirm('Replace ' + there.file + '?', own(there) ? 'There is a save of ' + S.company + ' with this name already.' : 'That save is of ' + (there.company || 'another company') + ', not of ' + S.company + '.', 'Replace', function () { write(name); });
                 else write(name);
             }
             sheet('Save the Company', null, el('div', null, el('div.t', { style: 'margin-bottom:.5em' }, 'A save with this name is replaced. If save backups are on in the options of OpenBros, its last three versions stay under Saved Games.'), field), [button('Save', done, 'main')]);
         });
     }
-    function clean(name) { return String(name || '').replace(/[\\/:*?"<>|]/g, '').trim(); }
+    function clean(name) { return String(name || '').replace(/[\\/:*?"<>|]/g, '').replace(/^[. ]+|[. ]+$/g, ''); }
     function write(name) {
         leaveLook();
         S.changed = false; // an edit that comes while it is written counts again
@@ -1088,6 +1176,7 @@
         // As many whole brothers as there is room for.
         var em = parseFloat(getComputedStyle(root).fontSize), room = roster.clientHeight, count = Math.max(1, Math.floor((room + .6 * em) / (8.6 * em)));
         roster.style.setProperty('--man', (room - (count - 1) * .6 * em) / count + 'px');
+        sizeSoon();
         fitSoon(true);
     }
     function open() {
@@ -1126,6 +1215,8 @@
     }
     function close(now) {
         if (!root) return;
+        clearTimeout(sizing);
+        sizing = 0;
         if (!now) { flush(); if (S.bareOn) leaveLook(); ask('close').catch(function () {}); }
         waiting = [];
         sheets = [];

@@ -105,6 +105,7 @@ public:
         for (char c : sv) {
             out.push_back(c == '\\' ? '/' : obs::platform::ascii_lower(c));
         }
+        out.erase(std::unique(out.begin(), out.end(), [](char a, char b) { return a == '/' && b == '/'; }), out.end());
         while (!out.empty() && out.front() == '/') out.erase(out.begin());
         if (out.rfind("data/", 0) == 0) {
             out.erase(0U, 5U);
@@ -302,7 +303,9 @@ private:
 
         // Sizes come from the archive: never allocate more than it can hold or an asset can need.
         in.seekg(0, std::ios::end);
-        const std::uint64_t file_size = static_cast<std::uint64_t>(in.tellg());
+        const std::int64_t end = in.tellg();
+        if (end < 0) return false;
+        const std::uint64_t file_size = static_cast<std::uint64_t>(end);
         if (data_off + loc.comp_size > file_size || loc.uncomp_size > kMaxAssetBytes) return false;
 
         // Deflate never needs much more than it gives: enough for the first `want` bytes, if only those count.

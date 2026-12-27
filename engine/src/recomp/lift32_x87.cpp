@@ -27,26 +27,29 @@ Value* load_fp_mem(Ctx& c, const DInsn32& d, const ZydisDecodedOperand& o) {
         return B.CreateBitCast(raw, B.getDoubleTy());
     }
     if (o.size == 80U) {
-        // 80-bit extended precision: approximate to IEEE-754 double (mantissa 64-bit + 15-bit exp).
+        // 80-bit extended precision, rounded to a double: the 64 bits of the mantissa, times a power of two.
         Value* mant = c.load(addr, 64U);
         Value* exp_s = c.load(B.CreateAdd(addr, B.getInt32(8U)), 16U);
-        Value* sign = B.CreateLShr(exp_s, 15U);
-        Value* exp15 = B.CreateAnd(exp_s, B.getInt16(0x7FFFU));
-        Value* is_zero = B.CreateAnd(B.CreateICmpEQ(exp15, B.getInt16(0)),
-                                     B.CreateICmpEQ(mant, B.getInt64(0)));
-        Value* exp_adj = B.CreateSub(B.CreateZExt(exp15, B.getInt32Ty()), B.getInt32(16383 - 1023));
-        Value* exp_clamped = B.CreateSelect(B.CreateICmpSLT(exp_adj, B.getInt32(0)), B.getInt32(0),
-                             B.CreateSelect(B.CreateICmpSGT(exp_adj, B.getInt32(2047)), B.getInt32(2047), exp_adj));
-        Value* frac52 = B.CreateAnd(B.CreateLShr(mant, 11U), B.getInt64((1ULL << 52U) - 1ULL));
-        // Out of double range: infinity (or NaN, kept from the source) and zero.
-        Value* src_special = B.CreateICmpEQ(exp15, B.getInt16(0x7FFFU));
-        Value* overflow = B.CreateAnd(B.CreateNot(src_special), B.CreateICmpSGT(exp_adj, B.getInt32(2046)));
-        Value* underflow = B.CreateICmpSLT(exp_adj, B.getInt32(1));
-        frac52 = B.CreateSelect(B.CreateOr(overflow, underflow), B.getInt64(0), frac52);
-        Value* bits = B.CreateOr(B.CreateShl(B.CreateZExt(sign, B.getInt64Ty()), 63U),
-                      B.CreateOr(B.CreateShl(B.CreateZExt(exp_clamped, B.getInt64Ty()), 52U), frac52));
-        Value* zero_bits = B.CreateShl(B.CreateZExt(sign, B.getInt64Ty()), 63U);
-        return B.CreateBitCast(B.CreateSelect(is_zero, zero_bits, bits), B.getDoubleTy());
+        Value* sign = B.CreateShl(B.CreateZExt(B.CreateLShr(exp_s, 15U), B.getInt64Ty()), 63U);
+        Value* exp15 = B.CreateZExt(B.CreateAnd(exp_s, B.getInt16(0x7FFFU)), B.getInt32Ty());
+        Value* power = B.CreateSub(exp15, B.getInt32(16383 + 63));
+        power = B.CreateBinaryIntrinsic(llvm::Intrinsic::smax, power, B.getInt32(-1200));  // zero from there on
+        power = B.CreateBinaryIntrinsic(llvm::Intrinsic::smin, power, B.getInt32(1100));   // infinity
+        // In two steps, because one factor alone could be out of range.
+        const auto two_to = [&B](Value* n) {
+            Value* biased = B.CreateZExt(B.CreateAdd(n, B.getInt32(1023)), B.getInt64Ty());
+            return B.CreateBitCast(B.CreateShl(biased, 52U), B.getDoubleTy());
+        };
+        Value* half = B.CreateAShr(power, 1U);
+        Value* finite = B.CreateFMul(B.CreateFMul(B.CreateUIToFP(mant, B.getDoubleTy()), two_to(half)),
+                                     two_to(B.CreateSub(power, half)));
+        // Infinity and NaN: the upper bits are kept, and a NaN stays one.
+        Value* frac = B.CreateAnd(mant, B.getInt64((1ULL << 63U) - 1ULL));
+        Value* quiet = B.CreateSelect(B.CreateICmpNE(frac, B.getInt64(0)), B.getInt64(1ULL << 51U), B.getInt64(0));
+        Value* special = B.CreateOr(B.CreateOr(B.getInt64(0x7FFULL << 52U), quiet), B.CreateLShr(frac, 11U));
+        Value* bits = B.CreateSelect(B.CreateICmpEQ(exp15, B.getInt32(0x7FFF)), special,
+                                     B.CreateBitCast(finite, B.getInt64Ty()));
+        return B.CreateBitCast(B.CreateOr(sign, bits), B.getDoubleTy());
     }
     return nullptr;
 }

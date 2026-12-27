@@ -184,6 +184,32 @@ void main() {
     const std::string vs_es = obs::graphics::translate_glsl130_to_es320(kQuadVs, obs::graphics::ShaderStage::vertex);
     const std::string fs_es = obs::graphics::translate_glsl130_to_es320(kQuadFs, obs::graphics::ShaderStage::fragment);
     const std::string s1_es = obs::graphics::translate_glsl130_to_es320(kOffsetFs, obs::graphics::ShaderStage::fragment);
+    // What a mod's shader may do on a PC: an extension, lists of names, whole numbers for fractions, and one name for both.
+    const std::string kModFs = R"(
+#version 130
+#extension GL_ARB_shader_texture_lod : enable
+uniform sampler2D u_mask;
+varying vec4 v_tint;
+int steps(int n) {
+    int i = 0, last = n * 2;
+    if (i < 4) i = last + 1;
+    return i;
+}
+float half_of(float n, float m) {
+    float a = 1, b = m / 2, i = 3;
+    return n * 2 - a + b - i;
+}
+void main() {
+    vec4 hit = texture2DLod(u_mask, gl_FragCoord.xy, 2);
+    if (hit.r > 0) hit.a = 1;
+    gl_FragColor = hit * half_of(v_tint.r, float(steps(3)));
+}
+)";
+    const std::string mod_es = obs::graphics::translate_glsl130_to_es320(kModFs, obs::graphics::ShaderStage::fragment);
+    CHECK(mod_es.find("#extension") == std::string::npos);
+    CHECK(mod_es.find("i < 4)") != std::string::npos && mod_es.find("last + 1;") != std::string::npos);
+    CHECK(mod_es.find("textureLod(u_mask, gl_FragCoord.xy, 2.0)") != std::string::npos);
+    CHECK(mod_es.find("a = 1.0, b = m / 2.0, i = 3.0;") != std::string::npos);
 
     CHECK(vs_es.find("#version 320 es") == 0U);
     CHECK(vs_es.find("layout(location = 0) in vec4 a_position;") != std::string::npos);
@@ -249,6 +275,7 @@ void main() {
     };
 
     compile_and_link("compat_quad", kQuadVs, kQuadFs);
+    compile_and_link("mod", kQuadVs, kModFs);
 
     // If `--shaders-dir` is supplied (e.g., all 17 real shaders extracted from data_001.dat),
     // compile & link EVERY real Battle Brothers shader pair in BOTH compat & core preambles!

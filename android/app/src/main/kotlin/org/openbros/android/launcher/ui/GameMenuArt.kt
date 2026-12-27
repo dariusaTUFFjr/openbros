@@ -69,7 +69,7 @@ data class GameMenuArt(
             try {
                 fun <T> read(path: String, decode: (File, InputStream) -> T?): T? = archives.firstNotNullOfOrNull { (file, zip) ->
                     runCatching {
-                        zip.getEntry(path)?.let { entry -> zip.getInputStream(entry).use { decode(file, it) } }
+                        zip.getEntry(path)?.takeIf { it.size < 64_000_000 }?.let { entry -> zip.getInputStream(entry).use { decode(file, it) } }
                     }.getOrNull()
                 }
 

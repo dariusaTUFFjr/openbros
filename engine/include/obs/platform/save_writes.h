@@ -36,14 +36,13 @@ public:
     std::function<void(const std::string& file_name)> on_failed;
 
     [[nodiscard]] static bool is_save(const std::string& path) {
-        std::string ext = std::filesystem::path(path).extension().string();
-        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return ext == ".sav";
+        return lower(std::filesystem::path(path).extension().string()) == ".sav";
     }
 
     // Our own files beside the saves: the game lists every file there.
     [[nodiscard]] static bool is_own_file(const std::string& name) {
-        return name.find(".sav.bak") != std::string::npos || name.ends_with(kUnfinished);
+        const std::string n = lower(name);
+        return n.find(".sav.bak") != std::string::npos || n.ends_with(kUnfinished);
     }
 
     [[nodiscard]] static std::filesystem::path backup_path(const std::filesystem::path& target, int index) {
@@ -55,7 +54,7 @@ public:
     // Like `fopen`, for any file. `mode` is one of `fopen`'s.
     [[nodiscard]] std::FILE* open(const std::string& path, const std::string& mode) {
         if (mode.find_first_of("wa+") == std::string::npos || !is_save(path)) return std::fopen(path.c_str(), mode.c_str());
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         for (const auto& [_, w] : open_) {
             if (w.path == path) {
                 errno = EBUSY;
@@ -69,6 +68,7 @@ public:
             if (std::filesystem::is_regular_file(path, ec)) {
                 if (!std::filesystem::copy_file(path, tmp, std::filesystem::copy_options::overwrite_existing, ec)) {
                     std::filesystem::remove(tmp, ec);
+                    lock.unlock();  // whoever is told may ask `busy`
                     report(path);
                     errno = ENOSPC;
                     return nullptr;
@@ -91,7 +91,7 @@ public:
 
     // Like `fclose`, for any file. A save that is not `finished` is thrown away. False: it was not stored.
     bool close(std::FILE* fp, bool finished = true) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         const auto it = open_.find(fp);
         if (it == open_.end()) return std::fclose(fp) == 0;
         const std::string path = it->second.path;
@@ -112,9 +112,17 @@ public:
         }
         if (!ok) {
             std::filesystem::remove(tmp, ec);
+            lock.unlock();
             if (finished) report(path);
         }
         return ok;
+    }
+
+    // The game deletes a file. A save stays as a backup, which the launcher can bring back.
+    void keep_before_delete(const std::string& path) {
+        if (!is_save(path) || !keep_backups.load()) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        keep_old(path);
     }
 
     // Whether the game is writing a save right now.
@@ -128,7 +136,7 @@ public:
         std::error_code ec;
         std::vector<std::filesystem::path> old;
         for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = it->path().filename().string();
+            const std::string name = lower(it->path().filename().string());
             if (name.ends_with(std::string(".sav") + kUnfinished) || name.ends_with(".sav.bak_tmp")) old.push_back(it->path());
         }
         for (const auto& p : old) std::filesystem::remove(p, ec);
@@ -139,6 +147,11 @@ private:
         std::string path;
         bool failed = false;
     };
+
+    [[nodiscard]] static std::string lower(std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
 
     void report(const std::string& path) const {
         if (on_failed) on_failed(std::filesystem::path(path).filename().string());
@@ -159,13 +172,24 @@ private:
         if (!std::filesystem::is_regular_file(path, ec) || std::filesystem::file_size(path, ec) == 0U) return;
         int free_slot = 1;  // up to the first gap: nothing older is lost without need
         while (free_slot < 3 && std::filesystem::exists(backup_path(path, free_slot), ec)) ++free_slot;
-        std::filesystem::remove(backup_path(path, free_slot), ec);
-        for (int i = free_slot; i > 1; --i) std::filesystem::rename(backup_path(path, i - 1), backup_path(path, i), ec);
-        std::filesystem::create_hard_link(path, backup_path(path, 1), ec);
-        if (!ec) return;
-        ec.clear();
-        std::filesystem::copy_file(path, backup_path(path, 1), ec);
-        if (ec) std::filesystem::remove(backup_path(path, 1), ec);
+        // The new backup first, under another name: without it, the older ones stay as they are.
+        std::filesystem::path fresh = path;
+        fresh += ".bak_tmp";
+        std::filesystem::remove(fresh, ec);
+        std::filesystem::create_hard_link(path, fresh, ec);
+        if (ec && !std::filesystem::copy_file(path, fresh, ec)) {
+            std::filesystem::remove(fresh, ec);
+            return;
+        }
+        for (int i = free_slot; i > 1; --i) {
+            std::filesystem::rename(backup_path(path, i - 1), backup_path(path, i), ec);
+            if (ec) {
+                std::filesystem::remove(fresh, ec);
+                return;
+            }
+        }
+        std::filesystem::rename(fresh, backup_path(path, 1), ec);
+        if (ec) std::filesystem::remove(fresh, ec);
     }
 
     static void sync_directory(const std::filesystem::path& path) {

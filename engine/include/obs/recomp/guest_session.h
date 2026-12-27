@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -58,11 +59,8 @@
 #include "obs/recomp/teb32.h"
 #include "obs/recomp/tile_info.h"
 #include "obs/platform/save_writes.h"
+#include "obs/platform/processor.h"
 #include "obs/platform/saved_resolution.h"
-
-#if defined(__aarch64__) && defined(__linux__)
-#include <sys/auxv.h>
-#endif
 
 namespace obs::recomp {
 
@@ -73,6 +71,7 @@ struct GuestSessionConfig {
     std::string picture_cache_dir;  // For the unpacked pixels of large pictures. Empty: none are kept
     bool auto_fire_registration_finished = false;
     bool backup_saves = true;      // Keep `.bak1`..`.bak3` of a `.sav` the game overwrites
+    bool native_code = true;       // Off: the game's own code in place of every `native_*.h`
 };
 
 // Things the player should hear about while the game goes on. The numbers are part of the bridge to the app.
@@ -90,6 +89,7 @@ struct GuestSessionCallbacks {
     std::function<void(const shim::CombatHapticPulse& pulse)> on_haptic_pulse;
     std::function<void(std::size_t frame_index)> on_after_swap_buffers;
     std::function<void(const std::string& reason)> on_stop;
+    std::function<bool()> page_runs;                   // false while the page cannot answer; asked on the game thread
     std::function<void(bool running)> on_guest_thread;  // on each worker thread, as it starts and ends
 };
 
@@ -241,6 +241,10 @@ public:
                             [&](std::string_view a) { cbs_.on_trigger_event(name, std::string(a)); });
         };
         coherent_->on_resolve_call = cbs_.on_resolve_call;
+        coherent_->page_runs = cbs_.page_runs;
+        coherent_->on_no_main_menu = [this] {
+            trigger_stop("The game's menus no longer answered, so the game was closed. Your last save is kept.");
+        };
 
         shim::Win32Config wcfg{};
         wcfg.install_host_dir = cfg.install_dir;
@@ -330,7 +334,7 @@ public:
         }
 
         for (const auto& lp : pes_) {
-            if (lp.base == 0x10100000U) native_crt::install(*rt_, lp.exports_by_name);
+            if (lp.base == 0x10100000U && cfg.native_code) native_crt::install(*rt_, lp.exports_by_name);
         }
 
         // 7. Load pre-compiled `.so` batches from `cfg.recomp_cache_dir` (if directory exists).
@@ -340,17 +344,19 @@ public:
                 if (error) *error = load_err;
                 return false;
             }
-            (void)native_image::install(*rt_, arena_, *heap_);
-            if (!cfg.picture_cache_dir.empty()) {
+            if (cfg.native_code) (void)native_image::install(*rt_, arena_, *heap_);
+            if (cfg.native_code && !cfg.picture_cache_dir.empty()) {
                 pictures_ = std::make_unique<PictureCache>(cfg.picture_cache_dir);
                 native_image::use_cache(pictures_.get());
             }
             if (known_game()) {
-                (void)native_archive::install(*rt_, arena_);
-                (void)native_sprite_sort::install(*rt_, arena_);
-                (void)native_sprite_quad::install(*rt_, arena_);
-                (void)native_map_walk::install(*rt_, arena_);
-                (void)native_script_get::install(*rt_, arena_);
+                if (cfg.native_code) {
+                    (void)native_archive::install(*rt_, arena_);
+                    (void)native_sprite_sort::install(*rt_, arena_);
+                    (void)native_sprite_quad::install(*rt_, arena_);
+                    (void)native_map_walk::install(*rt_, arena_);
+                    (void)native_script_get::install(*rt_, arena_);
+                }
                 hide_cursor_before_drawing();
                 nap_while_loading();
                 mark_no_tile_for_fingers(input_hub, gles);
@@ -385,15 +391,10 @@ public:
             if (error) *error = "No pre-translated batch_*.so files found in " + cache_dir;
             return false;
         }
-#if defined(__aarch64__) && defined(__linux__)
-        // Translated code uses the memory instructions of ARMv8.1 and 8.3; without them it would just crash.
-        constexpr unsigned long kAtomics = 1UL << 8U;
-        constexpr unsigned long kLoadAcquirePc = 1UL << 15U;
-        if (const unsigned long has = ::getauxval(AT_HWCAP); (has & kAtomics) == 0U || (has & kLoadAcquirePc) == 0U) {
-            if (error) *error = "This phone's processor is too old for OpenBros. It needs one from about 2018 or later.";
+        if (!obs::platform::processor_is_new_enough()) {
+            if (error) *error = obs::platform::kProcessorTooOld;
             return false;
         }
-#endif
         for (const auto& p : so_files) {
             auto lc = std::make_unique<LoadedCode>();
             std::string dl_err;
@@ -405,7 +406,7 @@ public:
             LoadedPe* owner = nullptr;
             for (auto& pe : pes_) {
                 if (info != nullptr && info->abi == kTranslationAbi && info->image_base == pe.base &&
-                    info->image_hash == pe.content_hash) {
+                    info->image_hash == pe.content_hash && info->index < info->count) {
                     owner = &pe;
                 }
             }
@@ -413,12 +414,12 @@ public:
                 if (error) {
                     *error = "Translated file " + p.filename().string() +
                              " does not match this game copy or this version of OpenBros. "
-                             "Run prepare_for_phone on the PC again and import the new package.";
+                             "Prepare the game again: Prepare Here in Game Files, or prepare_for_phone on a PC.";
                 }
                 return false;
             }
             owner->batches_expected = info->count;
-            ++owner->batches_loaded;
+            if (!owner->batches.insert(info->index).second) continue;  // the same part under another name
             const auto* tbl = static_cast<const FnRow*>(lc->symbol("obs_fn_table"));
             const auto* cnt = static_cast<const std::uint64_t*>(lc->symbol("obs_fn_table_count"));
             if (tbl != nullptr && cnt != nullptr) {
@@ -434,11 +435,11 @@ public:
             loaded_batches_.push_back(std::move(lc));
         }
         for (const auto& pe : pes_) {
-            if (pe.batches_loaded == 0U || pe.batches_loaded != pe.batches_expected) {
+            if (pe.batches.empty() || pe.batches.size() != pe.batches_expected) {
                 if (error) {
                     *error = "Translated files for " + pe.dll_key + " are incomplete (" +
-                             std::to_string(pe.batches_loaded) + " of " + std::to_string(pe.batches_expected) +
-                             "). Import the prepared package again.";
+                             std::to_string(pe.batches.size()) + " of " + std::to_string(pe.batches_expected) +
+                             "). Prepare the game again: Prepare Here in Game Files, or prepare_for_phone on a PC.";
                 }
                 return false;
             }
@@ -635,11 +636,14 @@ private:
         constexpr GuestAddr kApplySize = 0x0052BC10U;
         static constexpr std::uint8_t kLimits[13] = {0xF3, 0x0F, 0x10, 0x49, 0x4C, 0xF3, 0x0F, 0x10, 0x81, 0x84, 0x00, 0x00, 0x00};
         GuestArena& a = rt.arena();
-        static const bool known = std::memcmp(a.guest_ptr(kApplySize), kLimits, sizeof(kLimits)) == 0;
+        static const bool known = a.is_committed(kApplySize, sizeof(kLimits)) &&
+                                  std::memcmp(a.guest_ptr(kApplySize), kLimits, sizeof(kLimits)) == 0;
         if (!known) return;
         const auto follow = [&a](GuestAddr p) { return p != 0U && a.is_committed(p, 4U) ? a.read<std::uint32_t>(p) : 0U; };
         const GuestAddr scene = shown_scene(a);
         const GuestAddr camera = scene != 0U ? follow(scene + 0x14U) : 0U;
+        static thread_local GuestAddr camera_was = 0U;
+        if (std::exchange(camera_was, camera) != camera) input.touch_camera_forget();  // from the world into a battle
         if (camera == 0U || !a.is_committed(camera, 0xA0U)) return;
 
         static thread_local std::chrono::steady_clock::time_point last{};
@@ -759,9 +763,8 @@ private:
             Runtime& rt = *session.load(std::memory_order_acquire)->rt_;
             graphics.load(std::memory_order_acquire)->set_far_view(map_scale(a) > 1.5f);
             move_touch_camera(*s, rt, input);
-            if (s->unwind_esp != 0U) return;
-            move_pad_cursor(*s, rt, input);
-            if (s->unwind_esp != 0U) return;
+            if (s->unwind_esp == 0U) move_pad_cursor(*s, rt, input);
+            if (s->unwind_esp != 0U) return rt.return_from_import(*s);  // an exception went past this function
             const bool no_mark = input.marks_no_tile();
             if (no_mark) set_pointer_over_menu(a, true);
             original.load(std::memory_order_acquire)(s);
@@ -813,7 +816,7 @@ private:
         std::vector<std::uint8_t> mapped;
         std::uint64_t content_hash = 0U;
         std::uint32_t batches_expected = 0U;
-        std::uint32_t batches_loaded = 0U;
+        std::set<std::uint32_t> batches;  // the parts that are loaded
         std::unordered_map<std::string, std::uint32_t> exports_by_name;
         std::unordered_map<std::uint16_t, std::uint32_t> exports_by_ord;
     };

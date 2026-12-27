@@ -94,6 +94,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
     private var editorOpen by mutableStateOf(false)
     private var keyboardDown by mutableStateOf(emptySet<Int>())
     private val heldKeys = HeldKeys(KEYBOARD_MODIFIERS, ::sendKeyboardKey)
+    private var fastCode = true // as it was when this game started
     private var stopReason by mutableStateOf<String?>(null)
     private var loading by mutableStateOf(true)
     private var art by mutableStateOf(GameMenuArt())
@@ -128,7 +129,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             uiScale = intent.getIntExtra("ui_scale_percent", 100).coerceIn(60, 100) / 100f,
             scaledUi = intent.getBooleanExtra("scaled_ui", true),
             fpsCap = requestedFpsCap,
-            hapticsEnabled = intent.getBooleanExtra("combat_haptics", true)
+            hapticsEnabled = intent.getBooleanExtra("combat_haptics", true),
+            fitWindows = intent.getBooleanExtra("fit_windows", true),
+            fastCode = intent.getBooleanExtra("fast_code", true),
+            editorInGame = intent.getBooleanExtra("editor_in_game", false)
         )
 
         configureFullscreenAndCutouts()
@@ -136,8 +140,12 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         GameKeepAliveService.start(this)
 
         val installDir = File(filesDir, "bb/install")
-        val editor = EditorFiles.load(this)
+        // Only when it is wanted: some mods refuse to run together with an editor.
+        val withEditor = quickOptionsState.editorInGame || intent.getStringExtra(EXTRA_EDIT_SAVE) != null
+        val editor = if (withEditor) EditorFiles.load(this) else EditorFiles.Editor(ByteArray(0), "")
         EditorFiles.install(installDir, editor.script)
+        val fitWindows = quickOptionsState.fitWindows
+        fastCode = quickOptionsState.fastCode
         OpenBrosNative.callback = this
         if (OpenBrosNative.loaded) {
             val hidden = BBModManager.computeEffectiveHideList(installDir, filesDir, activeProfile)
@@ -189,11 +197,15 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 }
             },
             editorPage = { editor.page },
+            fitWindows = fitWindows,
             onTextFocus = ::showSoftKeyboard,
             onPageLost = {
                 loading = false
                 stopReason = "Android ended the game's menus. This happens when the phone runs out of memory."
                 GameKeepAliveService.stop(this)
+                // The game must not go on without its menus: it could end the campaign and delete an Ironman save.
+                val session = nativeSession
+                if (session != 0) Thread { OpenBrosNative.nativeStopSession(session) }.start()
             },
             onReady = {
                 // `endLoading` normally comes with the main menu. This is for a page that never says it is there.
@@ -341,7 +353,10 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         super.onWindowFocusChanged(hasFocus)
         // Without the input focus the page never says that one of its text fields got it.
         if (hasFocus && ::coherentWebView.isInitialized) coherentWebView.requestFocus()
-        if (!hasFocus && ::controller.isInitialized && OpenBrosNative.loaded) letKeysGo()
+        if (!hasFocus && ::controller.isInitialized && OpenBrosNative.loaded) {
+            letKeysGo()
+            controller.leave() // or a stick that is held keeps moving the camera behind the other window
+        }
     }
 
     private fun applyQuickOptions(next: QuickOptionsState) {
@@ -686,6 +701,8 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
             handleSurfaceTouch(ev)
         } else if (ev.actionMasked == MotionEvent.ACTION_MOVE) { // dragging with a button held
             if (OpenBrosNative.loaded) OpenBrosNative.nativeOnMouseMove(ev.x, ev.y)
+        } else if (ev.actionMasked == MotionEvent.ACTION_CANCEL) { // no button event follows
+            if (OpenBrosNative.loaded) for (button in 0..2) OpenBrosNative.nativeOnMouseButton(button, false, ev.x, ev.y)
         } else {
             handleGenericMotion(ev) // ACTION_DOWN and ACTION_UP repeat the button events: ignored
         }
@@ -775,8 +792,9 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
                 installDir,
                 userDocsDir,
                 recompCacheDir,
-                java.io.File(cacheDir, "pictures").path,
-                ironmanBackup
+                UserStorage.pictureCacheDir(cacheDir).path,
+                ironmanBackup,
+                fastCode
             )
         } else {
             OpenBrosNative.nativeSurfaceChanged(holder.surface, width, height)

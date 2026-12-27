@@ -73,7 +73,9 @@ inline void find_entry(CpuState* s) {
     s->gpr[4] -= 8U;
     const GuestAddr call[2] = {kAfterSetError, kNotFoundText};
     std::memcpy(base + s->gpr[4], call, sizeof(call));
+    const GuestAddr slot = s->gpr[4];
     g_set_error.load(std::memory_order_acquire)(s);
+    if (s->eip != kAfterSetError && s->hooks->bad_return(s, kAfterSetError, slot) == 0U) return;
     s->gpr[4] += 4U;
     finish(0U);
 }

@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.widget.Toast
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.view.KeyEvent as AndroidKeyEvent
@@ -264,6 +265,22 @@ class OpenBrosLauncherActivity : ComponentActivity() {
             return
         }
         enableEdgeToEdge(SystemBarStyle.dark(AndroidColor.TRANSPARENT), SystemBarStyle.dark(AndroidColor.TRANSPARENT))
+        lifecycleScope.launch {
+            // Reads new mods, which can take a second: not on the thread that draws. Later it is known.
+            withContext(Dispatchers.IO) {
+                runCatching { BBModManager.scanMods(File(filesDir, "bb/install"), filesDir, "Vanilla") }
+            }
+            showScreen()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.decorView.windowInsetsController?.let { bars ->
+                bars.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                bars.hide(android.view.WindowInsets.Type.systemBars())
+            }
+        }
+    }
+
+    private fun showScreen() {
         setContent {
             OpenBrosLauncherScreen(
                 context = this,
@@ -278,17 +295,14 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                         putExtra("fps_cap", cfg.fpsCap)
                         putExtra("combat_haptics", cfg.combatHaptics)
                         putExtra("ironman_crash_backup", cfg.ironmanCrashBackup)
+                        putExtra("fit_windows", cfg.fitWindows)
+                        putExtra("fast_code", cfg.fastCode)
+                        putExtra("editor_in_game", cfg.editorInGame)
                     }
                     startGame(intent)
                 },
                 onQuit = { finish() }
             )
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.decorView.windowInsetsController?.let { bars ->
-                bars.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                bars.hide(android.view.WindowInsets.Type.systemBars())
-            }
         }
     }
 }
@@ -326,8 +340,7 @@ private fun OpenBrosLauncherScreen(
             File(w, "vcruntime140.dll").isFile
     }
     val arm64BatchCount = remember(LauncherWork.changes) {
-        val dir = UserStorage.recompSoCacheDir(context.filesDir)
-        dir.listFiles()?.count { it.isFile && it.name.endsWith(".so") } ?: 0
+        PreparedZipVerifier.partsIn(UserStorage.recompSoCacheDir(context.filesDir))
     }
     val dlcs: List<BBDlcStatus> = remember(installDir, LauncherWork.changes) {
         BBModManager.detectOfficialDlcs(installDir)
@@ -530,7 +543,10 @@ private fun OpenBrosLauncherScreen(
                 uiScale = next.uiScalePercent / 100f,
                 scaledUi = next.scaledUi,
                 fpsCap = next.fpsCap,
-                hapticsEnabled = next.combatHaptics
+                hapticsEnabled = next.combatHaptics,
+                fitWindows = next.fitWindows,
+                fastCode = next.fastCode,
+                editorInGame = next.editorInGame
             )
         )
     }
@@ -587,11 +603,12 @@ private fun OpenBrosLauncherScreen(
         LauncherWork.foundZip?.let { zip ->
             ConfirmDialog(
                 Confirmation(
-                    "Replace the translated code?",
+                    if (arm64BatchCount > 0) "Replace the translated code?" else "Use the prepared zip?",
                     "There is an openbros-prepared.zip in the folder, from " +
                         "${DateUtils.formatDateTime(context, zip.modifiedMs, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME)}. " +
-                        "Take it only if you made it yourself on your PC.",
-                    "Replace"
+                        "It holds program code, so take it only if you made it yourself on your PC." +
+                        if (arm64BatchCount == 0 && canPrepareHere) " Otherwise use Prepare Here." else "",
+                    if (arm64BatchCount > 0) "Replace" else "Use It"
                 ) { importZip(zip.uri, zip.stamp) }
             ) { LauncherWork.foundZip = null }
         }
@@ -684,10 +701,11 @@ private fun OpenBrosLauncherScreen(
                             }
                             EditorPage(
                                 saves = remember(saves) { saves.filter { !it.deleted && it.header.valid } },
-                                problemOf = { slot -> state?.problemOf(slot) },
+                                problemOf = { slot -> state.let { if (it == null) EditProblem("Looking at your mods...", true) else it.problemOf(slot) } },
                                 onEdit = { slot ->
-                                    if (!LauncherWork.busy) onLaunchGame(
-                                        config.copy(activeProfile = state?.profileFor(slot) ?: slot.header.profile), artSeed, slot.fileName.dropLast(4)
+                                    val known = state
+                                    if (!LauncherWork.busy && known != null) onLaunchGame(
+                                        config.copy(activeProfile = known.profileFor(slot)), artSeed, slot.fileName.dropLast(4)
                                     )
                                 }
                             )
@@ -738,7 +756,10 @@ private fun OpenBrosLauncherScreen(
                         LauncherPage.STORAGE -> PageDialog(
                             current, "Caches and backups", { goTo(LauncherPage.MENU) }
                         ) {
-                            StoragePage(context, LauncherWork.changes, { confirm = it }) { ++LauncherWork.changes }
+                            StoragePage(context, LauncherWork.changes, { confirm = it }) { clear ->
+                                // One job at a time: an import may be writing there.
+                                inBackground({ clear(); "" }) { if (it.isNotEmpty()) Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                            }
                         }
                     }
                 }
@@ -1082,7 +1103,7 @@ private fun ImportSteps(
         Step(
             "1. Your game",
             if (onPrepareHere != null) "Choose your Battle Brothers folder (GOG version). OpenBros then prepares the game by itself."
-            else "Choose your Battle Brothers folder (GOG version). A prepared zip inside it is imported too.",
+            else "Choose your Battle Brothers folder (GOG version). OpenBros asks before it uses a prepared zip inside it.",
             if (folderDone) "Game files are in place" else "Not imported yet",
             folderDone
         ) {
@@ -1092,7 +1113,7 @@ private fun ImportSteps(
         Step(
             "2. Translated code",
             when {
-                oldCode -> "Made with an older OpenBros. It works, but some mods can crash it until you prepare it again."
+                oldCode -> "Made with an older OpenBros. It works, but some mods can crash it until you prepare it again, here or on your PC."
                 onPrepareHere != null -> "Prepare the game on this device, or import the openbros-prepared.zip you made on your PC."
                 else -> "Import the openbros-prepared.zip you made on your PC from the same copy of the game."
             },
@@ -1173,17 +1194,18 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
     val data = filesIn("data").mapNotNull { doc ->
         val name = doc.name.orEmpty()
         when {
+            '/' in name || '\\' in name -> null // a folder app that names a file so means another place
             name.endsWith(".dat", ignoreCase = true) -> doc to name.lowercase()
             EditorFiles.isOurs(name) -> null // each version of the app brings its own
             name.endsWith(".zip", ignoreCase = true) -> doc to name
             else -> null
         }
     }.distinctBy { it.second.lowercase() }
+    val program = binaries.firstOrNull { it.second == PROGRAMS[0] }?.first
+    if (program != null && context.contentResolver.openInputStream(program.uri)?.use(GameProgram::isSteamLocked) == true) return GameProgram.STEAM_COPY
     if (binaries.size < PROGRAMS.size || data.none { it.second == "data_001.dat" }) {
         return "This is not the game folder. Choose the one that contains \"win32\" and \"data\"."
     }
-    val program = binaries.first { it.second == PROGRAMS[0] }.first
-    if (context.contentResolver.openInputStream(program.uri)?.use(GameProgram::isSteamLocked) == true) return GameProgram.STEAM_COPY
 
     val dataDir = File(destInstallDir, "data")
     val todo = (binaries.map { (doc, name) -> doc to File(destInstallDir, "win32/$name") } +
@@ -1198,6 +1220,8 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
         return "Not enough free space: ${(total - destInstallDir.usableSpace) / 1048576 + 1} MB more are needed."
     }
     val zipsBefore = dataDir.list().orEmpty().filterTo(HashSet()) { it.endsWith(".zip", ignoreCase = true) }
+    val mods = data.map { it.second }.toSet()
+    BBModManager.keepOff(context.filesDir, zipsBefore, mods.filterTo(HashSet()) { it.endsWith(".zip", ignoreCase = true) })
     val unfinished = unfinishedImport(destInstallDir)
     var done = 0L
     var shown = -1L
@@ -1235,31 +1259,26 @@ private fun importGameFolder(context: Context, treeUri: Uri, destInstallDir: Fil
     }
     unfinished.delete()
     // A mod that was updated or removed there: with both versions here, the older one could win.
-    val mods = data.map { it.second }.toSet()
     val zipsNow = dataDir.listFiles().orEmpty().filter { it.name.endsWith(".zip", ignoreCase = true) && !EditorFiles.isOurs(it.name) }
-    BBModManager.keepOff(context.filesDir, zipsBefore, mods.filterTo(HashSet()) { it.endsWith(".zip", ignoreCase = true) })
     val gone = zipsNow.filter { it.name !in mods }
         .count { it.delete() }
+    BBModManager.scanMods(destInstallDir, context.filesDir, "Vanilla") // reads the new ones here, not when they are shown
 
     val copied = "Game folder synced (${counted(todo.size, "file")} copied" + (if (gone > 0) ", ${counted(gone, "old mod")} removed" else "") + ")."
-    val has = UserStorage.recompSoCacheDir(context.filesDir).listFiles().orEmpty().any { it.name.endsWith(".so") }
+    val has = PreparedZipVerifier.partsIn(UserStorage.recompSoCacheDir(context.filesDir)) > 0
     val zip = top.firstOrNull { it.isFile && it.name.equals("openbros-prepared.zip", ignoreCase = true) }
     if (zip == null) {
         val fits = has && todo.none { (_, dst) -> dst.name in PROGRAMS }
         return if (fits || !translator(context).canExecute()) copied else "$copied ${prepareOnPhone(context, destInstallDir)}"
     }
     val stamp = "${zip.length()}:${zip.lastModified()}"
-    if (has) {
-        val same = runCatching { UserStorage.importedZipMark(context.filesDir).readText() == stamp }.getOrDefault(false)
-        if (!same || todo.any { (_, dst) -> dst.name in PROGRAMS }) {
-            val found = LauncherWork.FoundZip(zip.uri, stamp, zip.lastModified())
-            Handler(Looper.getMainLooper()).post { LauncherWork.foundZip = found }
-        }
-        return copied
+    val same = has && runCatching { UserStorage.importedZipMark(context.filesDir).readText() == stamp }.getOrDefault(false)
+    if (!same || todo.any { (_, dst) -> dst.name in PROGRAMS }) {
+        // Never without asking: it is program code, and a mod's download could have brought it along.
+        val found = LauncherWork.FoundZip(zip.uri, stamp, zip.lastModified())
+        Handler(Looper.getMainLooper()).post { LauncherWork.foundZip = found }
     }
-    LauncherWork.report(-1f)
-    val code = context.contentResolver.openInputStream(zip.uri)?.use { importPreparedCode(context, it, destInstallDir, stamp) }
-    return if (code == null) copied else "$copied $code"
+    return copied
 }
 
 @Composable
@@ -1454,6 +1473,29 @@ private fun OptionsPage(
                 )
             }
         }
+        item(key = "safe") {
+            MenuCard(Modifier.fillMaxWidth()) {
+                Text("If something goes wrong", color = colors.accent, style = MaterialTheme.typography.titleMedium)
+                val safe = !config.fitWindows && !config.fastCode && !config.editorInGame
+                SwitchRow(
+                    "Safe mode", safe,
+                    { onConfigChange(config.copy(fitWindows = !it, fastCode = !it, editorInGame = false)) },
+                    "Turns off what OpenBros adds to the game: slower, but closest to the PC"
+                )
+                SwitchRow(
+                    "Fit windows to the screen", config.fitWindows, { onConfigChange(config.copy(fitWindows = it)) },
+                    "Moves and shrinks windows that are cut off, also those of mods"
+                )
+                SwitchRow(
+                    "Speed-ups", config.fastCode, { onConfigChange(config.copy(fastCode = it)) },
+                    "Native code for slow parts of the game, and a store of unpacked pictures"
+                )
+                SwitchRow(
+                    "OpenBreditor in the game's menu", config.editorInGame, { onConfigChange(config.copy(editorInGame = it)) },
+                    "Off: it is loaded only when you open a save in OpenBreditor. Some mods refuse to start with an editor"
+                )
+            }
+        }
         item(key = "saves") {
             MenuCard(Modifier.fillMaxWidth()) {
                 Text("Saves", color = colors.accent, style = MaterialTheme.typography.titleMedium)
@@ -1486,20 +1528,22 @@ private fun OptionsPage(
     }
 }
 
-private class StorageSizes(val assets: Long, val code: Long, val backups: Long)
+private class StorageSizes(val pictures: Long, val code: Long, val unfinished: Long, val backups: Long)
 
 @Composable
 private fun StoragePage(
     context: Context,
     refreshTick: Int,
     onConfirm: (Confirmation) -> Unit,
-    onCleared: () -> Unit
+    /** Runs this off the main thread. */
+    onClear: (() -> Unit) -> Unit
 ) {
     val sizes by produceState<StorageSizes?>(null, refreshTick) {
         value = withContext(Dispatchers.IO) {
             StorageSizes(
-                UserStorage.dirSizeBytes(UserStorage.safCacheDir(context.filesDir)),
+                UserStorage.dirSizeBytes(UserStorage.pictureCacheDir(context.cacheDir)),
                 UserStorage.dirSizeBytes(UserStorage.recompSoCacheDir(context.filesDir)),
+                UserStorage.dirSizeBytes(PhoneTranslator.workDir(context.filesDir)),
                 SaveManager.backupBytesUsed(context.filesDir)
             )
         }
@@ -1508,9 +1552,13 @@ private fun StoragePage(
     fun megabytes(bytes: Long?): String = if (bytes == null) "…" else "%.1f MB".format(bytes / 1048576.0)
     PageList {
         item(key = "assets") {
-            StorageCard("Asset cache", megabytes(sizes?.assets), "Rebuilt when needed", "Clear") {
-                UserStorage.clearDirContents(UserStorage.safCacheDir(context.filesDir))
-                onCleared()
+            StorageCard("Unpacked pictures", megabytes(sizes?.pictures), "Make the game start faster. Made again when needed", "Clear") {
+                onClear { UserStorage.clearDirContents(UserStorage.pictureCacheDir(context.cacheDir)) }
+            }
+        }
+        if ((sizes?.unfinished ?: 0L) > 0L) item(key = "unfinished") {
+            StorageCard("Unfinished preparation", megabytes(sizes?.unfinished), "Lets Prepare Here go on where it stopped", "Clear") {
+                onClear { PhoneTranslator.workDir(context.filesDir).deleteRecursively() }
             }
         }
         item(key = "code") {
@@ -1520,8 +1568,7 @@ private fun StoragePage(
                     "The game cannot start until you prepare it again in Game Files, or import a prepared zip.",
                     "Remove"
                 ) {
-                    UserStorage.clearDirContents(UserStorage.recompSoCacheDir(context.filesDir))
-                    onCleared()
+                    onClear { UserStorage.clearDirContents(UserStorage.recompSoCacheDir(context.filesDir)) }
                 })
             }
         }
@@ -1532,8 +1579,7 @@ private fun StoragePage(
                     "Your current saves stay. Backups, including those of deleted saves, are gone for good.",
                     "Delete Backups"
                 ) {
-                    SaveManager.clearAllBackups(context.filesDir)
-                    onCleared()
+                    onClear { SaveManager.clearAllBackups(context.filesDir) }
                 })
             }
         }

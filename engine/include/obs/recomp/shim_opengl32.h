@@ -95,8 +95,10 @@ private:
         const std::size_t width = static_cast<std::size_t>(w);
         std::vector<std::uint8_t> rgba(width * static_cast<std::size_t>(h) * 4U);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+        glPixelStorei(GL_PACK_ALIGNMENT, align);
 
         const std::size_t a = static_cast<std::size_t>(align);
         const std::size_t row = (row_length > 0 ? static_cast<std::size_t>(row_length) : width) * channels;
@@ -266,9 +268,15 @@ private:
                 if (pname == 0x9126U) { arena_.write<std::int32_t>(out, 2); return; }      // GL_CONTEXT_PROFILE_MASK (COMPAT)
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles()) {
-                    GLint vals[4] = {0, 0, 0, 0};
-                    glGetIntegerv(pname, vals);
-                    const std::uint32_t cnt = (pname == GL_VIEWPORT || pname == GL_SCISSOR_BOX) ? 4U : 1U;
+                    std::array<std::int32_t, 64> vals{};  // more than any of them has
+                    const bool box = pname == GL_VIEWPORT || pname == GL_SCISSOR_BOX;
+                    if (box) {  // in the game's pixels, not the screen's
+                        const auto& known = pname == GL_VIEWPORT ? gl_.guest_viewport() : gl_.guest_scissor();
+                        std::copy(known.begin(), known.end(), vals.begin());
+                    } else {
+                        glGetIntegerv(pname, vals.data());
+                    }
+                    const std::uint32_t cnt = box ? 4U : 1U;
                     for (std::uint32_t i = 0; i < cnt; ++i) arena_.write<std::int32_t>(out + i * 4U, vals[i]);
                     return;
                 }
@@ -641,6 +649,7 @@ private:
                 if (n <= 0 || in == 0U) return;
                 std::vector<std::uint32_t> ids(static_cast<std::size_t>(n));
                 std::memcpy(ids.data(), arena_.guest_ptr(in), ids.size() * 4U);
+                for (const std::uint32_t id : ids) buffers_.erase(id);
 #if defined(OBS_HAS_GLES32)
                 if (gl_.has_real_gles()) glDeleteBuffers(n, ids.data());
 #endif

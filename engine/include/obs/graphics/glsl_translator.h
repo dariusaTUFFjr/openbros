@@ -175,6 +175,35 @@ inline bool is_float_type_kw(const std::string& t) {
            t == "mat2" || t == "mat3" || t == "mat4";
 }
 
+inline bool is_int_type_kw(const std::string& t) {
+    return t == "int" || t == "uint" || t == "bool" || t == "ivec2" || t == "ivec3" || t == "ivec4" ||
+           t == "uvec2" || t == "uvec3" || t == "uvec4" || t == "bvec2" || t == "bvec3" || t == "bvec4";
+}
+
+// The names that the type at `type` declares: `float a, b = f(1, 2), c;`. None for a function.
+inline std::vector<std::string> declared_names(const std::vector<Tok>& toks, std::size_t type) {
+    std::vector<std::string> names;
+    std::size_t at = next_sig(toks, type + 1U);
+    if (at >= toks.size() || toks[at].kind != TokKind::ident) return names;
+    const std::size_t after = next_sig(toks, at + 1U);
+    if (after < toks.size() && toks[after].text == "(") return names;
+    names.push_back(toks[at].text);
+    int depth = 0;
+    for (std::size_t i = after; i < toks.size(); ++i) {
+        const std::string& t = toks[i].text;
+        if (t == "(" || t == "[" || t == "{") ++depth;
+        if ((t == ")" || t == "]" || t == "}") && --depth < 0) break;
+        if (t == ";") break;
+        if (t != "," || depth != 0) continue;
+        at = next_sig(toks, i + 1U);
+        if (at >= toks.size() || toks[at].kind != TokKind::ident) break;
+        const std::size_t next = next_sig(toks, at + 1U);
+        if (next < toks.size() && toks[next].kind == TokKind::ident) break;  // the type of the next parameter
+        names.push_back(toks[at].text);
+    }
+    return names;
+}
+
 }  // namespace detail
 
 // Translates desktop GLSL 1.10-1.50 source into valid OpenGL ES 3.20 (`#version 320 es`).
@@ -206,14 +235,7 @@ inline bool is_float_type_kw(const std::string& t) {
             if (t.text == "gl_FragColor") uses_gl_frag_color = true;
             if (t.text == "gl_Vertex") uses_gl_vertex_directly = true;
             if (is_float_type_kw(t.text)) {
-                const std::size_t n1 = next_sig(toks, i + 1U);
-                if (n1 < toks.size() && toks[n1].kind == TokKind::ident) {
-                    const std::size_t n2 = next_sig(toks, n1 + 1U);
-                    // Exclude function declarations (`float foo(...)`).
-                    if (n2 >= toks.size() || toks[n2].text != "(") {
-                        float_vars.insert(toks[n1].text);
-                    }
-                }
+                for (std::string& name : declared_names(toks, i)) float_vars.insert(std::move(name));
             }
         }
     }
@@ -222,11 +244,17 @@ inline bool is_float_type_kw(const std::string& t) {
         return source;
     }
 
+    // GLSL ES wants these before everything else, and has what the desktop's own ones add.
+    std::string extensions;
+
     // Pass 2: rewrite tokens in place.
     for (std::size_t i = 0; i < toks.size(); ++i) {
         Tok& t = toks[i];
         if (t.kind == TokKind::directive) {
             if (t.text.find("#version") != std::string::npos) {
+                t.text.clear();
+            } else if (t.text.find("#extension") != std::string::npos) {
+                if (t.text.find("GL_OES_") != std::string::npos) extensions += t.text + "\n";
                 t.text.clear();
             } else if (defines_a_position_gl_vertex &&
                        t.text.find("#define") != std::string::npos &&
@@ -237,6 +265,12 @@ inline bool is_float_type_kw(const std::string& t) {
             continue;
         }
         if (t.kind == TokKind::ident) {
+            // The last declaration counts: one function's `float n` is another's `int n`.
+            if (is_float_type_kw(t.text)) {
+                for (std::string& name : declared_names(toks, i)) float_vars.insert(std::move(name));
+            } else if (is_int_type_kw(t.text)) {
+                for (const std::string& name : declared_names(toks, i)) float_vars.erase(name);
+            }
             if (t.text == "attribute" && stage == ShaderStage::vertex) {
                 t.text = "in";
             } else if (t.text == "varying") {
@@ -256,7 +290,8 @@ inline bool is_float_type_kw(const std::string& t) {
                 if (np < toks.size() && toks[np].text == "(") {
                     t.text = "textureLod";
                 }
-            } else if (t.text == "textureLod") {
+            }
+            if (t.text == "textureLod") {
                 // Fix 3rd argument integer literal -> float literal (`textureLod(s, uv, 2)` -> `2.0`).
                 const std::size_t lp = next_sig(toks, i + 1U);
                 if (lp < toks.size() && toks[lp].text == "(") {
@@ -291,10 +326,10 @@ inline bool is_float_type_kw(const std::string& t) {
             }
             continue;
         }
-        // Fix implicit int->float in compound assignments & comparisons against float variables:
-        // e.g., `tc.x -= 1;`, `tc.y += 1;`, `v_flags == 0`, `v_factor != 0`.
+        // Fix implicit int->float in assignments, sums & comparisons with float variables:
+        // e.g., `tc.x -= 1;`, `tc.y = 1;`, `v_flags == 0`, `v_factor * 2`.
         if (t.kind == TokKind::op &&
-            (t.text == "+=" || t.text == "-=" || t.text == "*=" || t.text == "/=" ||
+            (t.text == "=" || t.text == "+" || t.text == "-" || t.text == "*" || t.text == "/" || t.text == "+=" || t.text == "-=" || t.text == "*=" || t.text == "/=" ||
              t.text == "==" || t.text == "!=" || t.text == "<" || t.text == ">" ||
              t.text == "<=" || t.text == ">=")) {
             const std::size_t rhs = next_sig(toks, i + 1U);
@@ -325,6 +360,7 @@ inline bool is_float_type_kw(const std::string& t) {
     std::string out;
     out.reserve(source.size() + 256U);
     out += "#version 320 es\n";
+    out += extensions;
     out += "precision highp float;\n";
     out += "precision highp int;\n";
     if (stage == ShaderStage::vertex && (defines_a_position_gl_vertex || uses_gl_vertex_directly)) {

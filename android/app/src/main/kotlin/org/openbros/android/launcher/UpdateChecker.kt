@@ -29,7 +29,8 @@ object UpdateChecker {
     private const val MAX_RESPONSE_BYTES = 256 * 1024
     private const val MAX_NOTES_CHARS = 600
 
-    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
+    /** [step]: the number after the word, as in `beta2`. */
+    private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean, val word: String, val step: Int)
 
     private fun parseVersion(raw: String): ParsedVersion? {
         val trimmed = raw.trim()
@@ -45,7 +46,9 @@ object UpdateChecker {
             if (seg.isEmpty() || !seg.all { it in '0'..'9' }) return null
             nums.add(seg.toIntOrNull() ?: return null)
         }
-        return ParsedVersion(nums, isPre)
+        val suffix = if (isPre) noBuild.substring(dashIdx + 1).lowercase() else ""
+        val step = suffix.takeLastWhile { it in '0'..'9' }
+        return ParsedVersion(nums, isPre, suffix.dropLast(step.length).trimEnd('.', '-'), step.toIntOrNull() ?: 0)
     }
 
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
@@ -57,11 +60,12 @@ object UpdateChecker {
             val c = current.parts.getOrElse(i) { 0 }
             if (r != c) return r > c
         }
+        if (remote.isPreRelease && current.isPreRelease && remote.word == current.word) return remote.step > current.step
         return !remote.isPreRelease && current.isPreRelease
     }
 
     internal fun isAllowedReleaseUrl(url: String): Boolean {
-        if (url.isEmpty() || url.any { it.isWhitespace() || it.code < 0x20 }) return false
+        if (url.isEmpty() || url.any { it.isWhitespace() || it.code < 0x20 || it == '%' }) return false
         val normalized = runCatching { URI(url).normalize().toString() }.getOrNull() ?: return false
         return normalized.startsWith(ALLOWED_RELEASE_URL_PREFIX)
     }
@@ -78,7 +82,7 @@ object UpdateChecker {
             else -> return null
         }
         val versionLabel = if (tagName.startsWith("v", ignoreCase = true)) tagName else "v$tagName"
-        val body = plainText(obj.optString("body", ""))
+        val body = if (obj.isNull("body")) "" else plainText(obj.optString("body", ""))
         val notes = if (body.length <= MAX_NOTES_CHARS) body else body.take(MAX_NOTES_CHARS).trimEnd() + "..."
         return AvailableUpdate(tagName, versionLabel, releaseUrl, notes)
     }

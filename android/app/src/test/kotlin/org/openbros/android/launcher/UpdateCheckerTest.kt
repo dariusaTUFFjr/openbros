@@ -23,6 +23,8 @@ class UpdateCheckerTest {
         assertTrue(UpdateChecker.isNewerVersion("v0.20.1-beta", "0.20-beta"))
         assertTrue(UpdateChecker.isNewerVersion("v0.20", "0.20-beta"))
         assertTrue(UpdateChecker.isNewerVersion("v1.0", "0.20-beta"))
+        assertTrue(UpdateChecker.isNewerVersion("v0.30-beta10", "0.30-beta9"))
+        assertFalse(UpdateChecker.isNewerVersion("v0.30-beta1", "0.30-beta2"))
         for (tag in listOf("v0.20-beta", "v0.10-beta", "v0.9", "latest", "")) {
             assertFalse(tag, UpdateChecker.isNewerVersion(tag, "0.20-beta"))
         }

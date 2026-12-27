@@ -24,7 +24,7 @@ inline constexpr GuestAddr kDrawThingEnd = 0x004E4435U;
 inline std::atomic<GuestFn> g_original{nullptr};
 
 // void Piece::draw(Renderer* [esp+4], const Rect* [esp+8]), `this` in ecx. +0x18 is the list of its objects, whose
-// nodes are next, previous, unused, object; +0x20 is the place it covers: left, top, right, bottom.
+// nodes are next, previous, unused, object; +0x20 is the place it covers: least x, most x, least y, most y.
 inline void draw_piece(CpuState* s) {
     const native_sprite_quad::detail::Memory m(*s);
     const GuestAddr piece = s->gpr[1];

@@ -22,7 +22,10 @@ object QuickOptionsStore {
             masterVolume = o.optDouble("masterVolume", d.masterVolume.toDouble()).toFloat().coerceIn(0f, 1f),
             hapticsEnabled = o.optBoolean("hapticsEnabled", d.hapticsEnabled),
             hapticsStrength = o.optInt("hapticsStrength", d.hapticsStrength).coerceIn(10, 100),
-            keyboardButton = o.optBoolean("keyboardButton", d.keyboardButton)
+            keyboardButton = o.optBoolean("keyboardButton", d.keyboardButton),
+            fitWindows = o.optBoolean("fitWindows", d.fitWindows),
+            fastCode = o.optBoolean("fastCode", d.fastCode),
+            editorInGame = o.optBoolean("editorInGame", d.editorInGame)
         )
     }.getOrNull()
 
@@ -41,6 +44,9 @@ object QuickOptionsStore {
                     .put("hapticsEnabled", s.hapticsEnabled)
                     .put("hapticsStrength", s.hapticsStrength)
                     .put("keyboardButton", s.keyboardButton)
+                    .put("fitWindows", s.fitWindows)
+                    .put("fastCode", s.fastCode)
+                    .put("editorInGame", s.editorInGame)
                     .toString()
             )
             tmp.renameTo(target)
@@ -54,7 +60,10 @@ object QuickOptionsStore {
             uiScalePercent = Math.round(s.uiScale * 100f).coerceIn(60, 100),
             scaledUi = s.scaledUi,
             fpsCap = s.fpsCap,
-            combatHaptics = s.hapticsEnabled
+            combatHaptics = s.hapticsEnabled,
+            fitWindows = s.fitWindows,
+            fastCode = s.fastCode,
+            editorInGame = s.editorInGame
         )
     }
 }

@@ -22,6 +22,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,11 +45,7 @@ public:
         std::filesystem::create_directories(dir_, ec);
         for (std::filesystem::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code one;
-            if (it->path().extension() == ".part") {
-                std::filesystem::remove(it->path(), one);
-            } else if (const std::uint64_t size = it->file_size(one); !one) {
-                total_ += size;
-            }
+            if (it->path().extension() == ".part") std::filesystem::remove(it->path(), one);
         }
         writer_ = std::thread([this] { write_all(); });
     }
@@ -87,6 +84,8 @@ public:
         }
         std::error_code ec;
         std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);  // used: goes last
+        const std::lock_guard<std::mutex> lock(mu_);
+        used_.insert(name);
         return true;
     }
 
@@ -94,7 +93,7 @@ public:
     void keep(const std::string& name, const std::uint8_t* pixels, std::size_t size) {
         {
             const std::lock_guard<std::mutex> lock(mu_);
-            if (waiting_bytes_ + size > limits_.most_waiting) return;  // perhaps the next time
+            if (full_ || waiting_bytes_ + size > limits_.most_waiting) return;  // perhaps the next time
             waiting_bytes_ += size;
         }
         std::unique_ptr<std::uint8_t[]> copy(new (std::nothrow) std::uint8_t[size]);
@@ -146,6 +145,7 @@ private:
 
     void write_all() {
         (void)obs::platform::android_perf::lower_current_thread_priority();
+        (void)make_room(0U, {});  // the storage may have become scarce since the last time
         for (;;) {
             Picture next;
             {
@@ -166,10 +166,11 @@ private:
         std::error_code ec;
         const std::string path = dir_ + "/" + p.name;
         const std::uint64_t bytes = p.size + 3U * sizeof(std::uint64_t);
-        if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) == bytes) {
-            total_ -= std::min(total_, bytes);  // damaged: it is replaced
+        if (!make_room(bytes, p.name)) {
+            const std::lock_guard<std::mutex> lock(mu_);
+            full_ = true;  // what this run needs is all that fits
+            return;
         }
-        if (!make_room(bytes)) return;
         const std::string part = path + ".part";
         const std::array<std::uint64_t, 3> head{kMagic, p.size, sum(p.pixels.get(), p.size)};
         File out(std::fopen(part.c_str(), "wb"));
@@ -178,39 +179,57 @@ private:
                   std::fwrite(p.pixels.get(), 1U, p.size, out.get()) == p.size;
         ok = std::fclose(out.release()) == 0 && ok;
         if (ok) std::filesystem::rename(part, path, ec);
-        if (ok && !ec) {
-            total_ += bytes;
-        } else {
+        if (!ok || ec) {
             std::filesystem::remove(part, ec);
+            return;
         }
+        const std::lock_guard<std::mutex> lock(mu_);
+        used_.insert(p.name);
     }
 
-    // Takes away the pictures that were not used for the longest time.
-    [[nodiscard]] bool make_room(std::uint64_t bytes) {
+    // Room for `bytes` more, in place of `replaced` if that is there. Takes away the pictures that were not used for the
+    // longest time, but none that this run used: the next one would need it again.
+    [[nodiscard]] bool make_room(std::uint64_t bytes, const std::string& replaced) {
+        struct Kept {
+            std::filesystem::file_time_type when;
+            std::filesystem::path path;
+            std::uint64_t size = 0U;
+        };
         std::error_code ec;
-        const std::filesystem::space_info space = std::filesystem::space(dir_, ec);
-        if (ec || space.available < limits_.keep_free + bytes || bytes > limits_.most) return false;
-        if (total_ + bytes <= limits_.most) return true;
-        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> all;
+        std::vector<Kept> all;
+        std::uint64_t total = 0U;
         for (std::filesystem::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code one;
+            const std::string name = it->path().filename().string();
+            const std::uint64_t size = it->file_size(one);
             const auto when = it->last_write_time(one);
-            if (!one) all.emplace_back(when, it->path());
+            if (one || name == replaced) continue;
+            total += size;
+            const std::lock_guard<std::mutex> lock(mu_);
+            if (!used_.contains(name)) all.push_back({when, it->path(), size});
         }
-        std::sort(all.begin(), all.end());
-        for (const auto& [when, path] : all) {
-            if (total_ + bytes <= limits_.most) break;
+        const std::filesystem::space_info space = std::filesystem::space(dir_, ec);
+        if (ec) return false;
+        std::uint64_t free = space.available;
+        const auto fits = [&] {
+            return total + bytes <= limits_.most && free >= bytes && free - bytes >= limits_.keep_free;
+        };
+        std::sort(all.begin(), all.end(), [](const Kept& a, const Kept& b) { return a.when < b.when; });
+        for (const Kept& old : all) {
+            if (fits()) break;
             std::error_code one;
-            const std::uint64_t size = std::filesystem::file_size(path, one);
-            if (!one && std::filesystem::remove(path, one)) total_ -= std::min(total_, size);
+            if (!std::filesystem::remove(old.path, one)) continue;
+            total -= old.size;
+            free += old.size;
         }
-        return total_ + bytes <= limits_.most;
+        return fits();
     }
 
     std::string dir_;
     Limits limits_;
-    std::uint64_t total_ = 0U;  // only the writer uses it, once it runs
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    mutable std::unordered_set<std::string> used_;  // in this run
+    bool full_ = false;
     std::condition_variable wake_;
     std::deque<Picture> waiting_;
     std::size_t waiting_bytes_ = 0U;

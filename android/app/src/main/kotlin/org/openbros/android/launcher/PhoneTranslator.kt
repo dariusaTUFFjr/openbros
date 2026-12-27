@@ -14,6 +14,7 @@ object PhoneTranslator {
     /** What one part needs at its largest, with some room. */
     private const val JOB_BYTES = 900L * MB
     private const val NEEDED_SPACE = 300L * MB
+    private const val KILLED = 137
     private val IMAGES = listOf("bb", "msvcp140", "vcruntime140")
     private val MODULE = Regex("""batch_(bb|msvcp140|vcruntime140)_O\d+_\d+\.so""")
 
@@ -39,17 +40,18 @@ object PhoneTranslator {
         onProgress: (done: Int, all: Int, secondsLeft: Int) -> Unit
     ): Result {
         workDir.mkdirs()
-        if (workDir.usableSpace < NEEDED_SPACE) return Result(false, "Not enough free space: about 300 MB are needed.")
+        val made = workDir.listFiles().orEmpty().filter { MODULE.matches(it.name) }.sumOf { it.length() }
+        if (workDir.usableSpace < NEEDED_SPACE - made) return Result(false, "Not enough free space: about 300 MB are needed.")
         var parallel = jobs
         while (true) {
             val run = runOnce(program, installDir, workDir, soDir, parallel, isCancelled, onProgress)
             if (isCancelled()) return Result(false, "Stopped. The finished parts are kept for the next time.")
             if (run.exitCode == 0) return install(workDir, soDir, run.parts, run.kept)
-            // Above 128: Android ended it, most likely for its memory. The finished parts are still there.
-            if (run.exitCode <= 128 || parallel <= 1) {
+            // 137: Android ended it, most likely for its memory. The finished parts are still there.
+            if (run.exitCode != KILLED || parallel <= 1) {
                 return Result(
                     false,
-                    if (run.exitCode > 128) "Android stopped the preparation. Close other apps and try again."
+                    if (run.exitCode == KILLED) "Android stopped the preparation. Close other apps and try again."
                     else "The game could not be prepared: ${run.error.ifBlank { "code ${run.exitCode}" }}"
                 )
             }
@@ -109,6 +111,9 @@ object PhoneTranslator {
             }
         } catch (e: java.io.IOException) { // the end of a program that was stopped
             if (error.isBlank()) error = e.message.orEmpty()
+        } catch (t: Throwable) { // it must not go on alone and write into the folder of the next run
+            process.destroyForcibly()
+            throw t
         }
         val code = process.waitFor()
         watcher.join()
@@ -126,14 +131,8 @@ object PhoneTranslator {
         }
         // Without these marks, what is left after a sudden end here is made anew.
         workDir.listFiles().orEmpty().filter { !MODULE.matches(it.name) }.forEach { it.delete() }
-        soDir.mkdirs()
-        PreparedZipVerifier.removeParts(soDir)
-        for (part in made) {
-            val target = File(soDir, part.name)
-            if (!part.renameTo(target)) {
-                PreparedZipVerifier.removeParts(soDir)
-                return Result(false, "Could not store ${part.name}.")
-            }
+        if (!PreparedZipVerifier.replaceParts(soDir) { made.all { it.renameTo(File(soDir, it.name)) } }) {
+            return Result(false, "The parts could not be stored.")
         }
         workDir.deleteRecursively()
         val same = if (kept > 0) ", $kept of them unchanged" else ""

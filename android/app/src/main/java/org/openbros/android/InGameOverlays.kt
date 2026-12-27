@@ -71,6 +71,10 @@ data class QuickOptionsState(
     val hapticsEnabled: Boolean = true,
     val hapticsStrength: Int = 65,              // 0 .. 100%
     val keyboardButton: Boolean = false,        // opens the on-screen keyboard
+    // From the next start of the game on:
+    val fitWindows: Boolean = true,
+    val fastCode: Boolean = true,
+    val editorInGame: Boolean = false,
 )
 
 /** Options over the running game, on the wooden dialog of the launcher. The game stays visible beside it. */
@@ -200,6 +204,17 @@ private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState)
         )
         SmallButton("Show Keyboard", onShowKeyboard, Modifier.fillMaxWidth())
         SwitchRow("Button on the screen", state.keyboardButton, { onUpdate(state.copy(keyboardButton = it)) })
+    }
+    MenuCard(Modifier.fillMaxWidth()) {
+        CardTitle("If something goes wrong")
+        Text(
+            "These change when you start the game again.",
+            color = colors.textSecondary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        SwitchRow("Fit windows to the screen", state.fitWindows, { onUpdate(state.copy(fitWindows = it)) })
+        SwitchRow("Speed-ups", state.fastCode, { onUpdate(state.copy(fastCode = it)) })
+        SwitchRow("OpenBreditor in the menu", state.editorInGame, { onUpdate(state.copy(editorInGame = it)) })
     }
 }
 

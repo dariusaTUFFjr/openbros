@@ -261,13 +261,46 @@ void test_coherent_uigt_abi_and_binder() {
     CHECK(answered == 2);
     if (page.joinable()) page.join();
 
+    // Another screen's answer does not end the wait, and the time in which the page cannot answer does not count.
+    const auto tell = [&](const char* what, std::uint32_t slot, std::uint32_t value) {
+        obs::recomp::CpuState inner = cpu;
+        inner.gpr[4] -= 0x100U;
+        call_thiscall_vtable(rt, inner, binder_va, 0x74U, {heap.alloc_cstr("callFromSQ"), 4U});
+        call_thiscall_vtable(rt, inner, binder_va, 0x14U, {heap.alloc_cstr("MainMenuScreen")});
+        call_thiscall_vtable(rt, inner, binder_va, 0x14U, {heap.alloc_cstr("")});
+        call_thiscall_vtable(rt, inner, binder_va, 0x14U, {heap.alloc_cstr(what)});
+        call_thiscall_vtable(rt, inner, binder_va, slot, {value});
+        call_thiscall_vtable(rt, inner, binder_va, 0x78U, {});
+    };
+    coherent.on_trigger_event = nullptr;
+    tell("onConnection", 0x3CU, 18U);
+    CHECK(coherent.triggered_events().back().json_args == "[\"MainMenuScreen\",\"\",\"onConnection\",18]");
+    bool stopped = false;
+    std::atomic<bool> runs{false};
+    coherent.on_no_main_menu = [&] { stopped = true; };
+    coherent.page_runs = [&] { return runs.load(); };
+    coherent.main_menu_patience = std::chrono::milliseconds(100);
+    coherent.on_trigger_event = [&](const std::string&, const std::string&) {
+        page = std::thread([&] {
+            coherent.enqueue_js_call(5, "asyncCallSQ", "[180,\"onScreenShown\"]");
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            coherent.enqueue_js_call(6, "asyncCallSQ", "[18,\"onScreenShown\"]");
+        });
+    };
+    answered = 0;
+    coherent.enqueue_js_call(4, "asyncCallSQ", "[3,\"onScreenShown\"]");
+    call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
+    CHECK(answered == 3 && !stopped);
+    if (page.joinable()) page.join();
+    runs = true;
+
     // A page that never answers does not hold the game for ever, and other frames do not wait at all.
     coherent.on_trigger_event = nullptr;
     coherent.main_menu_patience = std::chrono::milliseconds(60);
     answered = 0;
     coherent.enqueue_js_call(3, "asyncCallSQ", "[3,\"onScreenShown\"]");
     call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
-    CHECK(answered == 1);
+    CHECK(answered == 1 && stopped);
     coherent.main_menu_patience = std::chrono::hours(1);
     call_thiscall_vtable(rt, cpu, sys_va, 0x18U, {});
     CHECK(answered == 1);

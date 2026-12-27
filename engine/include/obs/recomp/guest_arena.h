@@ -154,7 +154,8 @@ public:
         }
 #endif
         std::lock_guard<std::mutex> lock(mu_);
-        committed_[static_cast<GuestAddr>(start)] = len;
+        std::size_t& known = committed_[static_cast<GuestAddr>(start)];
+        known = std::max<std::size_t>(known, len);  // a part of a region is no new end of it
         return true;
     }
 
@@ -239,7 +240,7 @@ public:
 
     [[nodiscard]] std::string read_cstr(GuestAddr addr, std::size_t max_len = 65536U) const {
         std::string out;
-        if (!is_initialized() || addr < kNullGuardEnd) {
+        if (!is_initialized() || addr < kNullGuardEnd || addr >= kMaxUsableAddr) {
             return out;
         }
         const std::uint64_t avail = static_cast<std::uint64_t>(kMaxUsableAddr) - addr;

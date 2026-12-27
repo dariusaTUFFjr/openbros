@@ -54,7 +54,7 @@ inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, Decod
         const char* mime = nullptr;
         std::int32_t rate = 0;
         std::int32_t channels = 0;
-        if (AMediaFormat_getString(fmt, AMEDIAFORMAT_KEY_MIME, &mime) && std::strncmp(mime, "audio/", 6U) == 0 &&
+        if (fmt != nullptr && AMediaFormat_getString(fmt, AMEDIAFORMAT_KEY_MIME, &mime) && std::strncmp(mime, "audio/", 6U) == 0 &&
             AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate) &&
             AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &channels) && rate > 0 &&
             (channels == 1 || channels == 2)) {
@@ -62,7 +62,7 @@ inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, Decod
             ok = codec != nullptr && AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0U) == AMEDIA_OK &&
                  AMediaCodec_start(codec) == AMEDIA_OK;
         }
-        AMediaFormat_delete(fmt);
+        if (fmt != nullptr) AMediaFormat_delete(fmt);
         if (ok) {
             AMediaExtractor_selectTrack(ex, 0U);
             out.sample_rate = static_cast<std::uint32_t>(rate);
@@ -91,7 +91,8 @@ inline bool decode_ogg_android(const std::uint8_t* data, std::size_t size, Decod
                     idle = 0;
                     std::size_t cap = 0U;
                     const std::uint8_t* buf = AMediaCodec_getOutputBuffer(codec, static_cast<std::size_t>(o), &cap);
-                    if (buf != nullptr && info.size > 0) {  // 16-bit PCM is the codec default
+                    if (buf != nullptr && info.size > 0 && info.offset >= 0 &&
+                        static_cast<std::size_t>(info.offset) + static_cast<std::size_t>(info.size) <= cap) {  // 16-bit PCM is the codec default
                         const std::size_t old = out.samples16.size();
                         const std::size_t n = static_cast<std::size_t>(info.size) / 2U;
                         if (old + n > kMaxOggSamples) break;  // the start of an endless track is better than no game

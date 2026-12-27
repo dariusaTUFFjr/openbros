@@ -57,7 +57,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Saved Games** | Your saves, sorted by mod profile. Import, export, delete and restore them, one by one or all in one zip. |
 | **OpenBreditor** | Edit the brothers of any save. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
-| **Options** | Game menu size, frame rate, screen shape, vibration, save backups and update notices. |
+| **Options** | Game menu size, frame rate, screen shape, vibration, save backups, update notices, and a safe mode. |
 | **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
 | **Storage** | See and clear caches and old save backups. |
 
@@ -68,8 +68,9 @@ deletes the file. The launcher reads what your mods say about each other: it lis
 and leaves what to do about it to you. The profiles do not include any mods: add mod zips to the `data` folder of your game, then
 use **Sync Again** in **Game Files**.
 
-**OpenBreditor.** An editor for your brothers that runs inside the game. Choose a save in the launcher, or open it from
-the game's menu during a campaign. The first page has your brother in the middle with everything he wears, his
+**OpenBreditor.** An editor for your brothers that runs inside the game. Choose a save in the launcher. To
+open it from the game's menu during a campaign too, switch that on in **Options**: otherwise it is not loaded, because some
+mods refuse to start next to an editor. The first page has your brother in the middle with everything he wears, his
 attributes, and the company's stash, where you can add any item. Other pages change attributes and talents, traits, backgrounds and
 injuries, perks, looks, and nearly every other value the game keeps about him. It has no list of its own: it asks the
 running game which items, traits and perks exist, so it also finds those that mods add. An edit that the game or a mod

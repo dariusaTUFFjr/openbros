@@ -287,7 +287,7 @@ llvm::Value* Ctx::address(const DInsn32&, const ZydisDecodedOperand& o) {
         flush();
         llvm::Value* hooked = call_hook(offsetof(RuntimeHooks, segment_base), {B.getInt32(4)},
                                         {B.getInt32Ty()}, B.getInt32Ty());
-        reload();
+        reload(false);
         llvm::BasicBlock* slow_end = B.GetInsertBlock();
         B.CreateBr(done);
         B.SetInsertPoint(done);
@@ -299,7 +299,7 @@ llvm::Value* Ctx::address(const DInsn32&, const ZydisDecodedOperand& o) {
         flush();
         llvm::Value* base = call_hook(offsetof(RuntimeHooks, segment_base), {B.getInt32(5)},
                                       {B.getInt32Ty()}, B.getInt32Ty());
-        reload();
+        reload(false);
         a = B.CreateAdd(a, base);
     }
     last_address_stack = o.mem.segment != ZYDIS_REGISTER_FS && o.mem.segment != ZYDIS_REGISTER_GS &&
@@ -461,12 +461,13 @@ void Ctx::flush() {
     }
 }
 
-void Ctx::reload() {
+void Ctx::reload(bool after_call) {
     for (int i = 0; i < 8; ++i) {
         restored_.insert(B.CreateStore(
             B.CreateLoad(B.getInt32Ty(), state_ptr(cpu_offset::gpr + static_cast<std::size_t>(i) * 4U)), gpr_slot[i]));
     }
-    for (int i = 0; i < kFlagCount; ++i) {
+    // Those that `flush` left out are still right in their places here. After a call nobody reads them.
+    for (int i = !after_call && image.private_flags ? static_cast<int>(DF) : 0; i < kFlagCount; ++i) {
         llvm::Value* b = B.CreateLoad(B.getInt8Ty(), state_ptr(kFlagOffset[i]));
         set_flag(static_cast<Flag>(i), B.CreateICmpNE(b, B.getInt8(0)));
     }
@@ -729,7 +730,7 @@ struct Pe32Translator::Impl {
                 if (d.ins.mnemonic == ZYDIS_MNEMONIC_CPUID) {
                     c.flush();
                     c.call_hook(offsetof(RuntimeHooks, cpuid), {}, {});
-                    c.reload();
+                    c.reload(false);
                 } else if (d.ins.mnemonic == ZYDIS_MNEMONIC_RDTSC) {
                     c.set_gpr32(0, B.getInt32(0));
                     c.set_gpr32(2, B.getInt32(0));

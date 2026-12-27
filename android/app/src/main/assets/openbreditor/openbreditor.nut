@@ -1144,7 +1144,11 @@
 	if (_r.id != null) item = E.itemOf(E.bro(_r.id), _r.item);
 	else foreach( i in E.stash().m.Items ) if (i != null && i.getInstanceID() == _r.item) item = i;
 	if (item == null) throw "This item is gone.";
-	return E.values("item " + E.scriptOf(item), item.m, item, ["MagicNumber", "Variant"]);
+	local before = E.plain(item.m), first = E.record(item).List;
+	local r = E.values("item " + E.scriptOf(item), item.m, item, ["MagicNumber", "Variant"]);
+	// Trying must leave no trace, whatever a mod's script does.
+	if (!E.same(first, E.record(item).List)) foreach( k, v in before ) try { item.m[k] = v; } catch( e ) {}
+	return r;
 };
 
 ::OpenBreditor.Ops.setItemValue <- function( _r )
@@ -1264,9 +1268,17 @@
 	group("stats", "Attributes", b.getBaseProperties(), b.getBaseProperties(), []);
 	group("bro", "Character", b.m, b, ["Name", "Title", "PlaceInFormation"]);
 	group("lifetime", "Life So Far", b.m.LifetimeStats, b, []);
-	group("background", "Background", b.getBackground().m, b, ["RawDescription", "Description", "IsSerialized", "IsNew"]);
+	group("background " + b.getBackground().getID(), "Background", b.getBackground().m, b, ["RawDescription", "Description", "IsSerialized", "IsNew"]);
 	// Trying must leave no trace. If a mod's script did something of its own, he is put back as he was.
-	if (!E.same(before.List, E.record(b).List)) b = E.build(before, b);
+	if (!E.same(before.List, E.record(b).List))
+	{
+		try { b = E.build(before, b); }
+		catch( e )
+		{
+			E.Broken = E.stash();
+			throw "This one could not be put back as before (" + e + "). Load your save again, and do not save this one.";
+		}
+	}
 	return { id = b.getID(), groups = r };
 };
 
@@ -1379,7 +1391,8 @@
 
 ::OpenBreditor.Ops.setCompany <- function( _r )
 {
-	local a = ::World.Assets, v = ::Math.max(0, _r.value.tointeger()), known = false;
+	// More would not fit into the game's numbers.
+	local a = ::World.Assets, v = _r.value > 2000000000 ? 2000000000 : ::Math.max(0, _r.value.tointeger()), known = false;
 	foreach( n in ::OpenBreditor.Assets ) if (n[2] == _r.key) known = true;
 	if (!known) throw "There is no such value.";
 	a["add" + _r.key](v - a["get" + _r.key]());

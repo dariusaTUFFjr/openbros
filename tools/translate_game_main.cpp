@@ -4,14 +4,23 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
 
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
 #include "lift32.h"
 #include "translate_game.h"
 
-int main(int argc, char** argv) {
+#include "obs/platform/processor.h"
+
+namespace {
+
+int run(int argc, char** argv) {
     obs::recomp::TranslateOptions options;
     options.arm64 = true;
     for (int i = 2; i + 1 < argc; i += 2) {
@@ -24,6 +33,10 @@ int main(int argc, char** argv) {
     if (argc < 2 || options.dir.empty()) {
         std::fprintf(stderr, "Usage: %s <game folder> --cache <folder> [--reuse <folder>] [--opt 0..2] [--jobs n]\n", argv[0]);
         return 1;
+    }
+    if (!obs::platform::processor_is_new_enough()) {  // before minutes of work for nothing
+        std::fprintf(stderr, "ERROR: %s\n", obs::platform::kProcessorTooOld);
+        return 3;
     }
     std::error_code ec;
     std::filesystem::create_directories(options.dir, ec);
@@ -46,4 +59,15 @@ int main(int argc, char** argv) {
     if (!obs::recomp::translate_game(all, options)) return 4;
     std::printf("[done]\n");
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {  // a full storage, for example
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 4;
+    }
 }

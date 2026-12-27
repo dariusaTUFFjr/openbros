@@ -227,6 +227,8 @@ inline void load_from_memory(CpuState* s) {
             }
             if (prepare) {
                 if (!kept) prepare_pixels(reinterpret_cast<std::uint32_t*>(base + pixels), png.width, png.height, flags);
+                // The game may have changed other flags of it meanwhile.
+                std::memcpy(&flags, base + t_picture + kPictureFlags, 4U);
                 flags &= ~kPrepared;
                 std::memcpy(base + t_picture + kPictureFlags, &flags, 4U);
             }

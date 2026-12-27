@@ -99,7 +99,7 @@ public:
     // --- state and hooks -----------------------------------------------------------------
     llvm::Value* state_ptr(std::size_t offset);
     void flush();
-    void reload();
+    void reload(bool after_call = true);
     // Call once the function is complete. A register that it never changes itself holds what the state holds,
     // from the entry on and after every call: takes out the writes of such registers to the state.
     void drop_unchanged_stores();

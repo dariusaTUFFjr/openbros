@@ -270,11 +270,16 @@ public:
         frame_done_ = std::chrono::steady_clock::now();
 #if defined(OBS_HAS_GLES32)
         if (display_ != EGL_NO_DISPLAY && surface_ != EGL_NO_SURFACE) {
-            return eglSwapBuffers(display_, surface_) == EGL_TRUE;
+            if (eglSwapBuffers(display_, surface_) == EGL_TRUE) return true;
+            context_lost_ = context_lost_ || eglGetError() == EGL_CONTEXT_LOST;
+            return false;
         }
 #endif
         return true;
     }
+
+    // The driver threw everything away that the game had loaded. There is no way to go on.
+    [[nodiscard]] bool context_lost() const noexcept { return context_lost_; }
 
     bool set_swap_interval(std::int32_t interval) {
 #if defined(OBS_HAS_GLES32)
@@ -300,6 +305,10 @@ public:
         }
 #endif
     }
+
+    // As the game set them.
+    [[nodiscard]] const std::array<std::int32_t, 4>& guest_viewport() const noexcept { return guest_viewport_; }
+    [[nodiscard]] const std::array<std::int32_t, 4>& guest_scissor() const noexcept { return guest_scissor_; }
 
     void apply_scissor(std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) {
         guest_scissor_ = {x, y, w, h};
@@ -541,10 +550,16 @@ public:
             return;
         }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+        while (glGetError() != GL_NO_ERROR) {}
         glGenerateMipmap(GL_TEXTURE_2D);
+        --far_view_budget_;
+        if (glGetError() != GL_NO_ERROR) {  // no memory for them: the picture alone still draws
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+            meta->picture = false;
+            return;
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
         meta->shrunk = true;
-        --far_view_budget_;
     }
 
     // The bound texture has another picture now: its copies are of the old one.
@@ -696,6 +711,7 @@ private:
     std::uint32_t active_tex_unit_ = 0U;
     std::array<std::uint32_t, 32> bound_tex_2d_{};
     int far_view_budget_ = 0;
+    bool context_lost_ = false;
     std::chrono::steady_clock::time_point frame_done_{};
     std::array<std::int32_t, 4> guest_viewport_ = {0, 0, 1920, 1080};
     std::array<std::int32_t, 4> guest_scissor_ = {0, 0, 1920, 1080};

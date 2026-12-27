@@ -52,9 +52,7 @@ public:
         }
         load_cv_.notify_all();
         if (load_thread_.joinable()) load_thread_.join();
-        for (auto& t : decode_threads_) {
-            if (t.joinable()) t.join();
-        }
+        for (auto& [thread, _] : decode_threads_) thread.join();
     }
 
     // Host hooks:
@@ -377,7 +375,13 @@ private:
             pcm->cancelled = cancelled_;
             std::lock_guard<std::mutex> lock(cache_mu_);
             music_cache_[path] = pcm;
-            decode_threads_.emplace_back([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
+            // Those of earlier tracks are done, and a thread that nobody joined keeps its memory.
+            std::erase_if(decode_threads_, [](auto& t) {
+                if (!t.second->load(std::memory_order_acquire)) return false;
+                t.first.join();
+                return true;
+            });
+            decode_threads_.emplace_back(std::thread([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
                 // A whole track takes seconds of processor time: the game goes first.
                 (void)obs::platform::android_perf::lower_current_thread_priority();
                 if (!decode(raw.data(), raw.size(), *pcm)) {
@@ -385,7 +389,7 @@ private:
                     pcm->samples16.clear();
                 }
                 pcm->ready->store(true, std::memory_order_release);
-            });
+            }), pcm->ready);
             return pcm;
         }
         if (!ok) return nullptr;
@@ -648,7 +652,7 @@ private:
     float rolloff_ = 1.0f;
     std::mutex cache_mu_;
     std::unordered_map<std::string, std::weak_ptr<const obs::audio::DecodedPcm>> music_cache_;
-    std::vector<std::thread> decode_threads_;
+    std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> decode_threads_;  // and whether each is done
     std::shared_ptr<std::atomic<bool>> cancelled_ = std::make_shared<std::atomic<bool>>(false);
     std::deque<Load> to_load_;  // with `cache_mu_`
     std::condition_variable load_cv_;

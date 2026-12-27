@@ -53,7 +53,7 @@ internal object ControllerPage {
         if (events) ['click', 'mousedown'].forEach(function (type) {
             var list = events[type];
             if (list) list.slice(0, list.delegateCount).forEach(function (h) {
-                window.jQuery(root).find(h.selector).each(function () { able.set(this, null); });
+                try { window.jQuery(root).find(h.selector).each(function () { able.set(this, null); }); } catch (e) { } // a mod's selector
             });
         });
     }
@@ -203,7 +203,7 @@ internal object ControllerPage {
     // Picks an item or a man up and puts him down. In between the frame carries him.
     function carry() {
         if (carried) {
-            var to = usable(focus) ? middle(box(focus)) : last;
+            var to = usable(focus) ? middle(box(focus)) : last || carried;
             carried = null;
             pointer('move', to);
             setTimeout(function () { pointer('up', to); window.OpenBrosNative.padTick(2); tick(); }, 70); // the page looks for places every 20 ms
@@ -224,7 +224,7 @@ internal object ControllerPage {
         var home = carried;
         carried = null;
         pointer('move', home);
-        setTimeout(function () { pointer('up', home); put(first(home)); }, 70);
+        setTimeout(function () { pointer('up', home); if (on) put(first(home)); }, 70);
     }
 
     function words(e) { return e ? e.textContent.replace(/\s+/g, ' ').trim() : ''; }
@@ -240,7 +240,7 @@ internal object ControllerPage {
         if (now < 0) now = tab.now || 0;
         tab.now = (now + dir + t.length) % t.length;
         press(t[tab.now], 0);
-        setTimeout(function () { put(first(null)); }, 120);
+        setTimeout(function () { if (on) put(first(null)); }, 120);
     }
     // The button that ends a window, such as "Next" or "Leave": the last one below its content.
     function mainButton() {

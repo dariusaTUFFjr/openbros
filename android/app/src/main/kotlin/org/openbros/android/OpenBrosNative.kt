@@ -84,7 +84,9 @@ object OpenBrosNative {
         userDocsDir: String,
         recompCacheDir: String,
         pictureCacheDir: String,
-        backupSaves: Boolean
+        backupSaves: Boolean,
+        /** Off: the game runs only its own code, translated. */
+        nativeCode: Boolean
     ): Int
 
     /** Ends that session and waits for it. Can take seconds: do not call on the main thread. */
@@ -171,10 +173,4 @@ object OpenBrosNative {
 
     @JvmStatic
     external fun nativeSetThermalStatus(status: Int)
-
-    @JvmStatic
-    external fun nativeScanModControls(installDir: String): String
-
-    @JvmStatic
-    external fun nativeGetSmapsSummary(): String
 }

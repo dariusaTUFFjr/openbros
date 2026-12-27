@@ -6,8 +6,8 @@ import java.io.File
  * Permanent app-private user storage layout for OpenBros (ported from OpenWSE2 `UserStorage.kt`).
  *
  * Keeps Battle Brothers saves, `config.cfg`, per-mod profiles, PGO profiles, and crash reports
- * under `filesDir/bb/user/`, strictly separated from disposable SAF read-through and LLVM `.so`
- * caches under `filesDir/recomp/cache/`.
+ * under `filesDir/bb/user/`, strictly separated from the translated code
+ * under `filesDir/recomp/cache/`.
  */
 object UserStorage {
     fun userDir(filesDir: File): File = File(filesDir, "bb/user")
@@ -16,17 +16,14 @@ object UserStorage {
 
     fun savegamesDir(filesDir: File): File = File(documentsDir(filesDir), "savegames")
 
-    fun configFile(filesDir: File): File = File(documentsDir(filesDir), "config.cfg")
-
     fun profilesRoot(filesDir: File): File = File(userDir(filesDir), "profiles")
 
     fun pgoProfileFile(filesDir: File): File = File(userDir(filesDir), "obs_pgo.txt")
 
     fun crashReportFile(filesDir: File): File = File(userDir(filesDir), "bb_report.txt")
 
-    fun gameLogHtmlFile(filesDir: File): File = File(documentsDir(filesDir), "log.html")
-
-    fun safCacheDir(filesDir: File): File = File(filesDir, "recomp/cache/saf_vfs")
+    /** The game keeps the pixels of large pictures there. */
+    fun pictureCacheDir(cacheDir: File): File = File(cacheDir, "pictures")
 
     fun recompSoCacheDir(filesDir: File): File = File(filesDir, "recomp/cache/arm64_so")
 

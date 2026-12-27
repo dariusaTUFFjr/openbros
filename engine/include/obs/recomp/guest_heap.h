@@ -116,7 +116,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             const Header h = read_header(payload);
-            if (h.magic != kHeaderMagic) return 0U;
+            if (h.magic != kHeaderMagic || h.in_use == 0U) return 0U;
             old_cap = h.capacity;
             if (new_size <= old_cap) {
                 return payload;

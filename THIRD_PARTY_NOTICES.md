@@ -15,12 +15,10 @@ in this repository.
   kotlinx.coroutines** (JetBrains s.r.o. and contributors), **JetBrains annotations**, **Guava
   ListenableFuture** (Google) — Apache-2.0. The text is in `licences/Apache-2.0.txt`.
 - **LLVM libc++** — Apache-2.0 WITH LLVM-exception. Linked into the app's native library.
-- **AMD FidelityFX CAS & FSR 1.0 (RCAS)** — MIT License, Copyright (c) Advanced Micro Devices, Inc.
-  The post-processing shaders in `engine/include/obs/graphics/postfx_shaders.h` are adapted from it.
 
 ## MIT License
 
-For OpenWSE2, Zydis and the AMD shaders, each with its own copyright notice as given above or in its
+For OpenWSE2 and Zydis, each with its own copyright notice as given above or in its
 source files:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and

@@ -144,8 +144,7 @@ of desktop WebKit/ICU/Renoir DLLs.
   Android `VibrationEffect` pulses.
 - **Display, Performance & Diagnostics:** Safe-area cutout / foldable / multi-window support
   (`RecompGameActivity.kt`), `FramePacer` (60 FPS + 30 FPS turn-based battery-saver cap), Android
-  ADPF (`perf_hint.cpp`), `smaps_summary.h` + mirrored `log.html` accessible diagnostics, and
-  `session_replay.h` soak testing. *(No Vulkan driver loader / `:vkprobe` / PanVK — OpenBros targets
+  ADPF (`perf_hint.cpp`). *(No Vulkan driver loader / `:vkprobe` / PanVK — OpenBros targets
   native GLES 3.2 directly.)*
 - **Input Hub & UX:**
   - Direct hex touch (tap, 1-finger pan, 2-finger pinch zoom, long-press hover tooltip)
@@ -155,14 +154,13 @@ of desktop WebKit/ICU/Renoir DLLs.
   - UI scale slider wired directly into Battle Brothers' native `engine.trigger('setUIScale', ...)`
     + WebView zoom
   - Full native **keyboard + mouse** and **gamepad/controller** support copied directly from
-    OpenWSE2's proven stack (`NativeKeyboardMapper.kt`, `CapturedPointerTracker.kt`,
+    OpenWSE2's proven stack (`NativeKeyboardMapper.kt`,
     `GameController.kt`, `ControllerPage.kt`, `pad_cursor.h`, `input_hub.h`) — including full mouse hover,
     right-click, scroll wheel, custom `.cur` cursors, analog stick camera/cursor control,
     tile-by-tile steps in battles, and focus navigation in every menu, including those of mods.
   - Auto-open soft keyboard on `OnTextInputTypeChanged` / HTML `<input>` focus
-- **Mod Manager, DLCs, Saves & Launcher:** SAF-backed `C:\BattleBrothers` mount (with `caching_vfs.h`
-  read-through cache), non-destructive VFS hide-list Mod Manager (`data/*.zip` enable/disable, named
-  profiles, deterministic load order, MSU keybind auto-detector), all official DLCs (`data_003`
+- **Mod Manager, DLCs, Saves & Launcher:** SAF-backed `C:\BattleBrothers` mount, non-destructive VFS hide-list Mod Manager (`data/*.zip` enable/disable, named
+  profiles, deterministic load order), all official DLCs (`data_003`
   Lindwurm, `data_004` Beasts & Exploration, `data_006` Warriors of the North, `data_008` Blazing
   Deserts, `data_010` Of Flesh and Faith), controller-navigable 9-language Jetpack Compose launcher
   (`WseFocus.kt`, `AppLanguage.kt`, `UpdateChecker.kt`), `config.cfg` editor, and Ironman-safe

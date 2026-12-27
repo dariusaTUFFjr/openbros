@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -231,7 +232,11 @@ public:
     // `registrationFinished` guest IEventHandler right after `ViewListener::OnReadyForBindings()`
     // so Battle Brothers transitions out of UI-registration wait into live gameplay/menu rendering.
     bool auto_fire_registration_finished = false;
-    std::chrono::milliseconds main_menu_patience{30'000};  // see `wait_for_main_menu`
+    // See `wait_for_main_menu`. `page_runs`: false while the page cannot answer, such as in the background; that time
+    // does not count. `on_no_main_menu` stops the game: to go on could cost the player a save.
+    std::chrono::milliseconds main_menu_patience{60'000};
+    std::function<bool()> page_runs;
+    std::function<void()> on_no_main_menu;
 
     // Binds any of the 34 `CoherentUIGT.dll` IAT imports at `slot_va`.
     bool bind_iat(std::uint32_t slot_va, const std::string& name) {
@@ -674,7 +679,9 @@ private:
         }
         for (const auto& call : batch) {
             if (s.unwind_esp != 0U) break;
-            if (call.args_json.find("\"onScreenShown\"") != std::string::npos) ++screens_shown_;
+            if (call.args_json.starts_with("[" + main_menu_id_) && call.args_json.find("\"onScreenShown\"") != std::string::npos) {
+                ++main_menus_shown_;
+            }
             const std::string res = dispatch_js_call(s, call.name, call.args_json);
             if (on_resolve_call) on_resolve_call(call.call_id, res);
         }
@@ -691,8 +698,9 @@ private:
     // So a campaign that is left for the main menu goes no further until the page has answered.
     void wait_for_main_menu(CpuState& s) {
         if (!main_menu_opening_) return;
-        const auto give_up = std::chrono::steady_clock::now() + main_menu_patience;
-        while (screens_shown_ == shown_before_main_menu_ && s.unwind_esp == 0U && !rt_.stopping()) {
+        const bool left_campaign = main_menus_shown_ != 0U;  // the first one of a game has none before it
+        auto give_up = std::chrono::steady_clock::now() + main_menu_patience;
+        while (main_menus_shown_ == shown_before_main_menu_ && s.unwind_esp == 0U && !rt_.stopping()) {
             {
                 std::unique_lock<std::mutex> lock(call_queue_mu_);
                 // Short waits: a stop of the game does not wake this one.
@@ -700,8 +708,12 @@ private:
                                      [this] { return !pending_js_calls_.empty() || !pending_resources_.empty(); });
             }
             answer_page(s);
-            if (std::chrono::steady_clock::now() >= give_up) {
+            const auto now = std::chrono::steady_clock::now();
+            if (page_runs && !page_runs()) {
+                give_up = now + main_menu_patience;
+            } else if (now >= give_up && main_menus_shown_ == shown_before_main_menu_) {
                 std::fprintf(stderr, "[coherent] the page did not show the main menu in time\n");
+                if (left_campaign && on_no_main_menu) on_no_main_menu();
                 break;
             }
         }
@@ -843,7 +855,8 @@ private:
         if (top.kind == ContainerKind::object) {
             if (top.expect_key) {
                 if (top.count > 0U) dst.push_back(',');
-                dst += json_token;
+                // `{-1:0}` is no JavaScript, and with it the whole message would be lost.
+                dst += json_token.starts_with('"') ? json_token : '"' + json_token + '"';
                 dst.push_back(':');
                 top.expect_key = false;
             } else {
@@ -862,9 +875,17 @@ private:
         // Diagnostic history only: bounded, a campaign triggers events for hours.
         if (triggered_events_.size() >= 256U) triggered_events_.erase(triggered_events_.begin(), triggered_events_.begin() + 128);
         triggered_events_.push_back({name, json_args});
-        if (in_advance_ && name == "callFromSQ" && json_args.rfind(R"(["MainMenuScreen","","show")", 0) == 0U) {
-            main_menu_opening_ = true;
-            shown_before_main_menu_ = screens_shown_;
+        constexpr std::string_view kMainMenuIs = R"(["MainMenuScreen","","onConnection",)";
+        if (name == "callFromSQ" && json_args.starts_with(kMainMenuIs)) {
+            main_menu_id_ = json_args.substr(kMainMenuIs.size());
+            if (!main_menu_id_.empty()) main_menu_id_.back() = ',';  // as its answers begin
+        } else if (name == "callFromSQ" && json_args.starts_with(R"(["MainMenuScreen","","show")")) {
+            if (in_advance_) {
+                main_menu_opening_ = true;
+                shown_before_main_menu_ = main_menus_shown_;
+            } else {
+                std::fprintf(stderr, "[coherent] the main menu opens outside the page's own frame\n");
+            }
         }
         if (on_trigger_event) on_trigger_event(name, json_args);
     }
@@ -1123,7 +1144,8 @@ private:
     // Game thread only, see `wait_for_main_menu`.
     bool in_advance_ = false;
     bool main_menu_opening_ = false;
-    std::uint32_t screens_shown_ = 0U;
+    std::string main_menu_id_;  // how the page names it in its answers, with a comma; any screen while it is empty
+    std::uint32_t main_menus_shown_ = 0U;
     std::uint32_t shown_before_main_menu_ = 0U;
     std::deque<PendingJsCall> pending_js_calls_;
     std::deque<std::shared_ptr<ResourceRequest>> pending_resources_;

@@ -18,6 +18,9 @@ data class OpenBrosConfig(
     val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 (uncapped)
     val combatHaptics: Boolean = true,
     val ironmanCrashBackup: Boolean = true,
+    val fitWindows: Boolean = true,             // the page's window and text fitters
+    val fastCode: Boolean = true,               // native code in place of the game's, and the picture store
+    val editorInGame: Boolean = false,          // OpenBreditor also without a save that is opened in it
     val updateCheck: Boolean = true,            // asks GitHub for a newer OpenBros, twice a day at most
     val hardwareCursor: Boolean = true,
     val installTreeUri: String = "",
@@ -38,6 +41,9 @@ object BBConfigCodec {
             fpsCap = p.getInt("fps_cap", 60),
             combatHaptics = p.getBoolean("combat_haptics", true),
             ironmanCrashBackup = p.getBoolean("ironman_crash_backup", true),
+            fitWindows = p.getBoolean("fit_windows", true),
+            fastCode = p.getBoolean("fast_code", true),
+            editorInGame = p.getBoolean("editor_in_game", false),
             updateCheck = p.getBoolean("update_check", true),
             hardwareCursor = p.getBoolean("hardware_cursor", true),
             installTreeUri = p.getString("install_tree_uri", "").orEmpty(),
@@ -55,6 +61,9 @@ object BBConfigCodec {
             .putInt("fps_cap", cfg.fpsCap)
             .putBoolean("combat_haptics", cfg.combatHaptics)
             .putBoolean("ironman_crash_backup", cfg.ironmanCrashBackup)
+            .putBoolean("fit_windows", cfg.fitWindows)
+            .putBoolean("fast_code", cfg.fastCode)
+            .putBoolean("editor_in_game", cfg.editorInGame)
             .putBoolean("update_check", cfg.updateCheck)
             .putBoolean("hardware_cursor", cfg.hardwareCursor)
             .putString("install_tree_uri", cfg.installTreeUri)

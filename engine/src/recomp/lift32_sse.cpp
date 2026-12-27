@@ -1074,11 +1074,10 @@ Lifted lift_sse(Ctx& c, const DInsn32& d) {
             Value* m1 = B.CreateExtractElement(masked, std::uint64_t{1});
             sum = x86_nan(c, B.CreateFAdd(m0, m1), m0, m1);
         } else {
-            Value* s01 = B.CreateFAdd(B.CreateExtractElement(masked, std::uint64_t{0}),
-                                      B.CreateExtractElement(masked, std::uint64_t{1}));
-            Value* s23 = B.CreateFAdd(B.CreateExtractElement(masked, std::uint64_t{2}),
-                                      B.CreateExtractElement(masked, std::uint64_t{3}));
-            sum = B.CreateFAdd(s01, s23);
+            const auto add = [&](Value* x, Value* y) { return x86_nan(c, B.CreateFAdd(x, y), x, y); };
+            Value* s01 = add(B.CreateExtractElement(masked, std::uint64_t{0}), B.CreateExtractElement(masked, std::uint64_t{1}));
+            Value* s23 = add(B.CreateExtractElement(masked, std::uint64_t{2}), B.CreateExtractElement(masked, std::uint64_t{3}));
+            sum = add(s01, s23);
         }
         c.set_xmm(dst, B.CreateShuffleVector(splat_vec(c, sum, n), zero,
                                              llvm::ArrayRef<int>(out_mask.data(), n)));

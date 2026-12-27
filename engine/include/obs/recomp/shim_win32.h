@@ -22,10 +22,17 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "obs/platform/archive_reader.h"
 #include "obs/platform/big_stack_thread.h"
@@ -104,6 +111,16 @@ public:
         }
     }
 
+    // The file ends where its next byte would go.
+    [[nodiscard]] static bool cut_here(std::FILE* fp) {
+        const long at = std::ftell(fp);
+#if defined(_WIN32)
+        return at >= 0 && ::_chsize_s(::_fileno(fp), at) == 0;
+#else
+        return at >= 0 && ::ftruncate(::fileno(fp), at) == 0;
+#endif
+    }
+
     // Spawns a real host thread running a 32-bit `__stdcall` guest thread proc
     // (`unsigned __stdcall proc(void* arg)`), with its own 512 KiB guest stack, TEB, and PE `.tls`.
     std::uint32_t spawn_guest_thread(GuestAddr start_va, GuestAddr arg_va, std::uint32_t* tid_out = nullptr) {
@@ -123,7 +140,8 @@ public:
             std::lock_guard<std::mutex> lock(sync_mu_);
             if (shutting_down_.load()) return 0U;  // `stop_and_join` has already collected the threads
             events_[h] = done_ev;
-            worker_threads_.emplace_back([this, start_va, arg_va, stack_top, teb_va = tenv.teb_va, done_ev]() {
+            try {
+                worker_threads_.emplace_back([this, start_va, arg_va, stack_top, teb_va = tenv.teb_va, done_ev]() {
                 CpuState tcpu{};
                 tcpu.arena_base = arena_.base_address();
                 tcpu.hooks = rt_.hooks();
@@ -136,7 +154,11 @@ public:
                 if (on_guest_thread) on_guest_thread(false);
                 give_up_mutexes();
                 signal(*done_ev);
-            });
+                });
+            } catch (const std::system_error&) {  // no room for one more: the game is told so
+                events_.erase(h);
+                return 0U;
+            }
         }
         return h;
     }
@@ -726,9 +748,10 @@ public:
                 });
             }
             if (name == "FlushFileBuffers" || name == "SetEndOfFile") {
-                return reg_file(1, [this](CpuState& s) {
+                return reg_file(1, [this, cut = name == "SetEndOfFile"](CpuState& s) {
                     auto it = open_files_.find(rt_.stack_arg32(s, 0U));
-                    if (it == open_files_.end() || it->second.fp == nullptr || std::fflush(it->second.fp) == 0) return 1U;
+                    if (it == open_files_.end() || it->second.fp == nullptr) return 1U;
+                    if (std::fflush(it->second.fp) == 0 && (!cut || cut_here(it->second.fp))) return 1U;
                     saves().failed(it->second.fp);
                     proc_.set_last_error(s.teb, kDiskFull);
                     return 0U;
@@ -830,9 +853,10 @@ public:
                 });
             }
             if (name == "DeleteFileA" || name == "RemoveDirectoryA") {
-                return reg_std(1, [this](CpuState& s) {
+                return reg_std(1, [this, name](CpuState& s) {
                     const std::string p = map_win32_path(arena_.read_cstr(rt_.stack_arg32(s, 0U)));
                     std::error_code ec;
+                    if (name == "DeleteFileA") save_writes->keep_before_delete(p);
                     const bool removed = std::filesystem::remove(p, ec);
                     files_changed();
                     return removed ? 1U : 0U;

@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.webkit.WebView
 import org.openbros.recomp.CoherentWebViewBridge
+import kotlin.math.hypot
 
 /**
  * Invisible view on top of the game picture and the game's HTML UI. Both fill the screen, so for
@@ -61,7 +62,7 @@ class GameInputRouter(
             }
             MotionEvent.ACTION_SCROLL -> {
                 val copy = MotionEvent.obtain(event)
-                bridge.hitTestUi(event.x / width, event.y / height) { onPage ->
+                bridge.hitTestUi(event.x / width.coerceAtLeast(1), event.y / height.coerceAtLeast(1)) { onPage ->
                     if (onPage) sendToPage(copy) else toGame(copy)
                     copy.recycle()
                 }
@@ -77,12 +78,19 @@ class GameInputRouter(
         hover = MotionEvent.obtain(event)
         if (askingHover) return // the answer below takes the newest position
         askingHover = true
+        val asked = event.x to event.y
         bridge.hitTestUi(event.x / width.coerceAtLeast(1), event.y / height.coerceAtLeast(1)) { onPage ->
             askingHover = false
             val latest = hover
             hover = null
             if (latest != null) {
-                if (onPage) onPointerOverPage(latest.x, latest.y) else toGame(latest)
+                if (hypot(latest.x - asked.first, latest.y - asked.second) > MOVED_ON) {
+                    hoverGame(latest) // the answer is about a place that the mouse has left
+                } else if (onPage) {
+                    onPointerOverPage(latest.x, latest.y)
+                } else {
+                    toGame(latest)
+                }
                 latest.recycle()
             }
         }
@@ -145,5 +153,6 @@ class GameInputRouter(
 
     private companion object {
         const val LOST_ANSWER_MS = 3000L
+        const val MOVED_ON = 24f // pixels
     }
 }

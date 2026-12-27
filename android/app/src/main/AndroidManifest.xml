@@ -49,12 +49,20 @@
             android:name=".GameKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
-            android:process=":recomp" />
+            android:process=":recomp">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the running game, which cannot be saved at any moment, from being ended during a short switch to another app" />
+        </service>
 
         <!-- Keeps an import of the game going while the launcher is in the background. -->
         <service
             android:name=".PrepForegroundService"
             android:exported="false"
-            android:foregroundServiceType="specialUse" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Copies the player's game into the app and translates it, which takes several minutes" />
+        </service>
     </application>
 </manifest>

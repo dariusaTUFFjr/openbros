@@ -149,13 +149,17 @@ internal class GameController(
         // At once, not with the next picture: a short press may be over by then.
         if (dx != 0 || dy != 0) directions()
         when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_L2 -> { triggers[0] = down; triggers() }
-            KeyEvent.KEYCODE_BUTTON_R2 -> { triggers[1] = down; triggers() }
+            KeyEvent.KEYCODE_BUTTON_L2 -> if (!event.device.has(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE)) { triggers[0] = down; triggers() }
+            KeyEvent.KEYCODE_BUTTON_R2 -> if (!event.device.has(MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS)) { triggers[1] = down; triggers() }
             KeyEvent.KEYCODE_BUTTON_Y -> if (mode == Mode.BATTLE) holdToEndTurn(down) else if (down) press(event.keyCode)
             else -> if (down) press(event.keyCode)
         }
         return true
     }
+
+    /** Many controllers send a trigger both as a button and as an axis: then only the axis counts. */
+    private fun InputDevice?.has(vararg axes: Int) =
+        axes.any { this?.getMotionRange(it, InputDevice.SOURCE_JOYSTICK) != null }
 
     private fun press(keyCode: Int) {
         when (keyCode) {

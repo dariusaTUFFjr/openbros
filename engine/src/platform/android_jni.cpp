@@ -24,12 +24,10 @@
 #include "obs/audio/stereo_mixer.h"
 #include "obs/graphics/gles32_backend.h"
 #include "obs/platform/big_stack_thread.h"
-#include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/perf_hint.h"
 #include "obs/platform/performance.h"
 #include "obs/platform/sampler.h"
 #include "obs/platform/script_sampler.h"
-#include "obs/platform/smaps_summary.h"
 #include "obs/platform/vfs.h"
 #include "obs/recomp/coherent_coui_loader.h"
 #include "obs/recomp/guest_session.h"
@@ -370,6 +368,10 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
     cbs.on_load_url = [](const std::string& url) { notify_load_url(url); };
     cbs.on_trigger_event = [](const std::string& name, const std::string& args) { notify_trigger_event(name, args); };
     cbs.on_resolve_call = [](int id, const std::string& res) { notify_resolve_call(id, res); };
+    cbs.page_runs = [&st] {
+        std::lock_guard<std::mutex> lock(st.mu);
+        return st.window != nullptr;
+    };
     cbs.on_haptic_pulse = [](const obs::recomp::shim::CombatHapticPulse& p) { notify_haptic_pulse(p); };
     cbs.on_after_swap_buffers = [&st, &adpf, &last_frame_tp, target_ns](std::size_t) mutable {
         const auto now = std::chrono::steady_clock::now();
@@ -390,6 +392,10 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
         }
         if (sleep_ns > 500000LL) std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
         service_window(st);
+        if (st.gles.context_lost()) {
+            std::lock_guard<std::mutex> lock(st.mu);
+            if (st.session) st.session->request_stop("Android took the game's pictures out of the graphics memory. Start it again.");
+        }
         last_frame_tp = std::chrono::steady_clock::now();
     };
     cbs.on_notice = [](obs::recomp::Notice n, const std::string& detail) { notify_notice(n, detail); };
@@ -433,6 +439,7 @@ void game_loop(AndroidRuntimeState& st, const obs::recomp::GuestSessionConfig& s
                 running->set_start_size(m.logical_width, m.logical_height);
             }
         }
+        service_window(st);  // the player may have left while it was prepared
         __android_log_print(ANDROID_LOG_INFO, "OpenBros", "Starting Battle Brothers ARM64 runtime (%zu functions)",
                             running->function_count());
         std::string stop_reason;
@@ -469,7 +476,7 @@ JNIEXPORT jint JNICALL
 Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     JNIEnv* env, jclass cls, jobject surface, jint width, jint height,
     jint fps_cap, jstring j_install_dir, jstring j_user_docs_dir, jstring j_recomp_cache_dir,
-    jstring j_picture_cache_dir, jboolean backup_saves) {
+    jstring j_picture_cache_dir, jboolean backup_saves, jboolean native_code) {
     cache_jni_refs(env, cls);
     auto& st = state();
     std::lock_guard<std::mutex> lifecycle(st.lifecycle_mu);
@@ -484,6 +491,7 @@ Java_org_openbros_android_OpenBrosNative_nativeStartSession(
     scfg.recomp_cache_dir = jstr_to_utf8(env, j_recomp_cache_dir);
     scfg.picture_cache_dir = jstr_to_utf8(env, j_picture_cache_dir);
     scfg.backup_saves = backup_saves == JNI_TRUE;
+    scfg.native_code = native_code == JNI_TRUE;
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.window = win;
@@ -718,6 +726,8 @@ Java_org_openbros_android_OpenBrosNative_nativeOnMouseButton(
         std::lock_guard<std::mutex> lock(st.mu);
         st.gles.scaler().physical_to_guest(phys_x, phys_y, gx, gy);
     }
+    constexpr std::uint32_t kKeys[3] = {0x01U, 0x02U, 0x04U};
+    if (down != JNI_TRUE && button >= 0 && button < 3 && !st.input.is_vk_down(kKeys[button])) return;  // released already
     st.input.push_mouse_button(
         button, down == JNI_TRUE, static_cast<std::int32_t>(gx), static_cast<std::int32_t>(gy));
 }
@@ -791,21 +801,6 @@ Java_org_openbros_android_OpenBrosNative_nativeSetThermalStatus(JNIEnv*, jclass,
     snap.status = obs::platform::sanitize_thermal_status(status);
     std::lock_guard<std::mutex> lock(st.mu);
     st.pacer.update_thermal(snap);
-}
-
-JNIEXPORT jstring JNICALL
-Java_org_openbros_android_OpenBrosNative_nativeScanModControls(
-    JNIEnv* env, jclass, jstring j_install_dir) {
-    const std::string dir = jstr_to_utf8(env, j_install_dir);
-    obs::platform::HostVfs vfs(dir);
-    const std::string json = obs::platform::ModControlsDetector::scan_data_dir(vfs).to_json();
-    return new_jstring(env, json);
-}
-
-JNIEXPORT jstring JNICALL
-Java_org_openbros_android_OpenBrosNative_nativeGetSmapsSummary(JNIEnv* env, jclass) {
-    const std::string summary = obs::platform::smaps_summary_line(10U);
-    return new_jstring(env, summary);
 }
 
 }  // extern "C"

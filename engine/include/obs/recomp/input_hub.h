@@ -2,7 +2,7 @@
 // Unicode Custom Label Codec for OpenBros (M5, adapted from OpenWSE2).
 //
 // Bridges Android touch gestures, native USB/Bluetooth keyboard+mouse (`NativeKeyboardMapper`,
-// `CapturedPointerTracker`), and gamepads (`GamepadBindings`) into Win32 `USER32` messages
+// a captured mouse), and gamepads (`GamepadBindings`) into Win32 `USER32` messages
 // (`PeekMessageW`, `GetAsyncKeyState`, `GetCursorPos`) in logical guest pixel coordinates.
 
 #pragma once
@@ -220,7 +220,7 @@ public:
         if (px > 0.0f) hex_cfg_.drag_threshold_px = std::clamp(px, 4.0f, 80.0f);
     }
 
-    // --- Direct Keyboard & Mouse injection (used by NativeKeyboardMapper / CapturedPointerTracker / Gamepad) ---
+    // --- Direct Keyboard & Mouse injection (used by NativeKeyboardMapper / mouse / gamepad) ---
     void push_key(std::uint32_t vk, bool down, std::uint32_t time_ms = 0U) {
         std::lock_guard<std::mutex> lock(mu_);
         if (vk < vk_down_.size()) vk_down_[vk] = down;
@@ -422,7 +422,7 @@ public:
 
         if (pointer_id != p0_id_ && pointer_id != p1_id_) return;  // a third finger
         if (active_pointers_ == 2) {
-            if (!pinch_moved_ && now_ms < p1_down_ms_ + hex_cfg_.hover_hold_ms) {
+            if (!pinch_moved_ && !only_stops_ && now_ms < p1_down_ms_ + hex_cfg_.hover_hold_ms) {
                 // 2-finger quick tap -> instant right-click (equip / loot / move / cancel).
                 const std::int32_t rx = static_cast<std::int32_t>(std::lround(p0_x_));
                 const std::int32_t ry = static_cast<std::int32_t>(std::lround(p0_y_));
@@ -436,6 +436,7 @@ public:
                 p0_y_ = p1_y_;
             }
             p1_id_ = -1;
+            pinch_end_ms_ = now_ms;
             gesture_ = GestureState::consumed;
             if (touch_camera_.held()) hold_camera_locked(now_ms);  // the finger that stays goes on moving the map
             return;
@@ -443,12 +444,17 @@ public:
 
         if (active_pointers_ == 1 && pointer_id == p0_id_) {
             const float dist = std::hypot(gx - p0_start_x_, gy - p0_start_y_);
-            if (gesture_ == GestureState::pending_tap && dist < hex_cfg_.drag_threshold_px && !only_stops_) {
+            // A tap whose end arrives late, on a slow frame, is still a tap although the tile info is there already.
+            const bool tap = gesture_ == GestureState::pending_tap ||
+                             (gesture_ == GestureState::hovering && now_ms < rest_ms_ + hex_cfg_.hover_hold_ms);
+            if (tap && dist < hex_cfg_.drag_threshold_px && !only_stops_) {
                 emit_tap_locked(0, ix, iy, static_cast<std::uint32_t>(now_ms));
             } else if (gesture_ == GestureState::panning) {
                 end_drag_locked(ix, iy, static_cast<std::uint32_t>(now_ms));
             }
-            touch_camera_.release(now_ms);
+            // The fingers of a pinch rarely leave together: the second one throws nothing.
+            touch_camera_.release(now_ms, pinch_end_ms_ != 0U && now_ms < pinch_end_ms_ + kPinchEndMs);
+            pinch_end_ms_ = 0U;
             // Note: `GestureState::hovering` intentionally emits NO click on release!
             cursor_x_ = ix;
             cursor_y_ = iy;
@@ -544,6 +550,11 @@ public:
         const bool drags = map_drag_ || std::any_of(queue_.begin(), queue_.end(), [](const Win32Msg& m) { return m.map_drag; });
         return touch_camera_.frame(game, least, most, seconds, drags);
     }
+    // The game shows another scene, or none.
+    void touch_camera_forget() {
+        std::lock_guard<std::mutex> lock(mu_);
+        touch_camera_.forget();
+    }
     void touch_camera_done(const PadCamera& is) {
         std::lock_guard<std::mutex> lock(mu_);
         touch_camera_.done(is);
@@ -573,6 +584,8 @@ private:
     // The game acts on a click after it asked where the pointer is, so the pointer must stay for that
     // whole frame: with fewer than two, every tap on the map was ignored.
     static constexpr std::uint8_t kFramesToLeave = 3U;
+
+    static constexpr std::uint64_t kPinchEndMs = 150U;
 
     static bool is_mouse(const Win32Msg& m) noexcept {
         return m.message >= wm::kMouseMove && m.message <= wm::kMouseWheel;
@@ -685,6 +698,7 @@ private:
     float p0_x_ = 0.0f, p0_y_ = 0.0f;
     float p1_start_x_ = 0.0f, p1_start_y_ = 0.0f;
     std::uint64_t p1_down_ms_ = 0U;
+    std::uint64_t pinch_end_ms_ = 0U;  // when one of two fingers left
     float p1_x_ = 0.0f, p1_y_ = 0.0f;
     std::uint64_t p0_down_ms_ = 0U;
     float rest_x_ = 0.0f, rest_y_ = 0.0f;  // where the finger lies still, and since when

@@ -26,7 +26,6 @@ inline constexpr GuestAddr kGet = kScriptGet;           // GOG 1.5.2.3; `install
 inline constexpr GuestAddr kAskParents = 0x0058F430U;   // `FallBackGet`: parents, then the handler of the table
 inline constexpr GuestAddr kNoSuchName = 0x00589240U;   // `Raise_IdxError`
 inline constexpr GuestAddr kTableMethods = 0x0062EBC4U;
-inline constexpr GuestAddr kInAskParents = 0x0058F4B6U;  // where `kAskParents` goes on after asking a parent
 
 inline constexpr std::uint32_t kNull = 0x01000001U;
 inline constexpr std::uint32_t kBool = 0x01000008U;
@@ -149,11 +148,7 @@ inline void get(CpuState* s) {
     if (m.get(esp + 0x14U) == 0U) {
         if (const GuestAddr entry = find(m, m.get(vm + 0x34U), name); entry != 0U) return finish_with(s, m, entry, to);
     }
-    // `kAskParents` goes on to ask others, and whoever finds nothing at the end writes the text.
-    if (m.get(esp) != kInAskParents &&
-        !call(s, m, g_no_such_name.load(std::memory_order_relaxed), vm, 0x0058F286U, {key})) {
-        return;
-    }
+    if (!call(s, m, g_no_such_name.load(std::memory_order_relaxed), vm, 0x0058F286U, {key})) return;
     finish(s, m, false);
 }
 

@@ -34,6 +34,8 @@ class CoherentWebViewBridge(
     private val onEngineCall: (callId: Int, name: String, argsJson: String) -> Unit,
     /** OpenBreditor's part of the page, as HTML for its head. */
     private val editorPage: () -> String = { "" },
+    /** Off: windows and texts stay as the game and its mods put them. */
+    private val fitWindows: Boolean = true,
     private val onTextFocus: (focused: Boolean, fieldY: Float) -> Unit,
     private val onReady: () -> Unit,
     /** Android ended the page's process, or it crashed. The page cannot come back. */
@@ -96,7 +98,11 @@ class CoherentWebViewBridge(
                 request: WebResourceRequest,
             ): WebResourceResponse? {
                 val uri = request.url ?: return null
-                val virtualPath = extractCouiVirtualPath(uri) ?: return null
+                val virtualPath = extractCouiVirtualPath(uri)
+                if (virtualPath == null) { // never the network, whatever the settings let through
+                    if (uri.scheme?.lowercase(Locale.US) in setOf("data", "blob", "about")) return null
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                }
                 // An exception here would end the whole game: a damaged mod is only a missing picture.
                 val bytes = try {
                     assetLoader(virtualPath)
@@ -122,6 +128,7 @@ class CoherentWebViewBridge(
                     mapOf(
                         "Access-Control-Allow-Origin" to "*",
                         "Cache-Control" to "no-store",
+                        "Content-Security-Policy" to PAGE_POLICY,
                     ),
                     ByteArrayInputStream(body),
                 )
@@ -223,7 +230,7 @@ class CoherentWebViewBridge(
         val at = head?.range?.last?.plus(1) ?: 0
         val inject = "<meta name=\"viewport\" content=\"${viewport()}\"/>" +
             "<style>$PAGE_CSS${ControllerPage.CSS}</style>" +
-            "<script>$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script><script>$TEXT_CENTERER_JS</script>" +
+            "<script>window.__obsFit=$fitWindows;$COHERENT_AND_TOUCH_BRIDGE_JS</script><script>$WINDOW_FITTER_JS</script><script>$TEXT_CENTERER_JS</script>" +
             "<script>${ControllerPage.JS}</script>" + editorPage()
         return (text.substring(0, at) + inject + text.substring(at)).toByteArray(Charsets.UTF_8)
     }
@@ -415,16 +422,18 @@ class CoherentWebViewBridge(
             "transform:scale(0.85);transform-origin:left top}" +
             // The statues beside the character screen are 90.6rem high, more than the page. They are part of the
             // panel's picture: that one keeps its size without them, and they are drawn again to fit the page.
+            // The numbers are the game's own picture's; the window fitter measures the one that is really there.
             ".character-screen .character-screen-statuetes{box-sizing:border-box;" +
-            "padding:0 17.3rem 0 20.6rem;background-origin:border-box;background-clip:content-box}" +
+            "padding:0 var(--obs-panel-right,17.3rem) 0 var(--obs-panel-left,20.6rem);background-origin:border-box;" +
+            "background-clip:content-box}" +
             ".character-screen .character-screen-statuetes:before," +
-            ".character-screen .character-screen-statuetes:after{content:'';position:fixed;top:.4rem;" +
-            "bottom:.4rem;background-image:inherit;background-repeat:no-repeat;" +
-            "background-size:auto 100%}" +
-            ".character-screen .character-screen-statuetes:before{right:calc(50% + 50.4rem);" +
-            "width:17.8rem;background-position:left top}" +
-            ".character-screen .character-screen-statuetes:after{left:calc(50% + 53.7rem);" +
-            "width:14.7rem;background-position:right top}" +
+            ".character-screen .character-screen-statuetes:after{content:'';position:fixed;" +
+            "top:var(--obs-statue-top,.4rem);height:var(--obs-statue-high,calc(100% - .8rem));" +
+            "background-image:inherit;background-repeat:no-repeat;background-size:auto 100%}" +
+            ".character-screen .character-screen-statuetes:before{right:calc(50% + var(--obs-statue-l,50.4rem));" +
+            "width:var(--obs-statue-lw,17.8rem);background-position:left top}" +
+            ".character-screen .character-screen-statuetes:after{left:calc(50% + var(--obs-statue-r,53.7rem));" +
+            "width:var(--obs-statue-rw,14.7rem);background-position:right top}" +
             // The panel starts 12.5rem into that picture and is 78.2rem high: the same gap above and below.
             ".character-screen:not(.large) .character-screen-statuetes{top:calc(50% - 51.6rem)!important;" +
             "bottom:auto!important;margin-top:0!important;margin-bottom:0!important}" +
@@ -443,6 +452,10 @@ class CoherentWebViewBridge(
         /** 1 for a phone, 0 for a tablet, by the height of the screen in dp. */
         fun phoneFactor(heightDp: Float): Float = ((600f - heightDp) / 200f).coerceIn(0f, 1f)
         const val VIRTUAL_HOST = "coui.openbros.local"
+
+        /** The scripts of the game and its mods reach only the game's own files, also with a WebSocket or a worker. */
+        private const val PAGE_POLICY = "default-src 'self' coui: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
+            "connect-src 'self' coui: data: blob:; worker-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'"
 
         fun extractCouiVirtualPath(uri: Uri): String? {
             return when (uri.scheme?.lowercase(Locale.US)) {
@@ -494,6 +507,7 @@ class CoherentWebViewBridge(
                     '"' -> sb.append("\\\"")
                     '\\' -> sb.append("\\\\")
                     '\n' -> sb.append("\\n")
+                    '\u2028', '\u2029' -> sb.append("\\u").append(Integer.toHexString(ch.code))
                     '\r' -> sb.append("\\r")
                     else -> sb.append(ch)
                 }
@@ -510,6 +524,7 @@ class CoherentWebViewBridge(
     // Fits every window to the page when it opens or changes, so that the windows of mods need no rules of
     // their own. A window is the outermost large box with a picture behind it. Only what is certainly wrong is
     // touched, and only once the window stands still.
+    if (window.__obsFit === false) return;
     var seen = new WeakMap(), timer = 0, pause = 120;
     function rem() { return parseFloat(getComputedStyle(document.documentElement).fontSize) || 10; }
     function pictured(s) { return s.content !== 'none' && s.backgroundImage !== 'none'; }
@@ -542,26 +557,39 @@ class CoherentWebViewBridge(
             if (!/^(IMG|INPUT|BUTTON|TEXTAREA|SELECT)$/.test(e.tagName) &&
                 ![].some.call(e.childNodes, function (n) { return n.nodeType === 3 && /\S/.test(n.nodeValue); })) continue;
             var b = e.getBoundingClientRect();
+            if (e.closest('.velocity-animating')) continue; // still on its way in
             if (!b.width || !b.height || b.left >= -1 && b.top >= -1 && b.right <= W + 1 && b.bottom <= H + 1) continue;
             if (!e.closest('.aciSb_cnt,.jspContainer,.scroll-container,.jspPane')) return true;
         }
         return false;
     }
 
+    // A background: it is as large as the page, or reaches beyond it with nothing that one has to see there.
+    function fillsPage(c, b) {
+        var W = innerWidth, H = innerHeight;
+        return b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 && (b.width < W + 3 && b.height < H + 3 || !cutsContent(c));
+    }
+    // Whether it can be seen, with everything around it. A screen that fades out keeps its windows as they are.
+    function shown(e) {
+        for (; e && e !== document.documentElement; e = e.parentElement) {
+            var s = getComputedStyle(e);
+            if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity < 0.95) return false;
+        }
+        return true;
+    }
+
     function windows() {
         var W = innerWidth, H = innerHeight, found = [];
         (function walk(e, depth) {
             for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
-                if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE' || c.classList.contains('aciSb_cnt')) continue;
+                if (c.tagName === 'SCRIPT' || c.tagName === 'STYLE' || c.classList.contains('aciSb_cnt') || c.id === 'openbreditor') continue; // that one fits itself
                 // One that was made smaller here still counts with its own size, or it would jump back and forth.
                 var b = c.getBoundingClientRect(), s, own = changes.has(c);
                 var wide = own ? c.offsetWidth : b.width, high = own ? c.offsetHeight : b.height;
                 if (wide >= W * (high > H ? 0.15 : 0.25) && high >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
                     s = getComputedStyle(c);
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
-                    var fills = b.left <= 1 && b.top <= 1 && b.right >= W - 1 && b.bottom >= H - 1 &&
-                        (b.width < W + 3 && b.height < H + 3 || !cutsContent(c));
-                    if (!fills && (pictured(s) || pictured(getComputedStyle(c, '::before')))) { found.push(c); continue; }
+                    if (!fillsPage(c, b) && (pictured(s) || pictured(getComputedStyle(c, '::before')))) { found.push(c); continue; }
                 }
                 if (depth < 9 && (b.width || b.height || c.firstElementChild) && c.offsetWidth + c.offsetHeight + c.childElementCount) walk(c, depth + 1);
             }
@@ -642,7 +670,7 @@ class CoherentWebViewBridge(
             if (!t.width || t.right < b.left || t.left > b.right) continue;
             var block = e;
             while (block !== w && getComputedStyle(block).display === 'inline') block = block.parentElement;
-            if (block === w) continue;
+            if (block === w || window.__obsTexts && block.matches(window.__obsTexts)) continue; // those have a fitter of their own
             var end = clip(block), top = block.getBoundingClientRect().top;
             if (t.bottom > end + 2 && t.height > 2 * parseFloat(s.fontSize) && end - top > 0.7 * (t.bottom - top)) {
                 jobs.push([block, 'font-size', (end - top) / (t.bottom - top) * parseFloat(s.fontSize) + 'px']);
@@ -677,6 +705,95 @@ class CoherentWebViewBridge(
         });
     }
 
+    // The character screen's panel and the statues beside it are one picture, higher than the page. The page keeps the
+    // panel at its size and draws the statues again, smaller (PAGE_CSS). Mods bring pictures of their own, in which the
+    // panel is somewhere else. So it is looked for: it alone reaches down to the picture's last rows.
+    var panels = new Map(), panelKey = '';
+    function panelIn(url, then) {
+        if (panels.has(url)) return then(panels.get(url));
+        var img = new Image();
+        function done(p) { panels.set(url, p); then(p); }
+        img.onerror = function () { done(null); };
+        img.onload = function () {
+            var p = null;
+            try {
+                var w = img.naturalWidth, h = img.naturalHeight, c = document.createElement('canvas'), g = c.getContext('2d', { willReadFrequently: true });
+                var ends = function (high, wide, x, y) { // the first and last solid pixel of a row or column
+                    c.width = wide; c.height = high;
+                    g.drawImage(img, x, y, wide, high, 0, 0, wide, high);
+                    var d = g.getImageData(0, 0, wide, high).data, n = wide * high, a = 0, b = n;
+                    while (a < n && d[4 * a + 3] < 128) ++a;
+                    while (b > a && d[4 * b - 1] < 128) --b;
+                    return [a, b];
+                };
+                var across = ends(1, w, 0, h - 4), down = ends(h, 1, w >> 1, 0);
+                if (across[1] - across[0] > 0.5 * w && down[1] - down[0] > 0.6 * h && down[1] > 0.95 * h)
+                    p = { url: url, img: img, w: w, h: h, left: across[0], right: across[1], top: down[0], end: down[1] };
+            } catch (e) { p = null; }
+            done(p);
+        };
+        img.src = url.replace(/^coui:\/\//i, location.origin + '/');
+    }
+    // What a statue holds over the panel, or above it, would stay there alone: a hat's tassel, the back of a helmet.
+    function withoutStatues(p, then) {
+        if (p.clean) return then(p.clean);
+        try {
+            var c = document.createElement('canvas'), g = c.getContext('2d', { willReadFrequently: true });
+            c.width = p.w; c.height = p.h;
+            g.drawImage(p.img, 0, 0);
+            g.clearRect(p.left, 0, p.right - p.left, p.top);
+            function light(x) {
+                var d = g.getImageData(x, p.top + 4, 72, 44).data, sum = 0;
+                for (var i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+                return sum;
+            }
+            [[p.left + 8, p.left + 90], [p.right - 80, p.right - 162]].forEach(function (x) { // the panel beside it is put over it
+                if (light(x[0]) > 1.3 * light(x[1])) g.drawImage(c, x[1], p.top, 72, 56, x[0], p.top, 72, 56);
+            });
+            c.toBlob(function (b) { then(p.clean = b ? URL.createObjectURL(b) : p.url); });
+        } catch (e) { then(p.clean = p.url); }
+    }
+    function panel(r) {
+        var e = document.querySelector('.character-screen .character-screen-statuetes'), wide = e && e.offsetWidth, high = e && e.offsetHeight;
+        var inner = wide && e.querySelector('.character-screen-container');
+        if (!inner || inner.offsetParent !== e) return;
+        var key = [document.documentElement.className, e.parentNode.className, e.className, wide, high, innerWidth, innerHeight].join('|');
+        if (key === panelKey) return;
+        panelKey = key;
+        ['background-image', 'background-size', 'background-position'].forEach(function (n) { e.style.removeProperty(n); });
+        var url = /^url\("([^"]+)"\)$/.exec(getComputedStyle(e).backgroundImage);
+        if (!url) return;
+        function off(p) { return p ? Math.abs(p.w / p.h * high / wide - 1) : 9; }
+        panelIn(url[1], function (p) {
+            if (off(p) < 0.02) return fit(p);
+            // Pictures for a larger screen often have a smaller one beside them.
+            panelIn(url[1].replace(/(\.\w+)$/, '_small$1'), function (small) { fit(off(small) < off(p) ? small : p); });
+        });
+        function fit(p) {
+            if (!p || key !== panelKey) return;
+            // Where the game's own picture has its panel, around what the screen shows in it.
+            var L = inner.offsetLeft - 0.2 * r, R = inner.offsetLeft + inner.offsetWidth + 0.6 * r;
+            var T = inner.offsetTop - 0.1 * r, B = inner.offsetTop + inner.offsetHeight - 0.2 * r;
+            var sx = wide / p.w, sy = high / p.h, x = 0, y = 0;
+            if ([p.left * sx - L, p.right * sx - R, p.top * sy - T, p.end * sy - B].some(function (d) { return Math.abs(d) > 0.4 * r; })) {
+                sx = (R - L) / (p.right - p.left); sy = (B - T) / (p.end - p.top);
+                x = L - p.left * sx; y = T - p.top * sy;
+            }
+            L = x + p.left * sx; R = x + p.right * sx;
+            var tall = Math.min(innerHeight - 0.8 * r, high), k = tall / p.h, top = tall < high ? 0.4 * r : e.getBoundingClientRect().top;
+            function set(name, value) { e.style.setProperty(name, value.toFixed(1) + 'px'); }
+            set('--obs-panel-left', L); set('--obs-panel-right', wide - R);
+            set('--obs-statue-top', top); set('--obs-statue-high', tall);
+            set('--obs-statue-l', wide / 2 - L); set('--obs-statue-lw', p.left * k);
+            set('--obs-statue-r', R - wide / 2); set('--obs-statue-rw', (p.w - p.right) * k);
+            e.style.setProperty('background-size', p.w * sx + 'px ' + p.h * sy + 'px', 'important');
+            e.style.setProperty('background-position', x + 'px ' + y + 'px', 'important');
+            withoutStatues(p, function (clean) {
+                if (key === panelKey && clean !== url[1]) e.style.setProperty('background-image', 'url("' + clean + '")', 'important');
+            });
+        }
+    }
+
     // Changes with what the window shows. A tab that opens changes only the heights.
     function contentOf(w) {
         var all = w.getElementsByTagName('*'), heights = 0;
@@ -689,11 +806,12 @@ class CoherentWebViewBridge(
         if (!document.body) return;
         var started = performance.now(), r = rem(), again = false;
         var found = windows();
+        panel(r);
         changes.forEach(function (list, w) {
             if (!w.isConnected) { undo(w); seen.delete(w); } // the page may show it again
             else if (found.indexOf(w) < 0) {
                 var b = w.getBoundingClientRect(); // it has become a small box, or fills the page now
-                if (b.width && +getComputedStyle(w).opacity >= 0.95) { undo(w); seen.delete(w); }
+                if (b.width && b.right > 0 && b.bottom > 0 && b.left < innerWidth && b.top < innerHeight && shown(w)) { undo(w); seen.delete(w); }
             }
         });
         found.forEach(function (w) {
@@ -708,7 +826,7 @@ class CoherentWebViewBridge(
             var animated = w.style.getPropertyValue('transition'), priority = w.style.getPropertyPriority('transition');
             w.style.setProperty('transition', 'none', 'important');
             undo(w);
-            place(w, r);
+            if (!fillsPage(w, w.getBoundingClientRect())) place(w, r);
             lists(w);
             texts(w, r);
             b = w.getBoundingClientRect();
@@ -731,7 +849,9 @@ class CoherentWebViewBridge(
     ['transitionend', 'animationend', 'load'].forEach(function (type) {
         document.addEventListener(type, function () { plan(pause); }, true);
     });
-    addEventListener('resize', function () { seen = new WeakMap(); plan(120); });
+    function anew() { seen = new WeakMap(); panelKey = ''; plan(120); }
+    addEventListener('resize', anew);
+    document.fonts.addEventListener('loadingdone', anew); // a mod's font may be wider than the one before it
 })();
 """
 
@@ -748,7 +868,9 @@ class CoherentWebViewBridge(
 (function () {
     // Puts the text of every button into the middle of what one sees of its picture. The game placed its texts for its
     // own font, picture and page engine; mods bring other fonts and pictures. So both are measured, not known.
-    var TEXTS = '.ui-control[class*="button"]>.label,[class*="progressbar-container"]>[class*="progressbar-label"]';
+    var TEXTS = '.ui-control[class*="button"]>.label,[class*="progressbar-container"]>[class*="progressbar-label"],.l-stats-row .progressbar>.label';
+    if (window.__obsFit === false) return;
+    window.__obsTexts = TEXTS;
     var arts = new Map(), done = new WeakMap(), fonts = 0, timer = 0, pause = 150, pen = null;
 
     // Which part of a picture's height is solid, 0..1. Shadows and glow around a button do not count.
@@ -778,7 +900,7 @@ class CoherentWebViewBridge(
             arts.set(url, part);
             plan(30);
         };
-        img.onerror = function () { arts.set(url, null); };
+        img.onerror = function () { arts.set(url, null); plan(30); };
         img.src = url.replace(/^coui:\/\//i, location.origin + '/');
         return undefined;
     }
@@ -811,21 +933,57 @@ class CoherentWebViewBridge(
         return !isFinite(off) || Math.abs(off) > 0.3 * high ? 0 : Math.abs(off) < 0.5 ? 0 : off;
     }
 
+    // A text that is wider than its button, in a mod's font, gets smaller.
+    function fitText(button, label) {
+        var range = document.createRange(), url = getComputedStyle(button).backgroundImage;
+        label.style.removeProperty('font-size');
+        if (label.childElementCount || !/^url\(/.test(url)) return;
+        range.selectNodeContents(label);
+        if (range.getClientRects().length !== 1) return;
+        var part = 0.92 * button.getBoundingClientRect().width / range.getBoundingClientRect().width;
+        if (part < 0.99) label.style.setProperty('font-size', Math.max(0.65, part) * parseFloat(getComputedStyle(label).fontSize) + 'px', 'important');
+    }
+    function keyOf(button, label) {
+        return [fonts, button.offsetHeight, button.offsetWidth, button.className, button.style.backgroundImage,
+            label.offsetHeight, label.offsetWidth, label.className, label.textContent, starsEnd(button)].join(':');
+    }
+    // The talent stars lie over the start of a value's bar. Mods write longer values, and the stars covered them.
+    function starsEnd(bar) {
+        var row = /progressbar/.test(bar.className) && bar.closest('.l-stats-row'), stars = row && row.querySelector('img.talent');
+        return stars && stars.offsetWidth && stars.getAttribute('src') ? stars.getBoundingClientRect().right : 0;
+    }
+    // How far the text has to move to the right.
+    function besideStars(bar, label) {
+        var end = starsEnd(bar), range = document.createRange(), box = bar.getBoundingClientRect();
+        range.selectNodeContents(label);
+        label.style.removeProperty('font-size');
+        var t = range.getBoundingClientRect(), room = box.right - end - 5;
+        if (!end || !t.width || t.left > end + 1 || room < 0.4 * box.width) return 0;
+        if (t.width > room) {
+            label.style.setProperty('font-size', Math.max(0.7, room / t.width) * parseFloat(getComputedStyle(label).fontSize) + 'px', 'important');
+            t = range.getBoundingClientRect();
+        }
+        return Math.max(0, end + 2 + (room - t.width) / 2 - t.left) * bar.offsetWidth / box.width;
+    }
+
     function pass() {
         timer = 0;
         var started = performance.now(), all = document.querySelectorAll(TEXTS), jobs = [];
         for (var i = 0; i < all.length; ++i) {
             var label = all[i], button = label.parentNode, high = button.offsetHeight;
             if (!high || !/\S/.test(label.textContent)) continue;
-            var key = fonts + ':' + high + ':' + label.offsetHeight + ':' + label.offsetWidth + ':' + label.className, old = done.get(label);
-            if (old && old.key === key || button.matches('.is-active,:active')) continue; // a pressed text is lower for a moment
-            var by = shiftOf(button, label, old ? old.by : 0);
-            if (by !== undefined) jobs.push([label, key, by]);
+            var old = done.get(label);
+            if (old && old.key === keyOf(button, label) || button.matches('.is-active,:active')) continue; // a pressed text is lower for a moment
+            label.style.removeProperty('translate');
+            var bar = /progressbar/.test(label.className + button.className), aside = bar ? besideStars(button, label) : fitText(button, label) || 0;
+            var by = shiftOf(button, label, 0);
+            if (by !== undefined) jobs.push([label, keyOf(button, label), by, aside]);
+            else if (old) label.style.setProperty('translate', old.move);
         }
         jobs.forEach(function (j) {
-            done.set(j[0], { key: j[1], by: j[2] });
-            if (j[2]) j[0].style.setProperty('translate', '0 ' + j[2].toFixed(1) + 'px');
-            else j[0].style.removeProperty('translate');
+            var move = j[2] || j[3] ? j[3].toFixed(1) + 'px ' + j[2].toFixed(1) + 'px' : '';
+            done.set(j[0], { key: j[1], move: move });
+            j[0].style.setProperty('translate', move);
         });
         portraits();
         pause = Math.min(1000, Math.max(150, 40 * (performance.now() - started)));
@@ -860,7 +1018,7 @@ class CoherentWebViewBridge(
             bodies.set(url, body);
             plan(30);
         };
-        img.onerror = function () { bodies.set(url, null); };
+        img.onerror = function () { bodies.set(url, null); plan(30); };
         img.src = url.replace(/^coui:\/\//i, location.origin + '/');
         return undefined;
     }
@@ -871,20 +1029,26 @@ class CoherentWebViewBridge(
         var line = 102, highest = -26, edge = 113; // in a place for a portrait, which is 130 high
         [].map.call(document.querySelectorAll('.turnsequencebar-module .image-layer>.entity-image'), function (img) {
             var layer = img.parentNode, high = img.offsetHeight, body = high && img.src ? bodyOf(img.src) : null;
-            if (!body || img.offsetParent !== layer) return null;
+            if (body === undefined || img.offsetParent !== layer) return null; // still loading
+            if (!body) return [layer, 0];
             var by = line - (img.offsetTop + body.end * high), head = img.offsetTop + body.top * high + by;
             if (head < highest) by += Math.min(highest - head, edge - line); // else it covers the skills above the bar
             var was = parseFloat((layer.style.translate || '').split(' ')[1]) || 0;
-            return Math.abs(by - was) < 0.5 || Math.abs(by) > 70 ? null : [layer, by];
+            if (Math.abs(by) > 70) by = 0; // not a portrait as the game makes them
+            return Math.abs(by - was) < 0.5 ? null : [layer, by];
         }).forEach(function (j) {
-            if (j) j[0].style.setProperty('translate', '0 ' + j[1].toFixed(1) + 'px');
+            if (!j) return;
+            if (j[1]) j[0].style.setProperty('translate', '0 ' + j[1].toFixed(1) + 'px');
+            else if (j[0].style.translate) j[0].style.removeProperty('translate');
         });
     }
     function plan(ms) { if (!timer) timer = setTimeout(pass, ms); }
 
     new MutationObserver(function () { plan(pause); }).observe(document.documentElement,
         { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
-    document.addEventListener('transitionend', function () { plan(pause); }, true);
+    ['transitionend', 'load'].forEach(function (type) { // a wound gives a portrait another picture
+        document.addEventListener(type, function () { plan(pause); }, true);
+    });
     document.fonts.addEventListener('loadingdone', function () { ++fonts; plan(30); });
     addEventListener('resize', function () { ++fonts; plan(pause); });
 })();
@@ -895,6 +1059,7 @@ class CoherentWebViewBridge(
                 if (window.__obsBridgeInstalled) return;
                 window.__obsBridgeInstalled = true;
                 window.__obsHoverMs = 400;
+                window.RTCPeerConnection = window.webkitRTCPeerConnection = undefined; // the page's policy does not cover it
                 window.__obsDp = 2; // CSS pixels of the page in one dp of the screen
                 var nextCallId = 1;
                 var pendingCalls = {};
@@ -935,13 +1100,14 @@ class CoherentWebViewBridge(
                         engine.IsAttached = true;
                         engine.call = function(name) {
                             var args = Array.prototype.slice.call(arguments, 1);
+                            var json = JSON.stringify(args); // can throw: then there is no call to wait for
                             var id = nextCallId++;
                             if (!screenSeen && args[1] === 'onModuleAnimating') {
                                 screenSeen = true;
                                 window.OpenBrosNative.firstScreen();
                             }
                             var promise = new Promise(function(resolve) { pendingCalls[id] = resolve; });
-                            window.OpenBrosNative.call(id, String(name), JSON.stringify(args));
+                            window.OpenBrosNative.call(id, String(name), json);
                             return promise;
                         };
                     }
@@ -1088,7 +1254,7 @@ class CoherentWebViewBridge(
                 }
                 function reportFocus(el) {
                     var text = isTextField(el), box = text ? el.getBoundingClientRect() : null;
-                    window.OpenBrosNative.textFocus(text, text ? (box.top + box.bottom) / 2 / window.innerHeight : 0);
+                    window.OpenBrosNative.textFocus(text, text ? (box.top + box.bottom) / 2 / (window.innerHeight || 1) : 0);
                 }
                 document.addEventListener('focusin', function(e) { reportFocus(e.target); });
                 document.addEventListener('focusout', function() { reportFocus(null); });

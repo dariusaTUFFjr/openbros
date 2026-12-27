@@ -15,8 +15,6 @@
 #include <vector>
 
 #include "obs/audio/aaudio_device.h"
-#include "obs/platform/log.h"
-#include "obs/platform/vfs.h"
 #include "obs/recomp/cpu_state.h"
 #include "obs/recomp/guest_arena.h"
 #include "obs/recomp/pe32_image.h"
@@ -177,33 +175,12 @@ void test_cpu_fpu_and_teb32_and_runtime() {
     CHECK(cpu.hooks->segment_base(&cpu, obs::recomp::Runtime::kSegFs) == t.teb_va);
 }
 
-void test_vfs_and_audio() {
-    obs::platform::MemoryVfs install;
-    obs::platform::MemoryVfs user;
-    CHECK(install.write_all("data\\data_001.dat", {1, 2, 3}));
-    CHECK(install.write_all("data\\mod_hooks.zip", {4, 5}));
-    obs::platform::OverlayVfs overlay(install, user);
-
-    CHECK(overlay.exists("DATA/DATA_001.DAT"));
-    auto bytes = overlay.read_all("data/data_001.dat");
-    CHECK(bytes.has_value() && bytes->size() == 3U);
-
-    CHECK(overlay.write_all("data/mod_legends.zip", {9, 9, 9, 9}));
-    const auto entries = overlay.list_dir("data");
-    CHECK(entries.size() == 3U);
-
-    CHECK(overlay.remove_file("data/mod_hooks.zip"));
-    CHECK(!overlay.exists("data/mod_hooks.zip"));
-
+void test_audio() {
     obs::audio::NullAudioDevice dev;
     CHECK(dev.open({44100U, 2U, 512U}));
     const float frames[4] = {0.25f, -0.25f, 0.5f, -0.5f};
     CHECK(dev.submit_frames(frames));
     CHECK(dev.submitted_frames() == 2U);
-
-    obs::platform::CaptureLog log;
-    log.info("openbros M0 ready");
-    CHECK(log.lines.size() == 1U);
 }
 
 }  // namespace
@@ -212,7 +189,7 @@ int main() {
     test_guest_arena();
     test_pe32_parser_and_drm_guard();
     test_cpu_fpu_and_teb32_and_runtime();
-    test_vfs_and_audio();
+    test_audio();
     if (g_failures != 0) {
         std::fprintf(stderr, "pe32_arena_test: %d failure(s)\n", g_failures);
         return 1;

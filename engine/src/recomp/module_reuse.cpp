@@ -32,7 +32,9 @@ std::string checksum(std::string_view bytes) {
 std::optional<std::string> read_all(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return std::nullopt;
-    std::string bytes(static_cast<std::size_t>(f.tellg()), '\0');
+    const std::streamoff size = f.tellg();
+    if (size < 0) return std::nullopt;
+    std::string bytes(static_cast<std::size_t>(size), '\0');
     f.seekg(0);
     if (!f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
     return bytes;

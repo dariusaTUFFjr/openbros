@@ -1,7 +1,9 @@
 package org.openbros.android.launcher
 
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -54,8 +56,9 @@ object PreparedZipVerifier {
             val sourceHashes = LinkedHashMap<String, String>()
             val srcKeys = srcObj.keys()
             while (srcKeys.hasNext()) {
-                val k = srcKeys.next().trim().lowercase(Locale.US)
-                val hex = srcObj.optString(k, srcObj.optString(k, "")).trim().lowercase(Locale.US)
+                val raw = srcKeys.next()
+                val k = raw.trim().lowercase(Locale.US)
+                val hex = srcObj.optString(raw, "").trim().lowercase(Locale.US)
                 if (!isSha256Hex(hex)) return null
                 sourceHashes[k] = hex
             }
@@ -103,6 +106,40 @@ object PreparedZipVerifier {
         }
     }
 
+    /** Is there while the parts are replaced: until that is done, they may be of two sets. */
+    private fun unfinished(soDir: File) = File(soDir, "unfinished")
+
+    fun partsIn(soDir: File): Int =
+        if (unfinished(soDir).exists()) 0 else soDir.listFiles()?.count { it.isFile && it.name.endsWith(".so") } ?: 0
+
+    /** Takes the old parts away. [putParts] puts the new ones in their place; without all of them the game is not prepared. */
+    fun replaceParts(soDir: File, putParts: () -> Boolean): Boolean {
+        soDir.mkdirs()
+        val mark = unfinished(soDir)
+        mark.createNewFile()
+        removeParts(soDir)
+        if (!putParts()) {
+            removeParts(soDir)
+            return false
+        }
+        return mark.delete()
+    }
+
+    /** What a zip says about its sizes can be wrong, so no more than this much of it is taken. */
+    private const val MAX_NOTE = 16 * 1024 * 1024
+    private const val MAX_TOTAL = 3L * 1024 * 1024 * 1024
+
+    private fun InputStream.small(): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 14)
+        while (true) {
+            val n = read(buf)
+            if (n < 0) return out.toByteArray()
+            out.write(buf, 0, n)
+            if (out.size() > MAX_NOTE) throw IOException("A file in the zip is far too large.")
+        }
+    }
+
     fun removeParts(soDir: File) {
         soDir.listFiles()?.filter { PREPARED_PART.matches(it.name) }?.forEach { it.delete() }
     }
@@ -126,6 +163,7 @@ object PreparedZipVerifier {
         val stagedParts = HashMap<String, File>()
         val stagedKeys = HashMap<String, ByteArray>()
         var stagedPgoBytes: ByteArray? = null
+        var total = 0L
 
         try {
             ZipInputStream(zipStream.buffered(1 shl 16)).use { zip ->
@@ -136,12 +174,12 @@ object PreparedZipVerifier {
                     if (entry.isDirectory) continue
                     val name = entry.name.substringAfterLast('/').substringAfterLast('\\')
                     if (name == MANIFEST_NAME) {
-                        manifest = parseManifest(zip.readBytes().toString(Charsets.UTF_8).removePrefix("\uFEFF"))
+                        manifest = parseManifest(zip.small().toString(Charsets.UTF_8).removePrefix("\uFEFF"))
                             ?: return PreparedZipImportResult(ok = false, error = "Invalid manifest.json in PC zip.")
                         continue
                     }
                     if (name == PGO_PROFILE_NAME) {
-                        val bytes = zip.readBytes()
+                        val bytes = zip.small()
                         extractedHashes[name] = sha256Hex(bytes)
                         stagedPgoBytes = bytes
                         continue
@@ -149,7 +187,7 @@ object PreparedZipVerifier {
                     if (!PREPARED_PART.matches(name)) continue
                     val md = MessageDigest.getInstance("SHA-256")
                     if (name.endsWith(".key")) {
-                        val keyBytes = zip.readBytes()
+                        val keyBytes = zip.small()
                         md.update(keyBytes)
                         extractedHashes[name] = digestHex(md.digest())
                         stagedKeys[name.substringBeforeLast('.')] = keyBytes
@@ -162,6 +200,8 @@ object PreparedZipVerifier {
                                 if (isCancelled()) return PreparedZipImportResult(ok = false, error = "Import cancelled.")
                                 md.update(buf, 0, r)
                                 out.write(buf, 0, r)
+                                total += r
+                                if (total > MAX_TOTAL) throw IOException("The zip is far too large.")
                             }
                         }
                         extractedHashes[name] = digestHex(md.digest())
@@ -206,34 +246,19 @@ object PreparedZipVerifier {
             }
             if (isCancelled()) return PreparedZipImportResult(ok = false, error = "Import cancelled.")
             // Everything is verified: the old set goes first, or parts of two versions would mix.
-            removeParts(soDir)
-
             var committed = 0
-            for ((part, stagedSo) in stagedParts) {
-                val keyBytes = stagedKeys[part]
-                val destSo = File(soDir, "$part.so")
-                destSo.delete()
-                val movedSo = stagedSo.renameTo(destSo) || run { stagedSo.copyTo(destSo, overwrite = true); true }
-                if (!movedSo) {
-                    destSo.delete()
-                    return PreparedZipImportResult(ok = false, error = "Failed installing verified part $part.")
+            val all = replaceParts(soDir) {
+                stagedParts.all { (part, stagedSo) ->
+                    val destSo = File(soDir, "$part.so")
+                    if (!stagedSo.renameTo(destSo)) stagedSo.copyTo(destSo, overwrite = true)
+                    destSo.setReadable(true, false)
+                    destSo.setExecutable(true, false)
+                    stagedKeys[part]?.let { File(soDir, "$part.key").writeBytes(it) }
+                    if (++committed % 5 == 0) onProgress(committed)
+                    true
                 }
-                destSo.setReadable(true, false)
-                destSo.setExecutable(true, false)
-                if (keyBytes != null) {
-                    val destKey = File(soDir, "$part.key")
-                    destKey.delete()
-                    val keyTmp = File(soDir, "$part.key.import")
-                    keyTmp.writeBytes(keyBytes)
-                    if (!keyTmp.renameTo(destKey)) {
-                        keyTmp.delete()
-                        destSo.delete()
-                        return PreparedZipImportResult(ok = false, error = "Failed installing verified key for $part.")
-                    }
-                }
-                ++committed
-                if (committed % 5 == 0) onProgress(committed)
             }
+            if (!all) return PreparedZipImportResult(ok = false, error = "The parts could not be stored.")
             if (stagedPgoBytes != null && pgoProfileDest != null) {
                 pgoProfileDest.parentFile?.mkdirs()
                 pgoProfileDest.writeBytes(stagedPgoBytes!!)

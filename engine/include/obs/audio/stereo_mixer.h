@@ -376,12 +376,14 @@ public:
             }
         }
 
-        // Soft limiter to guarantee [-1.0, 1.0] output with zero digital clipping.
+        // Soft limiter: quiet samples stay as they are, loud ones come ever closer to 1 without a jump.
+        constexpr float kKnee = 0.8f;
         const std::size_t total_samples = num_frames * 2U;
         for (std::size_t i = 0; i < total_samples; ++i) {
             const float x = out_stereo[i];
-            if (x > 1.0f || x < -1.0f) {
-                out_stereo[i] = std::tanh(x);
+            if (x > kKnee || x < -kKnee) {
+                const float over = (std::fabs(x) - kKnee) / (1.0f - kKnee);
+                out_stereo[i] = std::copysign(kKnee + (1.0f - kKnee) * std::tanh(over), x);
             }
         }
     }

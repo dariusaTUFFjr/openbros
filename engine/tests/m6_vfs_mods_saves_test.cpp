@@ -11,8 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "obs/platform/caching_vfs.h"
-#include "obs/platform/mod_controls_detector.h"
 #include "obs/platform/save_writes.h"
 #include "obs/platform/saved_resolution.h"
 #include "obs/platform/vfs.h"
@@ -99,55 +97,6 @@ std::vector<std::uint8_t> make_stored_zip(const std::string& entry_name,
     put32(cd_off);
     put16(0U);
     return z;
-}
-
-void test_caching_vfs_and_hide_list(const std::filesystem::path& tmp_root) {
-    obs::platform::MemoryVfs mem;
-    CHECK(mem.write_text("data/data_001.dat", "base-game-archive"));
-    CHECK(mem.write_text("data/mod_msu.zip", "msu-archive"));
-    CHECK(mem.write_text("data/mod_legends.zip", "legends-archive"));
-
-    obs::platform::ModHideList hide;
-    hide.set_hidden("data/mod_legends.zip", true);
-
-    const auto cache_dir = tmp_root / "saf_cache";
-    obs::platform::CachingVfs cached(mem, cache_dir, &hide);
-
-    // 1. Read-through miss -> copies to disk, second read -> cache hit (inner read_count stays 1).
-    std::string text;
-    CHECK(cached.read_text("data/data_001.dat", text));
-    CHECK(text == "base-game-archive");
-    CHECK(cached.copies() == 1U);
-    CHECK(cached.hits() == 0U);
-    CHECK(mem.read_count() == 1U);
-
-    CHECK(cached.read_text("DATA\\data_001.dat", text));
-    CHECK(text == "base-game-archive");
-    CHECK(cached.hits() == 1U);
-    CHECK(mem.read_count() == 1U);
-    CHECK(obs::platform::CachingVfs::disk_usage(cache_dir) > 0U);
-
-    // 2. Non-destructive hide-list: `mod_legends.zip` is hidden from CachingVfs, untouched in MemoryVfs.
-    CHECK(!cached.is_file("data/mod_legends.zip"));
-    CHECK(!cached.read_text("data/mod_legends.zip", text));
-    CHECK(mem.is_file("data/mod_legends.zip"));
-
-    std::vector<obs::platform::VfsEntry> entries;
-    CHECK(cached.list_dir("data", entries));
-    CHECK(entries.size() == 2U);
-    if (entries.size() == 2U) {
-        CHECK(entries[0].name == "data_001.dat");
-        CHECK(entries[1].name == "mod_msu.zip");
-    }
-
-    // 3. Re-enabling makes it immediately visible again.
-    hide.set_hidden("data/mod_legends.zip", false);
-    CHECK(cached.is_file("data/mod_legends.zip"));
-    CHECK(cached.list_dir("data", entries));
-    CHECK(entries.size() == 3U);
-
-    CHECK(obs::platform::CachingVfs::clear(cache_dir));
-    CHECK(obs::platform::CachingVfs::disk_usage(cache_dir) == 0U);
 }
 
 void test_win32_shim_non_destructive_mod_hiding(const std::filesystem::path& tmp_root) {
@@ -239,35 +188,6 @@ void test_win32_shim_non_destructive_mod_hiding(const std::filesystem::path& tmp
     CHECK(obs::platform::windows_name_less("mod_z.zip", "mod__a.zip"));
 }
 
-void test_mod_controls_detector() {
-    obs::platform::MemoryVfs mem;
-    const std::string nut =
-        "::MSU.Key.add(\"open_perk_tree\", \"ctrl+p\", onOpenPerks, \"Open Perk Tree\");\n"
-        "mod.Keybinds.addKeybind(\"toggle_faster\", \"f\", onToggle, \"Toggle Faster\");\n";
-    const auto zip_bytes = make_stored_zip("scripts/!mods_preload/mod_faster_demo.nut", nut);
-    CHECK(mem.write_file("data/mod_faster_demo.zip", zip_bytes));
-
-    const auto catalog = obs::platform::ModControlsDetector::scan_data_dir(mem);
-    CHECK(catalog.scanned_archives.size() == 1U);
-    if (!catalog.scanned_archives.empty()) {
-        CHECK(catalog.scanned_archives[0] == "mod_faster_demo.zip");
-    }
-    // Expects QoL faster default + 2 parsed MSU keybinds = 3 total.
-    CHECK(catalog.keybinds.size() == 3U);
-
-    bool found_faster = false;
-    bool found_perks = false;
-    for (const auto& kb : catalog.keybinds) {
-        if (kb.id == "toggle_faster" && kb.vk_code == 'F') found_faster = true;
-        if (kb.id == "open_perk_tree" && kb.vk_code == 'P') found_perks = true;
-    }
-    CHECK(found_faster && found_perks);
-
-    const std::string json = catalog.to_json();
-    CHECK(json.find("\"toggle_faster\"") != std::string::npos);
-    CHECK(json.find("\"open_perk_tree\"") != std::string::npos);
-}
-
 std::string text_of(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), {});
@@ -331,9 +251,18 @@ void test_save_writes(const std::filesystem::path& tmp_root) {
     CHECK(text_of(save) == "DAY 6" && bak(1) == "day 6");
     CHECK(saves.open((dir / "none.sav").string(), "r+b") == nullptr);
 
+    // A save that the game deletes, such as a lost Ironman campaign's, stays as a backup. Other files do not.
+    saves.keep_before_delete(save.string());
+    std::filesystem::remove(save);
+    CHECK(bak(1) == "DAY 6" && bak(2) == "day 6");
+    { std::ofstream(dir / "note.txt") << "x"; }
+    saves.keep_before_delete((dir / "note.txt").string());
+    CHECK(!std::filesystem::exists(dir / "note.txt.bak1"));
+    CHECK(write("DAY 6"));
+
     saves.keep_backups = false;
     CHECK(write("day 7"));
-    CHECK(text_of(save) == "day 7" && bak(1) == "day 6");
+    CHECK(text_of(save) == "day 7" && bak(1) == "DAY 6");
 
     // Other files are written as they are.
     std::FILE* const log = saves.open((dir / "log.html").string(), "wb");
@@ -343,6 +272,26 @@ void test_save_writes(const std::filesystem::path& tmp_root) {
     std::ofstream(dir / "killed.sav.obs_tmp") << "half";
     obs::platform::SaveWrites::remove_unfinished(tmp_root);
     CHECK(!std::filesystem::exists(dir / "killed.sav.obs_tmp") && text_of(save) == "day 7");
+    // Whatever the case of the name.
+    std::ofstream(dir / "Killed.SAV.obs_tmp") << "half";
+    obs::platform::SaveWrites::remove_unfinished(tmp_root);
+    CHECK(!std::filesystem::exists(dir / "Killed.SAV.obs_tmp"));
+    CHECK(obs::platform::SaveWrites::is_own_file("Ironman.SAV.bak1"));
+
+    // A backup that cannot move on (here a folder is in its way) stays, and so does the one before it.
+    saves.keep_backups = true;
+    std::filesystem::remove(obs::platform::SaveWrites::backup_path(save, 3));
+    std::filesystem::create_directories(obs::platform::SaveWrites::backup_path(save, 3) / "in the way");
+    const std::string first = bak(1);
+    const std::string second = bak(2);
+    CHECK(!first.empty() && write("day 8") && text_of(save) == "day 8" && bak(1) == first && bak(2) == second);
+
+    // Whoever hears of a failure may look at the saves.
+    bool asked = false;
+    saves.on_failed = [&](const std::string&) { asked = !saves.busy(); };
+    std::FILE* const last = saves.open(save.string(), "wb");
+    saves.failed(last);
+    CHECK(!saves.close(last) && asked);
     CHECK(obs::platform::SaveWrites::is_own_file("a.sav.bak2") && !obs::platform::SaveWrites::is_own_file("a.sav"));
 }
 
@@ -381,9 +330,7 @@ int main() {
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
 
-    test_caching_vfs_and_hide_list(tmp);
     test_win32_shim_non_destructive_mod_hiding(tmp);
-    test_mod_controls_detector();
     test_save_writes(tmp);
     test_saved_resolution(tmp);
 

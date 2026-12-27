@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -204,7 +205,14 @@ void in_processes(std::size_t jobs, std::size_t count, const One& one) {
     bool failed = children.empty();
     for (const pid_t pid : children) {
         int status = 0;
-        failed |= ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        pid_t ended = 0;
+        do {
+            ended = ::waitpid(pid, &status, 0);
+        } while (ended < 0 && errno == EINTR);
+        if (ended == pid && WIFSIGNALED(status)) {
+            std::fprintf(stderr, "WARN: a translation job was ended by signal %d\n", WTERMSIG(status));
+        }
+        failed |= ended != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
     }
     if (failed) std::fprintf(stderr, "WARN: a translation job stopped early; finishing its files here\n");
     ::munmap(shared, sizeof(std::atomic<std::size_t>));
@@ -238,6 +246,7 @@ std::string module_path(const TranslateOptions& options, const std::string& tag,
 bool translate_game(const std::vector<const GameImage*>& images, const TranslateOptions& options) {
     namespace fs = std::filesystem;
     std::vector<Work> todo;
+    std::vector<std::string> done;  // parts of images that need nothing more
     for (const GameImage* image : images) {
         const std::string prefix = "batch_" + image->tag + "_O" + std::to_string(options.opt_level);
         // What the modules here were built from. With any other key, those that would change are rebuilt.
@@ -261,6 +270,10 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
         }
         if (fs::exists(options.dir + "/" + prefix + ".done")) {
             std::printf("[cache] %s: already translated\n", image->tag.c_str());
+            for (const auto& e : fs::directory_iterator(options.dir)) {
+                const std::string n = e.path().filename().string();
+                if (n.rfind(prefix + "_", 0) == 0 && e.path().extension() == ".so") done.push_back(e.path().string());
+            }
             continue;
         }
         todo.emplace_back(*image);
@@ -312,8 +325,9 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
         }
         for (std::size_t i = 0U; i < work.parts; ++i) parts.push_back({&work, i});
     }
-    std::printf("[parts] %zu\n", parts.size());
+    std::printf("[parts] %zu\n", done.size() + parts.size());
     std::fflush(stdout);
+    for (const std::string& path : done) say_part(path);
 
     std::vector<Part> open;
     for (const Part& part : parts) {
@@ -332,13 +346,19 @@ bool translate_game(const std::vector<const GameImage*>& images, const Translate
         if (!one(i)) return false;
     }
     for (const Work& work : todo) {
-        std::ofstream(options.dir + "/batch_" + work.image->tag + "_O" + std::to_string(options.opt_level) + ".done")
-            << "ok\n";
+        const std::string prefix = "batch_" + work.image->tag + "_O" + std::to_string(options.opt_level);
+        std::ofstream mark(options.dir + "/" + prefix + ".done");
+        mark << "ok\n";
+        mark.close();
+        if (!mark) {
+            std::fprintf(stderr, "ERROR: cannot write %s.done\n", prefix.c_str());
+            return false;
+        }
         // Those of parts that this version of the game does not have.
         std::vector<std::filesystem::path> left;
         for (const auto& entry : std::filesystem::directory_iterator(options.dir)) {
             const std::string name = entry.path().filename().string();
-            if (name.rfind("batch_" + work.image->tag + "_", 0) == 0 && entry.path().extension() == kOldSuffix) {
+            if (name.rfind(prefix + "_", 0) == 0 && entry.path().extension() == kOldSuffix) {
                 left.push_back(entry.path());
             }
         }

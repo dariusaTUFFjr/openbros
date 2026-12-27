@@ -100,11 +100,89 @@ class ModPacksTest {
         assertEquals(listOf("mod_legends_extra"), ModPacks.notIn(ModPacks.packOf(legends)!!, legends + "mod_legends_extra"))
     }
 
+    private fun written(name: String, file: String, text: String) = ZipOutputStream(File(install, "data/$name").outputStream()).use {
+        it.putNextEntry(ZipEntry("scripts/!mods_preload/$file"))
+        it.write(text.toByteArray())
+        it.closeEntry()
+    }
+
+    /** Legends as it may look one day: its script has another name, and it asks for one mod more. */
+    private fun nextLegends() = written(
+        "mod_legends-21.zip", "legends_start.nut",
+        "::mods_registerMod(\"mod_legends\", \"21.0.0\", \"Legends\");\n" +
+            "::mods_queue(\"mod_legends\", \"mod_msu(>=1.9.0), mod_legends_assets, mod_legends_sounds(>=2.0.0), dlc_desert\", function() {});",
+    )
+
+    @Test
+    fun aRenamedScriptIsNoOtherMod() {
+        legends()
+        File(install, "data/mod_legends-20.0.10.zip").delete()
+        nextLegends()
+        assertTrue("mod_legends-21.zip" in on("Legends"))
+        assertEquals("Legends", mods("Legends").first { it.fileName == "mod_legends-21.zip" }.displayName)
+    }
+
+    @Test
+    fun whatABigModAsksForIsOnToo() {
+        legends()
+        File(install, "data/mod_legends-20.0.10.zip").delete()
+        nextLegends()
+        fun missing() = ModPacks.check("Legends", mods("Legends"), allDlcs()).single().parts.filter { it.state != PartState.ON }.map { it.name }
+        assertEquals(listOf("mod_legends_sounds"), missing())
+        fun sounds(version: String) =
+            written("sounds_$version.zip", "sounds.nut", "::Hooks.register(\"mod_legends_sounds\", \"$version\", \"Sounds\").require(\"mod_more\");")
+        sounds("1.0.0")
+        sounds("2.1.0")
+        written("more.zip", "more.nut", "::Hooks.register(\"mod_more\", \"1.0.0\", \"More\");")
+        written("other.zip", "other.nut", "::Hooks.register(\"mod_other\", \"1.0.0\", \"Other\");")
+        assertEquals(
+            setOf("mod_legends-21.zip", "mod_legends-assets.zip", "MSU-479-1-9-0-1750000000.zip", "mod_modern_hooks.zip", "sounds_2.1.0.zip", "more.zip"),
+            on("Legends"),
+        )
+        assertEquals(emptyList<String>(), missing())
+        assertEquals("Legends", ModPacks.profileOf(setOf("vanilla", "mod_legends", "mod_msu", "mod_legends_sounds", "mod_more")))
+        assertEquals("Custom", ModPacks.profileOf(setOf("vanilla", "mod_legends", "mod_other")))
+    }
+
+    @Test
+    fun aModThatBringsAnotherAlongDoesNotStandInForIt() {
+        legends()
+        written("mod_pack-9.zip", "pack.nut", "::Hooks.register(\"mod_msu\", \"9.0.0\", \"MSU\");\n::Hooks.register(\"mod_pack\", \"9.0.0\", \"Pack\");")
+        assertFalse("mod_pack-9.zip" in on("Legends"))
+        assertEquals("Pack", mods("Legends").first { it.fileName == "mod_pack-9.zip" }.displayName)
+    }
+
+    @Test
+    fun whatTheZipsSayIsKept() {
+        legends()
+        nextLegends()
+        val zips = File(install, "data").listFiles()!!.toList()
+        val store = File(folder.root, "index.json")
+        val first = ModIndex.of(zips, store)
+        assertTrue("mod_legends-21.zip" in store.readText())
+        val again = ModIndex.read(store)!!
+        assertEquals(first.values.map { it.ids }.toSet(), again.values.map { it.ids }.toSet())
+        assertEquals(first.values.map { it.versions }.toSet(), again.values.map { it.versions }.toSet())
+        assertEquals(
+            first.values.flatMap { f -> f.needs.map { it.id + it.op + it.version } }.toSet(),
+            again.values.flatMap { f -> f.needs.map { it.id + it.op + it.version } }.toSet(),
+        )
+        store.writeText("{")
+        assertEquals(null, ModIndex.read(store))
+    }
+
     @Test
     fun whatIsOffStaysOffAfterAnUpdate() {
         BBModManager.saveHiddenMods(files, BBModManager.CUSTOM, setOf("mod_a-1.0.zip"))
         BBModManager.keepOff(files, setOf("mod_a-1.0.zip", "mod_b-1.0.zip"), setOf("mod_a-1.1.zip", "mod_b-1.1.zip"))
         assertEquals(setOf("mod_a-1.0.zip", "mod_a-1.1.zip"), BBModManager.loadHiddenMods(files, BBModManager.CUSTOM))
+    }
+
+    @Test
+    fun anOldVersionThatIsOffDoesNotSwitchTheNextOneOff() {
+        BBModManager.saveHiddenMods(files, BBModManager.CUSTOM, setOf("mod_a-1.0.zip"))
+        BBModManager.keepOff(files, setOf("mod_a-1.0.zip", "mod_a-1.1.zip"), setOf("mod_a-1.2.zip"))
+        assertFalse("mod_a-1.2.zip" in BBModManager.loadHiddenMods(files, BBModManager.CUSTOM))
     }
 
     @Test
