@@ -91,8 +91,8 @@ page that they name themselves. A button shows what is new. It only opens the pa
 This is the only thing OpenBros goes online for; you can turn it off in **Options**. The game itself, with its mods,
 stays offline.
 
-**Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
-fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
+**Playing.** Tap to click, drag to move the map, pinch to zoom, hold for an info box and tap with two
+fingers for a right click. With Reforged, holding an item longer also shows the one that is worn, for comparison. Back opens the game's own menu, and the keyboard appears when you tap a text
 field. **OpenBros Options** in the game's menu opens a panel for menu size, frame rate, volume and vibration.
 Holding View (Select) on a gamepad or pressing F11 opens it too.
 
@@ -187,7 +187,7 @@ Then run `gradle :app:assembleDebug` in `android/`. The [CI workflow](.github/wo
 
 ## Project status
 
-Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3, and the Legends and Reforged mods.
+Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3, and the Legends, Reforged and ROTU mods.
 
 | Area | State |
 | --- | --- |
@@ -209,6 +209,7 @@ Tested on one phone so far (OPPO, Android 16), with the GOG version 1.5.2.3, and
 | Leaving the app and coming back | Works on the test phone |
 | Legends mod | Works, version 20.0.10 |
 | Reforged mod | Works: campaigns, battles, saves and the editor. The world map runs at 30 to 60 frames per second, depending on zoom, speed and how warm the device is |
+| ROTU mod | Works: campaigns, battles and saves. Battles can stutter |
 | Other large mods | Untested |
 | Tablets | Untested |
 
