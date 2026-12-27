@@ -9,6 +9,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,6 +52,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -214,6 +216,25 @@ fun SmallButton(
         enabled
     ) {
         ButtonLabel(text, 14.sp, Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
+    }
+}
+
+/** A small button with a one-colour picture; [label] is what a screen reader says. */
+@Composable
+fun SmallIconButton(@DrawableRes icon: Int, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    SkinnedButton(
+        LocalGameMenuArt.current.smallButton,
+        onClick,
+        modifier.defaultMinSize(minWidth = 64.dp, minHeight = 46.dp),
+        selected = false,
+        enabled = true
+    ) {
+        Image(
+            painterResource(icon),
+            contentDescription = label,
+            modifier = Modifier.size(24.dp),
+            colorFilter = ColorFilter.tint(LocalObsColors.current.accent)
+        )
     }
 }
 

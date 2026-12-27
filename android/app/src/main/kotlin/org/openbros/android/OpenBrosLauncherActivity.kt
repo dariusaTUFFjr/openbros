@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -88,6 +89,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -146,6 +148,7 @@ import org.openbros.android.launcher.ui.OpenBrosTheme
 import org.openbros.android.launcher.ui.ProgressiveDisclosureCard
 import org.openbros.android.launcher.ui.SaveGamesPage
 import org.openbros.android.launcher.ui.SmallButton
+import org.openbros.android.launcher.ui.SmallIconButton
 import org.openbros.android.launcher.ui.SwitchRow
 import org.openbros.android.launcher.ui.TextShadow
 import org.openbros.android.launcher.ui.introDrop
@@ -674,7 +677,7 @@ private fun OpenBrosLauncherScreen(
                             .togetherWith(fadeOut(tween(110)))
                             .using(SizeTransform(clip = false))
                     },
-                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(evenSafeInsets()),
                     label = "page"
                 ) { current ->
                     when (current) {
@@ -1062,6 +1065,16 @@ private fun ButtonRow(content: @Composable () -> Unit) {
     ) { content() }
 }
 
+/** The camera is on one side only; both sides get its room, so that everything stays in the middle. */
+@Composable
+private fun evenSafeInsets(): WindowInsets {
+    val safe = WindowInsets.safeDrawing
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val side = maxOf(safe.getLeft(density, direction), safe.getRight(density, direction))
+    return safe.union(WindowInsets(left = side, right = side))
+}
+
 /** First start: nothing else is reachable until the player's own game is imported. */
 @Composable
 private fun SetupScreen(steps: @Composable () -> Unit) {
@@ -1082,7 +1095,7 @@ private fun SetupScreen(steps: @Composable () -> Unit) {
         Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(Color(0xFF1C130C), Color.Black)))
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .windowInsetsPadding(evenSafeInsets())
             .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -1428,12 +1441,20 @@ private fun ModUpdatesCard(updates: List<Pair<BBModEntry, ModUpdate>>, onUpdate:
                 Column(Modifier.weight(1f)) {
                     Text(mod.displayName + if (mod.enabled) "" else " (off)", color = colors.textPrimary)
                     Text(
-                        "${new.has} to ${new.newest}  \u2022  ${new.page.site}",
+                        "${new.has} to ${new.newest}  \u2022  ${new.pages.joinToString(" or ") { it.site }}",
                         color = colors.textSecondary,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
-                SmallButton("View", { onUpdate(new, mod.displayName) })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    new.pages.forEach { page ->
+                        SmallIconButton(
+                            if (page.onNexus) R.drawable.ic_nexus_mods else R.drawable.ic_github,
+                            "${mod.displayName} on ${page.site}",
+                            { onUpdate(new.copy(page = page), mod.displayName) }
+                        )
+                    }
+                }
             }
         }
     }

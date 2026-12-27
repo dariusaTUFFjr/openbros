@@ -34,7 +34,8 @@ class InstalledMod(val file: File, val id: String, val version: String?, pages: 
     val nexus: String? = pages.firstOrNull { it.onNexus }?.path
 }
 
-data class ModUpdate(val fileName: String, val has: String, val newest: String, val page: ModPage)
+/** [pages]: every page that has the newest version. */
+data class ModUpdate(val fileName: String, val has: String, val newest: String, val page: ModPage, val pages: List<ModPage> = listOf(page))
 
 /**
  * Looks for newer versions of any mod. Nexus Mods knows a zip that was downloaded there by its fingerprint; other mods name
@@ -109,8 +110,9 @@ object ModUpdates {
         return mods.mapNotNull { mod ->
             // Of two versions of a mod in the folder, the older one is no news.
             if (mods.any { it.id == mod.id && newer(it.version, mod.version) }) return@mapNotNull null
-            answers[mod.key].orEmpty().filter { newer(it.newest, it.has) }
-                .reduceOrNull { best, next -> if (newer(next.newest, best.newest)) next else best }
+            val found = answers[mod.key].orEmpty().filter { newer(it.newest, it.has) }
+            val best = found.reduceOrNull { best, next -> if (newer(next.newest, best.newest)) next else best }
+            best?.copy(pages = found.filter { !newer(best.newest, it.newest) }.map { it.page })
         }
     }
 

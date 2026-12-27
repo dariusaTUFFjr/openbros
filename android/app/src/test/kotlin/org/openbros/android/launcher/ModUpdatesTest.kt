@@ -103,6 +103,9 @@ class ModUpdatesTest {
         assertEquals(0, ModUpdates.unknown(answers, listOf(a, b)))
         assertTrue(ModUpdates.refresh(answers, listOf(a, b), { "1.1" }, nexus(emptyMap(), file("mod_a", "1.2", "MAIN", 9)))) // the newer of both
         assertEquals("1.2", ModUpdates.known(answers, listOf(a, b)).single().newest)
+        assertEquals(listOf("Nexus Mods"), ModUpdates.known(answers, listOf(a, b)).single().pages.map { it.site })
+        assertTrue(ModUpdates.refresh(answers, listOf(a, b), { "v1.2" }, nexus(emptyMap(), file("mod_a", "1.2", "MAIN", 9)))) // on both
+        assertEquals(listOf("GitHub", "Nexus Mods"), ModUpdates.known(answers, listOf(a, b)).single().pages.map { it.site })
     }
 
     @Test

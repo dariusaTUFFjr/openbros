@@ -15,6 +15,8 @@ in this repository.
   kotlinx.coroutines** (JetBrains s.r.o. and contributors), **JetBrains annotations**, **Guava
   ListenableFuture** (Google) — Apache-2.0. The text is in `licences/Apache-2.0.txt`.
 - **LLVM libc++** — Apache-2.0 WITH LLVM-exception. Linked into the app's native library.
+- **Simple Icons 11.15** — CC0 1.0. The GitHub and Nexus Mods logos beside mod updates. They are trademarks of their
+  owners, who have nothing to do with OpenBros.
 
 ## MIT License
 
