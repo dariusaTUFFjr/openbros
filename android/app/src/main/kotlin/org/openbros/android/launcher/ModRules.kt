@@ -54,6 +54,8 @@ class ModRules(
     val scripts: Set<String> = emptySet(),
     /** Some of what it says could not be read. */
     val hidden: Boolean = false,
+    /** Where it says it is published, as MSU's update check is told. */
+    val pages: Set<String> = emptySet(),
 )
 
 private val NUMBER = Regex("""^\s*(\d+(?:\.\d+)?)""")
@@ -123,7 +125,7 @@ object ModRulesReader {
         val scripts = names.filter { it.startsWith("scripts/") }.mapTo(HashSet()) { it.substringBeforeLast('.') }
         val rules = parse(texts + lists, scripts)
         val hidden = rules.ids.isEmpty() && preload.isNotEmpty()
-        ModRules(rules.ids, rules.needs, rules.conflicts, rules.badFiles, rules.known, scripts, hidden)
+        ModRules(rules.ids, rules.needs, rules.conflicts, rules.badFiles, rules.known, scripts, hidden, rules.pages)
     }
 
     /** What a zip says about a size can be wrong. */
@@ -146,6 +148,7 @@ object ModRulesReader {
     private val CONFLICTS = Regex("""\.\s*conflictWith\s*\(""")
     private val QUEUE = Regex("""(?<!\w)mods_queue\s*\(""")
     private val KNOWN = Regex("""Compat\s*\.\s*(HardIncompat|SoftIncompat|IncompatButPatched|IncompatNotRegistered|OtherVersionCompat)\s*\.\s*add\s*\(""")
+    private val SOURCE = Regex("""\.\s*addModSource\s*\(""")
     private val INCLUDED = Regex("""Compat\s*\.\s*Integrated\s*<-\s*\[""")
     private val TABLE = Regex("""(?<![\w.:])(?:local\s++(\w++)\s*+=\s*+)?(?:::)?([\w.]++)\s*+(?:<-|=)\s*+\{""")
     private val FIELD = Regex("""(?<![\w.])(\w++)\s*+=\s*+(?:"([^"\\]*+)"|([\d.]++))""")
@@ -183,6 +186,7 @@ object ModRulesReader {
         val conflicts = ArrayList<ModRule>()
         val badFiles = LinkedHashMap<String, String>()
         val known = ArrayList<KnownTrouble>()
+        val pages = LinkedHashSet<String>()
 
         fun value(expression: String): String? = expression.split('+').map { part ->
             val p = part.trim()
@@ -214,6 +218,8 @@ object ModRulesReader {
             }
             needs += rules(NEEDS)
             conflicts += rules(CONFLICTS)
+            // `GitHubTags` is for a project with several mods, whose newest release can be another's.
+            for ((_, args) in calls(SOURCE)) if (!args.firstOrNull().orEmpty().endsWith("Tags")) args.getOrNull(1)?.let(::value)?.let { pages += it }
             for ((_, args) in calls(QUEUE)) {
                 strings(args.getOrNull(1) ?: continue).flatMap { it.split(',') }.forEach { rule ->
                     val (mark, id, op, version) = (OLD_RULE.find(rule.trim()) ?: return@forEach).destructured
@@ -244,7 +250,7 @@ object ModRulesReader {
                 LITERAL.findAll(list).forEach { known += KnownTrouble(Trouble.INCLUDED, it.groupValues[1]) }
             }
         }
-        return ModRules(ids, needs.distinctBy { listOf(it.id, it.op, it.version) }, conflicts, badFiles, known, scripts)
+        return ModRules(ids, needs.distinctBy { listOf(it.id, it.op, it.version) }, conflicts, badFiles, known, scripts, pages = pages)
     }
 
     const val OLD_HOOKS = "mod_hooks"

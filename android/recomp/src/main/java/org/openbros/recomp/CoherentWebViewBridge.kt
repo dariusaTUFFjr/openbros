@@ -387,7 +387,12 @@ class CoherentWebViewBridge(
     companion object {
         // The game's controls are laid out for a mouse. `--obs-large` goes from 0, their size on a computer
         // and on a tablet, to 1 on a phone. The skills stand in rows of six, not eight, to have the room.
-        private const val LARGE_CONTROLS_CSS = ":root{--obs-large:0}" +
+        private const val LARGE_CONTROLS_CSS = ":root{--obs-large:0;--obs-bar:var(--obs-large)}" +
+            // The three parts of the bars of the map and the battle just fit a page of 1040; they may only grow where there is room.
+            "@media(max-width:1233px){:root{--obs-bar:calc(0.75*var(--obs-large))}}" +
+            "@media(max-width:1179px){:root{--obs-bar:calc(0.5*var(--obs-large))}}" +
+            "@media(max-width:1126px){:root{--obs-bar:calc(0.15*var(--obs-large))}}" +
+            "@media(max-width:1052px){:root{--obs-bar:0}}" +
             ".turnsequencebar-module .skills-container{position:absolute!important;left:0!important;bottom:0!important;width:0!important;height:0!important;margin:0!important;transform-origin:0 100%;transform:scale(calc(1.15 + 0.25*var(--obs-large))) translateX(-10.9rem)}" +
             ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+1){left:11.0rem!important;bottom:0!important}" +
             ".turnsequencebar-module .skills-container>.l-skill:nth-child(6n+2){left:15.2rem!important;bottom:0!important}" +
@@ -399,17 +404,17 @@ class CoherentWebViewBridge(
             ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+13){bottom:9.4rem!important}" +
             ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+19){bottom:14.1rem!important}" +
             ".turnsequencebar-module .skills-container>.l-skill:nth-child(n+25){bottom:18.8rem!important}" +
-            ".turnsequencebar-module .top-container .buttons-container{transform:scale(calc(1 + 0.3*var(--obs-large)));transform-origin:0 100%}" +
-            ".tactical-screen .turnsequencebar-module{transform:scale(calc(1 + 0.1*var(--obs-large)));transform-origin:50% 100%;bottom:calc(2.6rem - 2rem*var(--obs-large))!important}" +
-            ".tactical-screen .topbar-container>.right-module-container{transform:scale(calc(1 + 0.25*var(--obs-large)));transform-origin:100% 0}" +
-            ".tactical-screen .topbar-container>.left-module-container,.new-log-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:0 0}" +
+            ".turnsequencebar-module .top-container .buttons-container{transform:scale(calc(1 + 0.3*var(--obs-bar)));transform-origin:0 100%}" +
+            ".tactical-screen .turnsequencebar-module{transform:scale(calc(1 + 0.1*var(--obs-bar)));transform-origin:50% 100%;bottom:calc(2.6rem - 2rem*var(--obs-large))!important}" +
+            ".tactical-screen .topbar-container>.right-module-container{transform:scale(calc(1 + 0.25*var(--obs-bar)));transform-origin:100% 0}" +
+            ".tactical-screen .topbar-container>.left-module-container,.new-log-container{transform:scale(calc(1 + 0.12*var(--obs-bar)));transform-origin:0 0}" +
             // The paper of the battle log ends before the text does.
             ".tactical-screen .topbar-event-log-module .ui-control.list{background-size:100% 41.1rem!important}" +
-            ".tactical-screen .topbar-container>.middle-module-container{transform:scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
+            ".tactical-screen .topbar-container>.middle-module-container{transform:scale(calc(1 + 0.12*var(--obs-bar)));transform-origin:50% 0}" +
             ".tactical-speed-controls-container{transform:translateY(calc(0.8rem*var(--obs-large))) scale(calc(1 + 0.12*var(--obs-large)));transform-origin:50% 0}" +
-            ".world-screen>.topbar-container .left-module-container{transform:scale(calc(1 + 0.18*var(--obs-large)));transform-origin:0 0}" +
-            ".world-screen>.topbar-container .right-module-container{transform:scale(calc(1 + 0.18*var(--obs-large)));transform-origin:100% 0}" +
-            ".world-screen>.topbar-container .middle-module-container{transform:scale(calc(1 + 0.2*var(--obs-large)));transform-origin:50% 0}" +
+            ".world-screen>.topbar-container .left-module-container{transform:scale(calc(1 + 0.18*var(--obs-bar)));transform-origin:0 0}" +
+            ".world-screen>.topbar-container .right-module-container{transform:scale(calc(1 + 0.18*var(--obs-bar)));transform-origin:100% 0}" +
+            ".world-screen>.topbar-container .middle-module-container{transform:scale(calc(1 + 0.2*var(--obs-bar)));transform-origin:50% 0}" +
             ".world-screen>.active-contract-panel-container{transform:scale(calc(1 + 0.15*var(--obs-large)));transform-origin:100% 0;top:calc(6rem + 1.6rem*var(--obs-large))!important}" +
             "html .default-font-very-small,html .title-font-very-small,html .text-font-very-small,html .description-font-very-small{font-size:calc(1.2rem + .12rem*var(--obs-large))}" +
             "html .default-font-small,html .title-font-small,html .text-font-small,html .description-font-small{font-size:calc(1.4rem + .12rem*var(--obs-large))}" +
@@ -437,14 +442,24 @@ class CoherentWebViewBridge(
             // The panel starts 12.5rem into that picture and is 78.2rem high: the same gap above and below.
             ".character-screen:not(.large) .character-screen-statuetes{top:calc(50% - 51.6rem)!important;" +
             "bottom:auto!important;margin-top:0!important;margin-bottom:0!important}" +
-            ".world-obituary-screen>.l-obituary-dialog-container{left:50%;right:auto;margin-left:-90rem;" +
-            "transform:scale(var(--obs-wide,1))}" +
+            // Legends' obituary is 1800 wide and starts at the page's left edge; the game's own one is not.
+            ".world-obituary-screen .dialog-1800-768{transform:scale(var(--obs-wide,1));transform-origin:0 50%}" +
             // Sliders: the box is as high as its picture, or it is drawn over the text above.
             "input[type=range]{height:4rem!important}.scale-label{margin-top:-0.6rem}" +
             // Options that mean nothing here: resolution, window, VSync and the hardware mouse cursor.
             ".options-menu-module .video-panel>.column:first-child," +
             ".options-menu-module .video-panel>.column+.column>.row:first-child," +
             ".options-menu-module .controls-panel>.column+.column{display:none}" +
+            // MSU tells about new versions of mods at the bottom, where the lower page here has "Quit" and the dialogs' buttons.
+            ".msu-popup-small.msu-popup-main-menu-screen{left:auto!important;right:1rem;top:1rem;bottom:auto!important;" +
+            "transform:none!important}" +
+            // One line, as it was meant: it broke in two by a few pixels.
+            ".main-menu-module .is-map-seed{white-space:nowrap;font-size:1.45rem!important}" +
+            // The names of the enemies float in their table, which holds them at the top of the row, above their icons.
+            ".world-combat-dialog .right-column .entity-label{float:none!important;vertical-align:middle}" +
+            // Both lines are wider than the box they are in, and ran out of it at the right only.
+            ".world-screen .paused-label,.world-screen .paused-spacebar-label{width:30rem!important;" +
+            "margin-left:calc(50% - 15rem)!important;margin-right:0!important;text-align:center}" +
             ".paused-spacebar-label,.paused-spacebar-label>div{font-size:0!important}.paused-spacebar-label:after{" +
             "content:'(Tap a speed button)';font-size:calc(1.4rem + .12rem*var(--obs-large))!important}" +
             ".obs-pressed{filter:brightness(1.35)}" + LARGE_CONTROLS_CSS
@@ -586,7 +601,7 @@ class CoherentWebViewBridge(
                 // One that was made smaller here still counts with its own size, or it would jump back and forth.
                 var b = c.getBoundingClientRect(), s, own = changes.has(c);
                 var wide = own ? c.offsetWidth : b.width, high = own ? c.offsetHeight : b.height;
-                if (wide >= W * (high > H ? 0.15 : 0.25) && high >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
+                if (wide >= W * (high > H || b.top < -1 || b.bottom > H + 1 ? 0.15 : 0.25) && high >= H * 0.3 && b.right > 0 && b.left < W && b.bottom > 0 && b.top < H) {
                     s = getComputedStyle(c);
                     if (s.visibility === 'hidden' || +s.opacity < 0.95) continue;
                     if (!fillsPage(c, b) && (pictured(s) || pictured(getComputedStyle(c, '::before')))) { found.push(c); continue; }
@@ -599,7 +614,7 @@ class CoherentWebViewBridge(
 
     // Larger than the page, partly outside it, or a little beside its middle.
     function place(w, r) {
-        if (w.closest('.character-screen')) return;
+        if (w.closest('.character-screen') && !w.closest('.popup-dialog')) return; // see `panel`
         var W = innerWidth, H = innerHeight, b = w.getBoundingClientRect(), rim = 0.7 * r;
         if (b.height < H * 0.4 && b.width <= W) return; // a small box may well belong at the side
         var midX = b.left + b.width / 2, midY = b.top + b.height / 2;
@@ -624,6 +639,12 @@ class CoherentWebViewBridge(
         x += midX - (now.left + now.width / 2);
         y += midY - (now.top + now.height / 2);
         change(w, w, 'translate', x.toFixed(1) + 'px ' + y.toFixed(1) + 'px');
+        // Inside something that is itself drawn smaller it moves less than that.
+        var then = w.getBoundingClientRect(), mx = then.left - now.left, my = then.top - now.top;
+        var part = Math.abs(x) > Math.abs(y) ? mx / x : my / y;
+        if (!(part > 0.2 && part < 5) || Math.abs(part - 1) < 0.02) return;
+        w.style.setProperty('translate', (x / part).toFixed(1) + 'px ' + (y / part).toFixed(1) + 'px', 'important');
+        changes.get(w).forEach(function (c) { if (c.e === w && c.name === 'translate') c.mine = w.style.getPropertyValue('translate'); });
     }
 
     // The game's lists scroll up and down. A row that is slightly too wide gave them a second bar.
@@ -676,7 +697,14 @@ class CoherentWebViewBridge(
                 jobs.push([block, 'font-size', (end - top) / (t.bottom - top) * parseFloat(s.fontSize) + 'px']);
                 continue;
             }
-            if (s.whiteSpace === 'nowrap' || range.getClientRects().length === 1) {
+            var lines = range.getClientRects(), height = parseFloat(s.lineHeight) || 1.3 * parseFloat(s.fontSize);
+            // A title with room for one line, which a mod's font broke in two: the second one is cut off.
+            if (lines.length > 1 && t.bottom > end + 0.5 * height && end - top < 1.7 * height && end > top) {
+                var whole = [].reduce.call(lines, function (sum, l) { return sum + l.width + 0.3 * parseFloat(s.fontSize); }, 0);
+                var part = 0.97 * block.clientWidth / whole;
+                if (part > 0.55) { jobs.push([block, 'font-size', Math.min(1, part) * parseFloat(s.fontSize) + 'px']); continue; }
+            }
+            if (s.whiteSpace === 'nowrap' || lines.length === 1) {
                 var over = block.scrollWidth - block.clientWidth;
                 if (over > 1 && block.childElementCount === 0 && getComputedStyle(block).overflowX === 'hidden' && !block.closest('input,textarea')) {
                     jobs.push([block, 'font-size', Math.max(0.7, block.clientWidth / block.scrollWidth) * parseFloat(s.fontSize) + 'px']);
@@ -687,10 +715,16 @@ class CoherentWebViewBridge(
                     jobs.push([block, 'font-size', Math.max(0.65, 0.98 * room / t.width) * parseFloat(s.fontSize) + 'px']);
                     continue;
                 }
+                // A name in a list's row that runs into what is beside it, such as the level.
+                var beside = block.nextElementSibling, by = beside && block.closest('.list-entry') && beside.getBoundingClientRect();
+                if (by && by.width && by.left > t.left && by.left < t.right - 1 && by.top < t.bottom - 4 && by.bottom > t.top + 4) {
+                    var free = (by.left - 0.3 * r - t.left) / t.width;
+                    if (free > 0.6) { jobs.push([block, 'font-size', free * parseFloat(s.fontSize) + 'px']); continue; }
+                }
                 // A line that is only a little too long for its list, which gets a second scroll bar from it.
                 var list = s.whiteSpace === 'nowrap' && block.closest('.aciSb_cnt');
                 var past = list ? t.right + 2 - list.getBoundingClientRect().right : 0;
-                if (past > 2 && past < 0.15 * t.width) jobs.push([block, 'font-size', (1 - past / t.width) * parseFloat(s.fontSize) + 'px']);
+                if (past > 2 && past < 0.35 * t.width) jobs.push([block, 'font-size', (1 - past / t.width) * parseFloat(s.fontSize) + 'px']);
             } else {
                 var edge = 2.6 * r, right = b.right - t.right, left = t.left - b.left;
                 if (right < 1.7 * r && right > -r) jobs.push([block, 'padding-right', parseFloat(getComputedStyle(block).paddingRight) + edge - right + 'px']);
@@ -760,7 +794,13 @@ class CoherentWebViewBridge(
         var key = [document.documentElement.className, e.parentNode.className, e.className, wide, high, innerWidth, innerHeight].join('|');
         if (key === panelKey) return;
         panelKey = key;
-        ['background-image', 'background-size', 'background-position'].forEach(function (n) { e.style.removeProperty(n); });
+        ['background-image', 'background-size', 'background-position', 'left'].forEach(function (n) { e.style.removeProperty(n); });
+        // The panel with its statues is wider than the page of a tablet. It then began at the left edge, and left the page
+        // at the right.
+        if (wide > innerWidth) {
+            var middle = (innerWidth - wide) / 2, end = middle + inner.offsetLeft + inner.offsetWidth;
+            e.style.left = middle + Math.min(0, innerWidth - 0.6 * r - end) + 'px';
+        }
         var url = /^url\("([^"]+)"\)$/.exec(getComputedStyle(e).backgroundImage);
         if (!url) return;
         function off(p) { return p ? Math.abs(p.w / p.h * high / wide - 1) : 9; }
@@ -872,6 +912,7 @@ class CoherentWebViewBridge(
     if (window.__obsFit === false) return;
     window.__obsTexts = TEXTS;
     var arts = new Map(), done = new WeakMap(), fonts = 0, timer = 0, pause = 150, pen = null;
+    var tight = new WeakMap();
 
     // Which part of a picture's height is solid, 0..1. Shadows and glow around a button do not count.
     function solidPart(img) {
@@ -973,7 +1014,15 @@ class CoherentWebViewBridge(
             var label = all[i], button = label.parentNode, high = button.offsetHeight;
             if (!high || !/\S/.test(label.textContent)) continue;
             var old = done.get(label);
-            if (old && old.key === keyOf(button, label) || button.matches('.is-active,:active')) continue; // a pressed text is lower for a moment
+            if (old && old.key === keyOf(button, label)) continue;
+            if (button.matches('.is-active,:active')) { // a pressed text is lower for a moment
+                // The open tab stays like that, so its text has to fit all the same.
+                if (button.matches('.is-active') && !/progressbar/.test(label.className + button.className) && tight.get(label) !== keyOf(button, label)) {
+                    fitText(button, label);
+                    tight.set(label, keyOf(button, label));
+                }
+                continue;
+            }
             label.style.removeProperty('translate');
             var bar = /progressbar/.test(label.className + button.className), aside = bar ? besideStars(button, label) : fitText(button, label) || 0;
             var by = shiftOf(button, label, 0);

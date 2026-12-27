@@ -125,6 +125,8 @@ import org.openbros.android.launcher.QuickOptionsStore
 import org.openbros.android.launcher.SaveManager
 import org.openbros.android.launcher.SaveSlotEntry
 import org.openbros.android.launcher.UpdateChecker
+import org.openbros.android.launcher.ModUpdate
+import org.openbros.android.launcher.ModUpdates
 import org.openbros.android.launcher.UserStorage
 import org.openbros.android.launcher.ui.EditProblem
 import org.openbros.android.launcher.ui.EditorPage
@@ -420,19 +422,44 @@ private fun OpenBrosLauncherScreen(
     val releaseFile = remember { File(context.filesDir, "latest_release.json") }
     var update by remember { mutableStateOf<AvailableUpdate?>(null) }
     var updateStatus by remember { mutableStateOf("") }
+    val modVersionsFile = remember { File(context.filesDir, "mod_versions.json") }
+    var modUpdates by remember { mutableStateOf<List<ModUpdate>>(emptyList()) }
+    var modsWithoutPage by remember { mutableStateOf(0) }
+
+    /** False if a check was needed and neither site answered. */
+    suspend fun lookForModUpdates(asked: Boolean): Boolean {
+        val installed = withContext(Dispatchers.IO) { ModUpdates.installed(installDir, mods) }
+        modUpdates = withContext(Dispatchers.IO) { ModUpdates.known(modVersionsFile, installed) }
+        val due = asked && installed.isNotEmpty() || ModUpdates.isDue(modVersionsFile, installed, System.currentTimeMillis())
+        if (!due) return true
+        val reached = withContext(Dispatchers.IO) { ModUpdates.refresh(modVersionsFile, installed) }
+        modsWithoutPage = withContext(Dispatchers.IO) { ModUpdates.unknown(modVersionsFile, installed) }
+        modUpdates = withContext(Dispatchers.IO) { ModUpdates.known(modVersionsFile, installed) }
+        return reached
+    }
 
     suspend fun lookForUpdate(asked: Boolean) {
-        if (asked) updateStatus = "Asking GitHub..."
+        if (asked) updateStatus = "Looking for new versions..."
         val reached = withContext(Dispatchers.IO) {
             (asked || UpdateChecker.isDue(releaseFile, System.currentTimeMillis())) &&
                 UpdateChecker.refresh(releaseFile, BuildConfig.VERSION_NAME)
         }
         update = withContext(Dispatchers.IO) { UpdateChecker.known(releaseFile, BuildConfig.VERSION_NAME) }
-        if (asked) updateStatus = when {
+        if (!asked) return
+        val modsReached = lookForModUpdates(asked = true)
+        val own = when {
             !reached -> "GitHub could not be reached."
-            update == null -> "You have the newest version."
+            update == null -> "You have the newest version of OpenBros."
             else -> ""
         }
+        val ofMods = when {
+            !modsReached -> "The pages of your mods could not be reached."
+            modUpdates.isNotEmpty() -> "${counted(modUpdates.size, "mod update")}: see Mods."
+            mods.isNotEmpty() -> "No newer mods found."
+            else -> ""
+        }
+        val unknown = if (modsReached && modsWithoutPage > 0) "No page is known for ${counted(modsWithoutPage, "mod")}." else ""
+        updateStatus = listOf(own, ofMods, unknown).filter { it.isNotEmpty() }.joinToString(" ")
     }
     LaunchedEffect(config.updateCheck) {
         if (!config.updateCheck) {
@@ -441,6 +468,21 @@ private fun OpenBrosLauncherScreen(
         }
         update = withContext(Dispatchers.IO) { UpdateChecker.known(releaseFile, BuildConfig.VERSION_NAME) }
         lookForUpdate(asked = false)
+    }
+    LaunchedEffect(config.updateCheck, mods) {
+        if (config.updateCheck) lookForModUpdates(asked = false) else modUpdates = emptyList()
+    }
+    fun showModUpdate(found: ModUpdate, name: String) {
+        confirm = Confirmation(
+            "$name ${found.newest} is available",
+            "You have ${found.has}. Its page on ${found.page.site} opens in your browser. Read there whether the new version " +
+                "works with your saves and your other mods. To use it, put its zip in the game's data folder in place of " +
+                "the old one and use Sync Again in Game Files.",
+            "Open Page"
+        ) {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(found.page.url))) }
+                .onFailure { Toast.makeText(context, "No browser found. The page is ${found.page.url}", Toast.LENGTH_LONG).show() }
+        }
     }
     fun showUpdate(found: AvailableUpdate) {
         confirm = Confirmation(
@@ -646,8 +688,9 @@ private fun OpenBrosLauncherScreen(
                             StatusLine(
                                 modifier, config, activeMods.size, checks, issues.count { it.breaks },
                                 LauncherWork.busy, LauncherWork.progress, LauncherWork.importStatus,
-                                update, ::showUpdate
-                            )
+                                update, ::showUpdate,
+                                modUpdates.count { new -> activeMods.any { it.fileName == new.fileName } }
+                            ) { goTo(LauncherPage.MODS) }
                         }
                         LauncherPage.SAVES -> PageDialog(
                             current, counted(saves.count { !it.deleted }, "save"), { goTo(LauncherPage.MENU) }
@@ -719,6 +762,8 @@ private fun OpenBrosLauncherScreen(
                                 mods = mods,
                                 checks = checks,
                                 issues = issues,
+                                updates = modUpdates,
+                                onUpdate = ::showModUpdate,
                                 onSelectProfile = { profile ->
                                     if (profile == BBModManager.CUSTOM) BBModManager.startCustom(context.filesDir, mods)
                                     updateConfig(config.copy(activeProfile = profile))
@@ -948,7 +993,9 @@ private fun StatusLine(
     progress: Float,
     status: String,
     update: AvailableUpdate?,
-    onUpdate: (AvailableUpdate) -> Unit
+    onUpdate: (AvailableUpdate) -> Unit,
+    modUpdates: Int,
+    onModUpdates: () -> Unit
 ) {
     val mods = when (enabledMods) {
         0 -> "No mods"
@@ -979,6 +1026,7 @@ private fun StatusLine(
         }
         if (busy) BusyBar(progress)
         if (update != null && !busy) SmallButton("Update: ${update.versionLabel}", { onUpdate(update) })
+        else if (modUpdates > 0 && !busy) SmallButton(counted(modUpdates, "mod update"), onModUpdates)
     }
 }
 
@@ -1288,6 +1336,8 @@ private fun ModsPage(
     mods: List<BBModEntry>,
     checks: List<PackCheck>,
     issues: List<ModIssue>,
+    updates: List<ModUpdate>,
+    onUpdate: (ModUpdate, String) -> Unit,
     onSelectProfile: (String) -> Unit,
     onToggleMod: (BBModEntry, Boolean) -> Unit
 ) {
@@ -1340,6 +1390,9 @@ private fun ModsPage(
                     detail = (if (custom) "${mod.fileName} • " else "") + Formatter.formatShortFileSize(context, mod.sizeBytes),
                     enabled = !vanilla
                 )
+                updates.firstOrNull { it.fileName == mod.fileName }?.let { new ->
+                    SmallButton("Update: ${new.has} to ${new.newest}", { onUpdate(new, mod.displayName) })
+                }
             }
         }
         item(key = "dlcs") {
@@ -1516,7 +1569,7 @@ private fun OptionsPage(
                 Text("Updates", color = colors.accent, style = MaterialTheme.typography.titleMedium)
                 SwitchRow(
                     "Tell me about new versions", config.updateCheck, { onConfigChange(config.copy(updateCheck = it)) },
-                    "Asks GitHub at most twice a day. You have v${BuildConfig.VERSION_NAME}"
+                    "For OpenBros and your mods. Asks GitHub and Nexus Mods at most twice a day. You have v${BuildConfig.VERSION_NAME}"
                 )
                 if (updateStatus.isNotBlank()) {
                     Text(updateStatus, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)

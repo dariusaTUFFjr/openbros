@@ -85,9 +85,11 @@ of your choice.
 > Saves live in the app's private storage, and **uninstalling OpenBros deletes them**. Use **Export All**
 > in **Saved Games** first.
 
-**Updates.** The launcher asks GitHub at most twice a day for a new version and shows a button when there is one. It
-only opens the download page and installs nothing by itself. This is the only thing OpenBros goes online for; you can
-turn it off in **Options**. The game itself, with its mods, stays offline.
+**Updates.** At most twice a day the launcher asks GitHub for a new version of OpenBros, and GitHub and Nexus Mods for
+newer versions of your mods. Nexus Mods recognizes a zip by its checksum; for other mods the launcher uses the GitHub
+page that they name themselves. A button shows what is new. It only opens the page and installs nothing by itself.
+This is the only thing OpenBros goes online for; you can turn it off in **Options**. The game itself, with its mods,
+stays offline.
 
 **Playing.** Tap to click, drag to move the map, pinch to zoom, hold for a tooltip and tap with two
 fingers for a right click. Back opens the game's own menu, and the keyboard appears when you tap a text
