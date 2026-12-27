@@ -455,6 +455,8 @@ class CoherentWebViewBridge(
             "transform:none!important}" +
             // One line, as it was meant: it broke in two by a few pixels.
             ".main-menu-module .is-map-seed{white-space:nowrap;font-size:1.45rem!important}" +
+            // Reforged centres these over the bars below them, but the bars are a little wider.
+            ".rf_tacticalTooltipWaitContainer,.rf_tacticalTooltipReachContainer{width:19.6rem!important}" +
             // The names of the enemies float in their table, which holds them at the top of the row, above their icons.
             ".world-combat-dialog .right-column .entity-label{float:none!important;vertical-align:middle}" +
             // Both lines are wider than the box they are in, and ran out of it at the right only.
@@ -1198,6 +1200,7 @@ class CoherentWebViewBridge(
                     if (!engine || !engine.trigger) return;
                     if (name === 'setUIScale') return; // the page's width sets the size
                     if (lateOnes.length) lateOnes = lateOnes.filter(function(l) { return !toPage(l[0], l[1], 0, ['x', 'y', 'scale']); });
+                    mapTooltips();
                     engine.trigger.apply(engine, Array.isArray(args) ? [name].concat(args) : [name]);
                 };
                 // The game sends positions in its own pixels, `gameWidth` to a screen.
@@ -1209,65 +1212,81 @@ class CoherentWebViewBridge(
                 };
                 // What Reforged draws on the map. Mods' scripts load after the page, so these are looked for until they are there.
                 var lateOnes = [['RF_HitchanceOverlay', 'setLabels'], ['RF_HitchanceOverlay', 'updatePositions'], ['RF_ScoutingOverlay', 'setBars']];
+                function inPage(from, keys) {
+                    if (!from || typeof from !== 'object' || gameWidth <= 0) return from;
+                    if (Array.isArray(from)) return from.map(function(one) { return inPage(one, keys); });
+                    var copy = Object.assign({}, from);
+                    keys.forEach(function(k) {
+                        if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
+                    });
+                    return copy;
+                }
                 /** [index]: which argument has the position, or a list of them. */
                 function toPage(owner, method, index, keys) {
                     var proto = window[owner] && window[owner].prototype, original = proto && proto[method];
                     if (!original) return false;
-                    function converted(from) {
-                        if (!from || typeof from !== 'object') return from;
-                        if (Array.isArray(from)) return from.map(converted);
-                        var copy = Object.assign({}, from);
-                        keys.forEach(function(k) {
-                            if (typeof copy[k] === 'number') copy[k] *= window.innerWidth / gameWidth;
-                        });
-                        return copy;
-                    }
                     proto[method] = function() {
                         var args = Array.prototype.slice.call(arguments);
-                        if (gameWidth > 0) args[index] = converted(args[index]);
+                        args[index] = inPage(args[index], keys);
                         return original.apply(this, args);
                     };
                     return true;
                 }
                 document.addEventListener('DOMContentLoaded', function() {
-                    toPage('TooltipModule', 'mouseEnterTile', 0, ['X', 'Y']);
-                    toPage('TooltipModule', 'mouseHoverTile', 0, ['X', 'Y']);
                     toPage('TacticalScreenOrientationOverlayModule', 'updatePosition', 1, ['x', 'y', 'yOffset']);
-                    // The game names a tile once and then only says that the pointer is still there. So a tile that
-                    // was named before a finger rested on it, or whose tooltip a touch closed, is named again.
-                    var proto = window.TooltipModule && window.TooltipModule.prototype;
-                    var enter = proto && proto.mouseEnterTile, hover = proto && proto.mouseHoverTile;
-                    var leave = proto && proto.mouseLeaveTile;
-                    if (!enter || !hover || !leave) return;
-                    proto.mouseEnterTile = function() {
-                        tooltips = this;
-                        tile = arguments;
-                        named = pointerOnWorld;
-                        if (named) enter.apply(this, arguments);
-                    };
-                    proto.mouseHoverTile = function() {
-                        tooltips = this;
-                        if (!pointerOnWorld) return;
-                        if (!named && tile) {
-                            named = true;
-                            enter.apply(this, tile);
-                        }
-                        hover.apply(this, arguments);
-                    };
-                    proto.mouseLeaveTile = function() {
-                        tile = null;
-                        leave.apply(this, arguments);
-                    };
+                    mapTooltips();
                 });
                 // The page opens a tile's tooltip some time after the pointer got there, and the game does
                 // not close it when a finger lifts. One that a finger was held for stays until the next touch.
                 var pointerOnWorld = true, tooltips = null, tile = null, named = false;
+                var tileCalls = ['mouseEnterTile', 'mouseHoverTile', 'mouseLeaveTile'], ours = [], leaveTile = null, inTileCall = false;
+                // The game names a tile once and then only says that the pointer is still there. So a tile that
+                // was named before a finger rested on it, or whose tooltip a touch closed, is named again.
+                // Mods such as Nested Tooltips put their own functions in place of the page's: then this goes around those.
+                function mapTooltips() {
+                    var proto = window.TooltipModule && window.TooltipModule.prototype;
+                    if (!proto || tileCalls.every(function(name, i) { return proto[name] && proto[name] === ours[i]; })) return;
+                    var theirs = tileCalls.map(function(name) { return proto[name]; });
+                    if (!theirs.every(Boolean)) return;
+                    var enter = theirs[0], hover = theirs[1], leave = leaveTile = theirs[2];
+                    ours = [function(at) {
+                        tooltips = this;
+                        tile = inPage(at, ['X', 'Y']);
+                        named = pointerOnWorld;
+                        if (named) enter.call(this, tile);
+                    }, function(at) {
+                        tooltips = this;
+                        if (!pointerOnWorld) return;
+                        if (!named && tile) {
+                            named = true;
+                            enter.call(this, tile);
+                        }
+                        hover.call(this, inPage(at, ['X', 'Y']));
+                    }, function() {
+                        tile = null;
+                        leave.call(this);
+                    }].map(function(own, i) {
+                        return function() {
+                            if (inTileCall) return theirs[i].apply(this, arguments); // a mod's function that calls the one before it
+                            inTileCall = true;
+                            try { own.apply(this, arguments); } finally { inTileCall = false; }
+                        };
+                    });
+                    tileCalls.forEach(function(name, i) { proto[name] = ours[i]; });
+                }
                 window.__obsWorldPointer = function(state) {
+                    var nested = !!(window.MSU && window.MSU.NestedTooltip), touched = state === 'ON' && lifted;
                     pointerOnWorld = state === 'ON';
-                    if (!tooltips || (state === 'LIFTED' && tooltips.mIsVisible)) return;
+                    lifted = state === 'LIFTED';
+                    if (!tooltips || (lifted && (nested ? document.querySelector('.msu-nested-tooltip') : tooltips.mIsVisible))) return;
                     named = false;
-                    tooltips.hideTileTooltip();
+                    if (!nested) tooltips.hideTileTooltip();
+                    else {
+                        leaveTile.call(tooltips);
+                        if (touched) tooltips.hideTooltip(); // a locked one would keep the next from opening
+                    }
                 };
+                var lifted = false;
 
                 // The game clears a picture with an empty address, for which Chromium draws a frame.
                 ['error', 'load'].forEach(function(type) {
