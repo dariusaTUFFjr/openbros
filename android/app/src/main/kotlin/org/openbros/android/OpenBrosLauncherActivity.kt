@@ -34,6 +34,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -1118,6 +1121,7 @@ private fun SetupScreen(steps: @Composable () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ImportSteps(
     folderDone: Boolean,
@@ -1149,8 +1153,15 @@ private fun ImportSteps(
             }
         }
     }
+    // It opens above the buttons that start the work, which may be further down the page.
+    val progressCard = remember { BringIntoViewRequester() }
+    LaunchedEffect(busy) {
+        if (!busy && status.isBlank()) return@LaunchedEffect
+        delay(400) // until the card has opened
+        progressCard.bringIntoView()
+    }
     Column {
-        AnimatedVisibility(busy || status.isNotBlank()) {
+        AnimatedVisibility(busy || status.isNotBlank(), Modifier.bringIntoViewRequester(progressCard)) {
             MenuCard(Modifier.padding(bottom = 10.dp).fillMaxWidth()) {
                 if (status.isNotBlank()) {
                     Text(status, color = colors.textPrimary, style = MaterialTheme.typography.bodyMedium)
