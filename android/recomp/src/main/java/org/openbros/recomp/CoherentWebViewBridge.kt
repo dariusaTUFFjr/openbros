@@ -1594,6 +1594,14 @@ class CoherentWebViewBridge(
                 var inInfo = false, onLink = false; // the finger is on an info box, on a link in it
                 var finger = 0, lastX = 0, lastY = 0; // another finger must not take over from the first
                 var DRAGGABLE = '[draggable], .ui-control.item, .paperdoll-item, .aciSb_bar_v, .aciSb_bar_h';
+                // Also everything else that the page's drag code moves, such as the men in the roster.
+                function draggable(el) {
+                    var jq = window.jQuery, drag = jq && jq.event.special.drag, key = drag && drag.datakey;
+                    for (; el && el.nodeType === 1; el = el.parentElement) {
+                        if (el.matches(DRAGGABLE) || (key && jq.data(el, key))) return el;
+                    }
+                    return null;
+                }
 
                 function light(el) {
                     if (lit) lit.classList.remove('obs-pressed');
@@ -1602,7 +1610,7 @@ class CoherentWebViewBridge(
                 }
                 // Like Android's own buttons: a finger may slide on a button, and a little off it.
                 function stillOn(x, y) {
-                    var el = pressTarget && !scroller && !pressTarget.closest(DRAGGABLE) && buttonOf(pressTarget);
+                    var el = pressTarget && !scroller && !draggable(pressTarget) && buttonOf(pressTarget);
                     return !!el && el.isConnected && distance(el, x, y) <= 10 * window.__obsDp;
                 }
 
@@ -1723,9 +1731,10 @@ class CoherentWebViewBridge(
                     };
                     // Found now, because the page may draw the list anew under the finger. It is one of the game's lists or
                     // one that the browser scrolls.
-                    touchedItem = target && target.closest(DRAGGABLE);
+                    touchedItem = draggable(target);
                     touchedList = target && !target.closest('.aciSb_bar_v, .aciSb_bar_h') &&
                         (target.closest('.aciScrollBar') || window.__obsScroller(target));
+                    if (touchedItem && touchedList && touchedItem.contains(touchedList)) touchedItem = null; // a window that can be moved
                     if (touchedList && !touchedItem) {
                         pressTimer = setTimeout(pressNow, 100);
                     } else pressNow();
