@@ -1349,6 +1349,9 @@ private fun ModsPage(
     PageList {
         item(key = "profiles") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Not an item of its own: one that comes in later would be above what is shown. Mods that are on come first.
+                val newer = mods.sortedByDescending { it.enabled }.mapNotNull { mod -> updates.firstOrNull { it.fileName == mod.fileName }?.let { mod to it } }
+                if (newer.isNotEmpty()) ModUpdatesCard(newer, onUpdate)
                 ButtonRow {
                     BBModManager.DEFAULT_PROFILES.forEach { profile ->
                         SmallButton(
@@ -1390,9 +1393,6 @@ private fun ModsPage(
                     detail = (if (custom) "${mod.fileName} • " else "") + Formatter.formatShortFileSize(context, mod.sizeBytes),
                     enabled = !vanilla
                 )
-                updates.firstOrNull { it.fileName == mod.fileName }?.let { new ->
-                    SmallButton("Update: ${new.has} to ${new.newest}", { onUpdate(new, mod.displayName) })
-                }
             }
         }
         item(key = "dlcs") {
@@ -1409,6 +1409,31 @@ private fun ModsPage(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModUpdatesCard(updates: List<Pair<BBModEntry, ModUpdate>>, onUpdate: (ModUpdate, String) -> Unit) {
+    val colors = LocalObsColors.current
+    MenuCard(Modifier.fillMaxWidth()) {
+        Text("${counted(updates.size, "mod update")} available", color = colors.accent, style = MaterialTheme.typography.titleMedium)
+        updates.forEach { (mod, new) ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(mod.displayName + if (mod.enabled) "" else " (off)", color = colors.textPrimary)
+                    Text(
+                        "${new.has} to ${new.newest}  \u2022  ${new.page.site}",
+                        color = colors.textSecondary,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                SmallButton("View", { onUpdate(new, mod.displayName) })
             }
         }
     }

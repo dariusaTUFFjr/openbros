@@ -50,6 +50,21 @@ class ModUpdatesTest {
     }
 
     @Test
+    fun `of several mods in a zip the one that it is named after counts`() {
+        fun zipOf(name: String): InstalledMod {
+            val zip = File(folder.root, "data/$name").apply { parentFile!!.mkdirs() }
+            ZipOutputStream(zip.outputStream()).use { z ->
+                z.putNextEntry(ZipEntry("scripts/!mods_preload/a.nut"))
+                z.write("""::Hooks.register("mod_old", "21.1", "Old"); ::Hooks.register("mod_a", "1.0.0", "A");""".toByteArray())
+            }
+            return ModUpdates.installed(folder.root, listOf(BBModEntry(name, name, zip.length(), true, false))).single()
+        }
+        assertEquals("mod_a" to "1.0.0", zipOf("mod_a_core-2.0.zip").let { it.id to it.version })
+        assertEquals("3.1", zipOf("mod_b-3.1.zip").version)
+        assertEquals("21.1", zipOf("mod_b.zip").version)
+    }
+
+    @Test
     fun `a version is found in a tag`() {
         assertEquals("1.2", ModUpdates.versionIn("v1.2"))
         assertEquals("1.2.3-beta", ModUpdates.versionIn("release-1.2.3-beta"))

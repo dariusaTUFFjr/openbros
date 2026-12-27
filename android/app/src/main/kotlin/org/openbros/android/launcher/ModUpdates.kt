@@ -60,12 +60,15 @@ object ModUpdates {
     fun installed(installDir: File, mods: List<BBModEntry>): List<InstalledMod> = mods.map { mod ->
         val zip = File(installDir, "data/${mod.fileName}")
         val rules = ModRulesReader.read(zip)
-        val main = rules.ids.entries.firstOrNull()
+        // A zip can register several mods, such as a stand-in for an older one: its own is the one that it is named after.
+        val named = rules.ids.entries.filter { nameOf(mod.fileName).startsWith(nameOf(it.key)) }.maxByOrNull { it.key.length }
+        val inFileName = IN_FILE_NAME.find(mod.fileName)?.groupValues?.get(1)
+        val main = named ?: rules.ids.entries.firstOrNull()?.takeIf { rules.ids.size == 1 || inFileName == null }
         val pages = rules.pages.mapNotNull(ModPage::of)
         InstalledMod(
             zip,
             main?.key ?: nameOf(mod.fileName),
-            main?.value?.let(::versionIn) ?: IN_FILE_NAME.find(mod.fileName)?.groupValues?.get(1),
+            main?.value?.let(::versionIn) ?: inFileName,
             if (pages.any { !it.onNexus }) pages else pages + listOfNotNull(pageInReadme(zip))
         )
     }
