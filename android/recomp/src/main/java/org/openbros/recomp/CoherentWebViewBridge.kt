@@ -1321,6 +1321,11 @@ class CoherentWebViewBridge(
                                 row.children().createTextButton('OpenBros Options', function() {
                                     window.OpenBrosNative.openOptions();
                                 }, '', 4);
+                                if (name === 'createTacticalMapMenuButtons') {
+                                    var sizeRow = window.jQuery('<div class="row"><div class="l-center"></div></div>');
+                                    row.after(sizeRow);
+                                    sizeRow.children().createTextButton('Combat buttons', showCombatButtons, '', 4);
+                                }
                                 if (name !== 'createWorldMapMenuButtons' || !window.OpenBreditor) return result;
                                 var second = window.jQuery('<div class="row"><div class="l-center"></div></div>');
                                 row.after(second);
@@ -1822,6 +1827,135 @@ class CoherentWebViewBridge(
                     setTimeout(function() { send('touchend'); freeDrag(); }, 50); // the page looks for drop targets every 20 ms
                 }
                 document.addEventListener('touchcancel', touchCancelled);
+
+                // The game and the port own visibility, selection, event handling and tooltips.
+                // Keep the controls in their original containers and only change presentation.
+                function combatButtons() {
+                    var root = document.documentElement, pref = 'openbros.combat.buttons.v1', pct = 150;
+                    try {
+                        var saved = Number(localStorage.getItem(pref));
+                        if (saved >= 100 && saved <= 200 && saved % 5 === 0) pct = saved;
+                    } catch (e) {}
+                    var css = document.createElement('style'), pending = false, panel = null;
+                    css.id = 'ob-combat-layout';
+                    document.head.appendChild(css);
+                    var bar = '.tactical-screen .turnsequencebar-module ', skills = bar + '.skills-container';
+                    var top = '.tactical-screen .topbar-container>', watched = null;
+
+                    function plan() {
+                        if (!pending) { pending = true; requestAnimationFrame(layout); }
+                    }
+
+                    function layout() {
+                        pending = false;
+                        watched = document.querySelector(skills);
+                        var count = watched ? watched.querySelectorAll(':scope > .l-skill').length : 0;
+                        if (pct === 100 && count <= 30) {
+                            if (css.textContent) css.textContent = '';
+                            return;
+                        }
+                        var base = getComputedStyle(root), rem = parseFloat(base.fontSize) || 10;
+                        var W = innerWidth / rem, H = innerHeight / rem, D = +base.getPropertyValue('--obs-large') || 0;
+                        var parentScale = 1 + .1 * D, delta = (pct - 100) / 100;
+                        var skillBase = 1.15 + .25 * D, scale = skillBase * (1 + delta);
+                        // Reserve the right end of the turn bar for Wait and End Turn.
+                        // All distances are in rem, before the turn bar's own transform.
+                        var budget = Math.max(1, (W / 2 - 1.3) / parentScale - 37.2);
+                        var turns = Math.min((1 + .3 * D) * (1 + 1.2 * delta), budget / 13.65);
+                        var topBase = 1 + .25 * D, upper = Math.min(topBase * (1 + .8 * delta), Math.max(topBase, (W / 2 - 20) / 35));
+                        var speed = (1 + .12 * D) * (1 + .6 * delta);
+                        // Limit the icon grid to the space before the turn buttons and below the speed controls.
+                        var room = 45.6, maxH = Math.max(12, (H - 20 - 2.6 + 2 * D) / parentScale - 8.3);
+                        // Prefer the widest row among layouts that allow the same icon size.
+                        var cols = 1, best = 0, h = 4.78, w = 4.25;
+                        for (var c = 1; c <= Math.max(6, Math.min(10, count)); ++c) {
+                            var k = Math.min(scale, room / (w * c), maxH / (h * Math.max(1, Math.ceil(count / c))));
+                            if (k >= best) { cols = c; best = k; }
+                        }
+
+                        var rule = skills + '{transform:scale(' + best + ') translateX(-10.9rem)!important;transform-origin:0 100%!important}';
+                        for (var i = 0; i < cols; ++i) {
+                            rule += skills + '>.l-skill:nth-child(' + cols + 'n+' + (i + 1) + '){left:' + (11 + w * i).toFixed(2) + 'rem!important;bottom:0!important}';
+                        }
+                        for (var j = 1; j * cols < count; ++j) {
+                            rule += skills + '>.l-skill:nth-child(n+' + (j * cols + 1) + '){bottom:' + (j * h).toFixed(2) + 'rem!important}';
+                        }
+                        var controls = bar + '.top-container .buttons-container';
+                        rule += controls + '{transform:scale(' + turns + ')!important;transform-origin:0 100%!important;width:13.65rem!important;right:auto!important;left:46.2rem!important}' +
+                            controls + '>.l-button-container{margin-left:.34rem!important}' +
+                            controls + ' .l-button-container.is-wait-all{left:0!important;top:auto!important;bottom:4.9rem!important}' +
+                            top + '.right-module-container{transform:scale(' + upper + ')!important;transform-origin:100% 0!important}' +
+                            '.tactical-speed-controls-container{transform:translateY(' + (D * .8) + 'rem) scale(' + speed + ')!important;transform-origin:50% 0!important}' +
+                            skills + ' .skill:before{content:"";position:absolute;left:-.19rem;right:-.19rem;top:-.42rem;bottom:-.42rem;pointer-events:auto}';
+                        if (css.textContent !== rule) css.textContent = rule;
+                    }
+
+                    function show() {
+                        if (panel && panel.isConnected) return;
+                        panel = document.createElement('div');
+                        panel.id = 'ob-combat-size';
+                        panel.setAttribute('role', 'dialog');
+                        panel.setAttribute('aria-label', 'Combat button size');
+                        panel.innerHTML = '<style>' +
+                            '#ob-combat-size{display:flex;align-items:center;justify-content:center;position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.56);pointer-events:auto}' +
+                            '#ob-combat-size *{box-sizing:border-box;float:none;position:static;line-height:1.2;letter-spacing:normal;text-shadow:none;font:500 3rem/1.2 sans-serif;text-transform:none;color:#f7ead1;margin:0;padding:0;user-select:none}' +
+                            '#ob-combat-size section{width:82rem;max-width:94vw;padding:4rem;background:#281e17;border:.3rem solid #b48b50;box-shadow:0 1rem 5rem #000;border-radius:1.6rem}' +
+                            '#ob-combat-size header,#ob-combat-size footer,#ob-combat-size article{display:flex;align-items:center;justify-content:space-between;gap:2rem}' +
+                            '#ob-combat-size header,#ob-combat-size output{color:#ffdc91;font-size:3.8rem;font-weight:bold}' +
+                            '#ob-combat-size article{margin:3.5rem 0 2rem}' +
+                            '#ob-combat-size button{height:9rem;min-width:9rem;border:.21rem solid #96784b;background:#493624;border-radius:1rem;cursor:pointer;text-align:center;pointer-events:auto}' +
+                            '#ob-combat-size article button{font-size:5rem}' +
+                            '#ob-combat-size footer button{flex:1;font-weight:600}' +
+                            '#ob-combat-size footer button:last-child{background:#e4b359;color:#20160c;border-color:#ffe0a5}' +
+                            '#ob-combat-size input{min-width:0;width:100%;height:9rem!important;appearance:none;-webkit-appearance:none;background:transparent;cursor:pointer;pointer-events:auto}' +
+                            '#ob-combat-size input::-webkit-slider-runnable-track{height:1.4rem;border-radius:1rem;background:#987744}' +
+                            '#ob-combat-size input::-webkit-slider-thumb{-webkit-appearance:none;margin-top:-2.5rem;width:6.4rem;height:6.4rem;border-radius:50%;background:#ffdf96;border:.4rem solid #684a27}' +
+                            '#ob-combat-size p{font-size:2.45rem;text-align:left;color:#dacbb3;margin:0 0 3.5rem}' +
+                            '</style><section><header>Combat button size<output></output></header>' +
+                            '<article><button aria-label="Smaller">&#8722;</button><input aria-label="Combat button size" type="range" min="100" max="200" step="5"><button aria-label="Larger">+</button></article>' +
+                            '<p>Long skill lists shrink to fit. Turn controls scale separately.</p>' +
+                            '<footer><button>Original</button><button>150%</button><button>Done</button></footer></section>';
+                        var range = panel.querySelector('input'), out = panel.querySelector('output'), keys = panel.querySelectorAll('button');
+                        function set(v) {
+                            pct = Math.max(100, Math.min(200, Math.round(v / 5) * 5)); range.value = pct;
+                            out.textContent = pct + '%'; plan();
+                            try { localStorage.setItem(pref, String(pct)); } catch (e) {}
+                        }
+                        function close() {
+                            if (panel) { panel.remove(); panel = null; }
+                            window.removeEventListener('keydown', esc, true);
+                        }
+                        function esc(e) {
+                            if (e.key === 'Escape' || e.keyCode === 27) { e.stopImmediatePropagation(); e.preventDefault(); close(); }
+                        }
+                        range.oninput = function() { set(+range.value); };
+                        keys[0].onclick = function() { set(pct - 5); };
+                        keys[1].onclick = function() { set(pct + 5); };
+                        keys[2].onclick = function() { set(100); };
+                        keys[3].onclick = function() { set(150); };
+                        keys[4].onclick = close;
+                        panel.onclick = function(e) { e.stopPropagation(); if (e.target === panel) close(); };
+                        window.addEventListener('keydown', esc, true);
+                        range.value = pct; out.textContent = pct + '%'; document.body.appendChild(panel);
+                    }
+
+                    document.addEventListener('DOMContentLoaded', function() {
+                        new MutationObserver(function(batch) {
+                            if (pending) return;
+                            if (!watched || !watched.isConnected) {
+                                if (watched || document.querySelector(skills)) plan();
+                                return;
+                            }
+                            for (var i = 0; i < batch.length; i++)
+                                if (batch[i].target === watched) { plan(); break; }
+                        }).observe(document.body, { subtree: true, childList: true });
+                        new MutationObserver(plan).observe(root, { attributes: true, attributeFilter: ['style'] });
+                        window.addEventListener('resize', plan);
+                        plan();
+                    });
+                    return show;
+                }
+                var showCombatButtons = combatButtons();
             })();
         """
     }
