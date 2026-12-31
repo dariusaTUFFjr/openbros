@@ -57,7 +57,7 @@ ships none of them. It works with touch, a gamepad or a keyboard, always in land
 | **Saved Games** | Your saves, sorted by mod profile. Import, export, delete and restore them, one by one or all in one zip. |
 | **OpenBreditor** | Edit the brothers of any save. |
 | **Mods** | Pick a mod profile, switch mods on or off, and see which expansions were found. |
-| **Options** | Game menu size, frame rate, screen shape, vibration, save backups, update notices, and a safe mode. |
+| **Options** | Game menu size, battle button size, frame rate, screen shape, vibration, save backups, update notices, and a safe mode. |
 | **Game Files** | Import your GOG folder, prepare the game on the device or import a prepared zip. |
 | **Storage** | See and clear caches and old save backups. |
 
@@ -93,7 +93,7 @@ stays offline.
 
 **Playing.** Tap to click, drag to move the map, pinch to zoom, hold for an info box and tap with two
 fingers for a right click. With Reforged, holding an item longer also shows the one that is worn, for comparison. Back opens the game's own menu, and the keyboard appears when you tap a text
-field. **OpenBros Options** in the game's menu opens a panel for menu size, frame rate, volume and vibration.
+field. **OpenBros Options** in the game's menu opens a panel for menu and button size, frame rate, volume and vibration.
 Holding View (Select) on a gamepad or pressing F11 opens it too.
 
 **Keyboard.** A real keyboard works as on a PC, also for the keys that mods add. Without one, **Show Keyboard** in
@@ -101,7 +101,8 @@ Holding View (Select) on a gamepad or pressing F11 opens it too.
 combination, or tap something in the game while one of them is lit. It goes away when you connect a real one.
 
 **Menu size.** The game's menus are sized for your screen. Switch **Scaled menus** off in the options to have them as
-small as on a PC.
+small as on a PC. **Battle buttons** makes the skills and the other buttons of a battle up to twice as large, as far as
+there is room.
 
 ## Trying it out
 

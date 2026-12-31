@@ -128,6 +128,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         quickOptionsState = (QuickOptionsStore.load(filesDir) ?: QuickOptionsState()).copy(
             uiScale = intent.getIntExtra("ui_scale_percent", 100).coerceIn(60, 100) / 100f,
             scaledUi = intent.getBooleanExtra("scaled_ui", true),
+            battleButtons = intent.getIntExtra("battle_button_percent", 100).coerceIn(100, 200) / 100f,
             fpsCap = requestedFpsCap,
             hapticsEnabled = intent.getBooleanExtra("combat_haptics", true),
             fitWindows = intent.getBooleanExtra("fit_windows", true),
@@ -364,7 +365,7 @@ class RecompGameActivity : ComponentActivity(), SurfaceHolder.Callback, OpenBros
         requestedFpsCap = next.fpsCap
         ScreenRates.apply(this, next.fpsCap)
         applySurfaceFrameRate(gameSurfaceView.holder.surface, next.fpsCap)
-        coherentBridge.setPageSettings(next.scaledUi, next.uiScale, next.hoverHoldMs)
+        coherentBridge.setPageSettings(next.scaledUi, next.uiScale, next.battleButtons, next.hoverHoldMs)
         coherentBridge.touchFeedback = next.hapticsEnabled
         if (OpenBrosNative.loaded) {
             OpenBrosNative.nativeUpdateRuntimeSettings(

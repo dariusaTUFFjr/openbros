@@ -299,6 +299,7 @@ class OpenBrosLauncherActivity : ComponentActivity() {
                         putExtra("art_seed", artSeed)
                         putExtra("ui_scale_percent", cfg.uiScalePercent)
                         putExtra("scaled_ui", cfg.scaledUi)
+                        putExtra("battle_button_percent", cfg.battleButtonPercent)
                         putExtra("aspect_mode", cfg.aspectMode)
                         putExtra("fps_cap", cfg.fpsCap)
                         putExtra("combat_haptics", cfg.combatHaptics)
@@ -590,6 +591,7 @@ private fun OpenBrosLauncherScreen(
             (QuickOptionsStore.load(context.filesDir) ?: QuickOptionsState()).copy(
                 uiScale = next.uiScalePercent / 100f,
                 scaledUi = next.scaledUi,
+                battleButtons = next.battleButtonPercent / 100f,
                 fpsCap = next.fpsCap,
                 hapticsEnabled = next.combatHaptics,
                 fitWindows = next.fitWindows,
@@ -1553,6 +1555,11 @@ private fun OptionsPage(
                     MenuSlider(
                         "Game menu size", "${scale.roundToInt()}%", scale, 60f..100f, { scale = it },
                         onDone = { onConfigChange(config.copy(uiScalePercent = scale.roundToInt())) }
+                    )
+                    var battle by remember(config.battleButtonPercent) { mutableFloatStateOf(config.battleButtonPercent.toFloat()) }
+                    MenuSlider(
+                        "Battle buttons", "${battle.roundToInt()}%", battle, 100f..200f, { battle = (it / 5f).roundToInt() * 5f },
+                        onDone = { onConfigChange(config.copy(battleButtonPercent = battle.roundToInt())) }
                     )
                 }
                 Text("Frame rate", color = colors.textPrimary)

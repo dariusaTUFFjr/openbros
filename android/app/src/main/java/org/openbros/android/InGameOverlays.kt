@@ -65,6 +65,7 @@ import kotlin.math.roundToInt
 data class QuickOptionsState(
     val uiScale: Float = 1.0f,                  // 0.6f .. 1f of the largest size that fits
     val scaledUi: Boolean = true,               // off: the game's menus as small as on a PC
+    val battleButtons: Float = 1.0f,            // 1f .. 2f: larger buttons in battles
     val fpsCap: Int = 60,                       // `ScreenRates.choices`, 0 for no limit
     val hoverHoldMs: Int = 400,                 // 250 .. 700 ms long-press hover tooltip delay
     val masterVolume: Float = 1.0f,
@@ -158,6 +159,10 @@ private fun QuickOptions(state: QuickOptionsState, onUpdate: (QuickOptionsState)
             MenuSlider(
                 "Game menu size", "${(state.uiScale * 100).roundToInt()}%", state.uiScale, 0.6f..1f,
                 { onUpdate(state.copy(uiScale = (it * 20f).roundToInt() / 20f)) },
+            )
+            MenuSlider(
+                "Battle buttons", "${(state.battleButtons * 100).roundToInt()}%", state.battleButtons, 1f..2f,
+                { onUpdate(state.copy(battleButtons = (it * 20f).roundToInt() / 20f)) },
             )
         }
         Text("Frames per second", color = colors.textPrimary)
