@@ -15,17 +15,40 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
 namespace obs::audio {
+
+// A long piece of 16-bit sound that is heard while a thread still fills it. Its memory never moves, and what is
+// not filled yet takes none.
+struct GrowingPcm {
+    explicit GrowingPcm(std::size_t samples) : data(new (std::nothrow) std::int16_t[samples]), capacity(data ? samples : 0U) {}
+
+    // False: there is no more room.
+    bool append(const void* from, std::size_t samples) noexcept {
+        const std::size_t old = filled.load(std::memory_order_relaxed);
+        const std::size_t n = std::min(samples, capacity - old);
+        if (n != 0U) std::memcpy(data.get() + old, from, n * sizeof(std::int16_t));
+        filled.store(old + n, std::memory_order_release);
+        return n == samples;
+    }
+
+    std::unique_ptr<std::int16_t[]> data;
+    std::size_t capacity;
+    std::atomic<std::size_t> filled{0U};
+    std::atomic<bool> done{false};  // set after the last `append`
+};
 
 struct DecodedPcm {
     std::uint32_t sample_rate = 48000U;
     std::uint16_t channels = 2U;
     std::vector<float> samples;  // Interleaved float32 in [-1.0, 1.0]
     std::vector<std::int16_t> samples16;  // Used instead of `samples` for 16-bit sources: half the memory
-    // Set while a background thread still fills this buffer: voices wait silently until it is true.
+    std::shared_ptr<GrowingPcm> growing;  // used instead of both for music
+    // Set while a background thread still fills this buffer: voices wait silently until it is true. With `growing`,
+    // the start is there by then.
     std::shared_ptr<std::atomic<bool>> ready;
     // Set when nobody will hear it any more: whoever fills it may stop.
     std::shared_ptr<const std::atomic<bool>> cancelled;
@@ -33,10 +56,18 @@ struct DecodedPcm {
     [[nodiscard]] bool is_cancelled() const noexcept { return cancelled && cancelled->load(std::memory_order_relaxed); }
 
     [[nodiscard]] bool is_ready() const noexcept { return !ready || ready->load(std::memory_order_acquire); }
+    // Whether nothing more will come. Ask before `frame_count`.
+    [[nodiscard]] bool is_complete() const noexcept { return !growing || growing->done.load(std::memory_order_acquire); }
+    [[nodiscard]] std::size_t byte_count() const noexcept {
+        return growing ? growing->filled.load(std::memory_order_relaxed) * sizeof(std::int16_t)
+                       : samples.size() * sizeof(float) + samples16.size() * sizeof(std::int16_t);
+    }
     [[nodiscard]] std::size_t frame_count() const noexcept {
+        if (growing) return channels != 0U ? growing->filled.load(std::memory_order_acquire) / channels : 0U;
         return channels != 0U ? ((samples16.empty() ? samples.size() : samples16.size()) / channels) : 0U;
     }
     [[nodiscard]] float at(std::size_t i) const noexcept {
+        if (growing) return static_cast<float>(growing->data[i]) / 32768.0f;
         return samples16.empty() ? samples[i] : static_cast<float>(samples16[i]) / 32768.0f;
     }
 };
@@ -323,15 +354,21 @@ public:
             if (!v.active || v.paused || !v.pcm) continue;
             const auto& pcm = *v.pcm;
             if (!pcm.is_ready()) continue;
+            const bool complete = pcm.is_complete();
             const std::size_t total_frames = pcm.frame_count();
-            if (total_frames == 0U) { v.active = false; continue; }
+            if (total_frames == 0U) {
+                if (complete) v.active = false;
+                continue;
+            }
 
             const double step = (static_cast<double>(pcm.sample_rate) / static_cast<double>(output_rate_)) *
                                 static_cast<double>(v.pitch);
             if (silent) {
                 v.frame_pos += step * static_cast<double>(num_frames);
                 if (v.frame_pos < static_cast<double>(total_frames)) continue;
-                if (v.loop) {
+                if (!complete) {
+                    v.frame_pos = static_cast<double>(total_frames - 1U);
+                } else if (v.loop) {
                     v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(total_frames));
                 } else {
                     v.active = false;
@@ -344,6 +381,7 @@ public:
             const float gain_r = v.volume * master * std::min(1.0f, 1.0f + v.pan);
 
             for (std::size_t i = 0; i < num_frames; ++i) {
+                if (!complete && v.frame_pos + 1.0 >= static_cast<double>(total_frames)) break;  // go on when more is there
                 if (v.frame_pos >= static_cast<double>(total_frames)) {
                     if (v.loop) {
                         v.frame_pos = std::fmod(v.frame_pos, static_cast<double>(total_frames));

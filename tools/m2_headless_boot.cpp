@@ -186,6 +186,9 @@ int main(int argc, char** argv) {
     irrklang.read_start = [&sounds](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
         return sounds.read_start(path, want, out);
     };
+    irrklang.read_end = [&sounds](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
+        return sounds.read_end(path, want, out);
+    };
     obs::recomp::shim::CoherentUigtShim coherent(rt, heap);
     coherent.auto_fire_registration_finished = calls_path.empty();  // a replay registers its screens first
     coherent.on_load_url = [](const std::string& url) {

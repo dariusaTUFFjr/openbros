@@ -116,20 +116,12 @@ public:
 
     // At most the first `want` bytes, and the size of all. 0: there is no such file, or only `read_asset` can tell.
     std::size_t read_start(std::string_view virtual_path, std::size_t want, std::vector<std::uint8_t>& out) const {
-        out.clear();
-        const std::string key = normalize_virtual_path(virtual_path);
-        IndexedEntry loc{};
-        std::filesystem::path root, archive;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            const auto it = index_.find(key);
-            if (it == index_.end()) return 0U;
-            loc = it->second;
-            archive = archives_[loc.archive_idx];
-            root = data_dir_;
-        }
-        if (!root.empty() && !find_loose(root, key).empty()) return 0U;
-        return extract_entry(archive, loc, out, want) ? loc.uncomp_size : 0U;
+        return read_part(virtual_path, want, false, out);
+    }
+
+    // The same for the last `want` bytes. 0 also for a compressed file: its end cannot be read alone.
+    std::size_t read_end(std::string_view virtual_path, std::size_t want, std::vector<std::uint8_t>& out) const {
+        return read_part(virtual_path, want, true, out);
     }
 
     // Reads `virtual_path` into `out`. Checks loose files under `<install_dir>/data/` first,
@@ -179,6 +171,24 @@ public:
 
 private:
     static constexpr std::uint32_t kMaxAssetBytes = 256U * 1024U * 1024U;
+
+    std::size_t read_part(std::string_view virtual_path, std::size_t want, bool from_end, std::vector<std::uint8_t>& out) const {
+        out.clear();
+        const std::string key = normalize_virtual_path(virtual_path);
+        IndexedEntry loc{};
+        std::filesystem::path root, archive;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            const auto it = index_.find(key);
+            if (it == index_.end()) return 0U;
+            loc = it->second;
+            archive = archives_[loc.archive_idx];
+            root = data_dir_;
+        }
+        if (!root.empty() && !find_loose(root, key).empty()) return 0U;
+        if (from_end && loc.method != 0U) return 0U;
+        return extract_entry(archive, loc, out, want, from_end) ? loc.uncomp_size : 0U;
+    }
 
     [[nodiscard]] static bool leaves_folder(const std::string& key) {
         return key == ".." || key.starts_with("../") || key.ends_with("/..") || key.find("/../") != std::string::npos;
@@ -288,7 +298,8 @@ private:
     static bool extract_entry(const std::filesystem::path& archive_path,
                               const IndexedEntry& loc,
                               std::vector<std::uint8_t>& out,
-                              std::size_t want = kMaxAssetBytes) {
+                              std::size_t want = kMaxAssetBytes,
+                              bool from_end = false) {
         std::ifstream in(archive_path, std::ios::binary);
         if (!in.is_open()) return false;
         std::uint8_t lhdr[30]{};
@@ -319,6 +330,11 @@ private:
         }
 
         if (loc.method == 0U) {
+            if (part && from_end) {
+                comp.resize(std::min(comp.size(), want));
+                in.seekg(static_cast<std::streamoff>(data_off + loc.comp_size - comp.size()), std::ios::beg);
+                if (!in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()))) return false;
+            }
             out = std::move(comp);
             if (part) out.resize(std::min(out.size(), want));
             return true;

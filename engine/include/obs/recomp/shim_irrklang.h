@@ -57,10 +57,15 @@ public:
 
     // Host hooks:
     AudioLoaderFn load_audio_file;     // Reads virtual sound/music bytes from PhysFS/VFS.
-    // The first bytes of a sound and its whole size. With it, sounds are read on a thread of their own: the game
-    // looks at hundreds of them while it starts.
-    std::function<std::size_t(const std::string& path, std::size_t want, std::vector<std::uint8_t>& start)> read_start;
-    OggDecoderFn decode_ogg_vorbis;    // Optional OGG Vorbis decoder for `music/*.ogg`.
+    // The first or last bytes of a sound and its whole size, 0 if only the whole file can be read. With these,
+    // sounds are read on threads of their own when they are first heard: the game looks at hundreds of them before
+    // a battle and plays a few.
+    using PartReaderFn = std::function<std::size_t(const std::string& path, std::size_t want, std::vector<std::uint8_t>& part)>;
+    PartReaderFn read_start;
+    PartReaderFn read_end;
+    // Decoder for `music/*.ogg`. It fills `out.growing`, and sets `out.ready` once the start can be heard.
+    OggDecoderFn decode_ogg_vorbis;
+    std::size_t max_idle_sound_bytes = 48U << 20U;  // of sounds that are kept although nothing plays them
     std::function<void(const CombatHapticPulse&)> on_haptic_pulse;
 
     [[nodiscard]] CombatHapticsClassifier& haptics() noexcept { return haptics_; }
@@ -123,6 +128,7 @@ private:
         std::uint32_t sample_rate = 0U;
         std::uint32_t frames = 0U;
         std::uint32_t stream_mode = 0U;
+        bool music = false;  // Ogg Vorbis
         float default_volume = 1.0f;
         float min_distance = 1.0f;
         float max_distance = 1.0e9f;
@@ -196,7 +202,7 @@ private:
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         const CombatHapticPulse pulse = haptics_.evaluate(name, snd.volume * mixer_.master_volume(), now_ms);
         if (pulse.kind != CombatHapticKind::none) pulses_.push_back(pulse);  // `notify_finished` passes it on
-        const Pcm pcm = load_or_cache_pcm(name);
+        const Pcm pcm = it->second.music ? load_music(name, it->second) : load_or_cache_pcm(name);
         snd.voice = pcm ? mixer_.play(pcm, 0.0f, 0.0f, snd.loop, false, snd.speed) : 0U;
         apply_mix(snd);
     }
@@ -229,20 +235,24 @@ private:
                 src.channels = pcm->channels;
                 src.sample_rate = pcm->sample_rate;
                 src.frames = static_cast<std::uint32_t>(frames);
-                load_later(name, std::move(pcm));
+                return true;
+            }
+            std::vector<std::uint8_t> end;
+            if (size != 0U && read_end && read_ogg_format(raw, raw, src) && read_end(name, kOggPage, end) != 0U &&
+                read_ogg_format(raw, end, src)) {
                 return true;
             }
             raw.clear();
         }
         if (!load_audio_file || !load_audio_file(name, raw)) return false;
-        if (read_ogg_format(raw, src)) return true;
+        if (read_ogg_format(raw, raw, src)) return true;
         auto pcm = std::make_shared<obs::audio::DecodedPcm>();
         if (!obs::audio::decode_wav_pcm(raw.data(), raw.size(), *pcm)) return false;
         src.channels = pcm->channels;
         src.sample_rate = pcm->sample_rate;
         src.frames = static_cast<std::uint32_t>(pcm->frame_count());
         std::lock_guard<std::mutex> lock(cache_mu_);
-        pcm_cache_[name] = std::move(pcm);
+        keep(name, std::move(pcm));
         return true;
     }
 
@@ -251,39 +261,64 @@ private:
         std::shared_ptr<obs::audio::DecodedPcm> pcm;
     };
 
-    void load_later(const std::string& name, std::shared_ptr<obs::audio::DecodedPcm> pcm) {
-        pcm->ready = std::make_shared<std::atomic<bool>>(false);
-        std::lock_guard<std::mutex> lock(cache_mu_);
-        pcm_cache_[name] = pcm;
-        to_load_.push_back({name, std::move(pcm)});
-        if (!load_thread_.joinable()) load_thread_ = std::thread([this] { load_sounds(); });
-        load_cv_.notify_one();
+    struct Kept {
+        Pcm pcm;
+        std::uint64_t used = 0U;  // the larger, the later
+    };
+
+    // `cache_mu_` is held.
+    void keep(const std::string& name, Pcm pcm) { pcm_cache_[name] = {std::move(pcm), ++uses_}; }
+
+    // Forgets the sounds that were not heard for the longest time. `cache_mu_` is held.
+    void forget_idle_sounds() {
+        std::size_t idle = 0U;
+        std::vector<std::pair<std::uint64_t, std::string>> by_age;
+        for (const auto& [name, kept] : pcm_cache_) {
+            if (kept.pcm.use_count() != 1 || !kept.pcm->is_ready()) continue;
+            idle += kept.pcm->byte_count();
+            by_age.emplace_back(kept.used, name);
+        }
+        if (idle <= max_idle_sound_bytes) return;
+        std::sort(by_age.begin(), by_age.end());
+        for (const auto& [_, name] : by_age) {
+            const auto it = pcm_cache_.find(name);
+            idle -= it->second.pcm->byte_count();
+            pcm_cache_.erase(it);
+            if (idle <= max_idle_sound_bytes) return;
+        }
     }
 
     void load_sounds() {
-        (void)obs::platform::android_perf::lower_current_thread_priority();
         std::unique_lock<std::mutex> lock(cache_mu_);
         while (true) {
             load_cv_.wait(lock, [this] { return !to_load_.empty() || cancelled_->load(); });
             if (cancelled_->load()) return;
-            const Load next = std::move(to_load_.front());
+            Load next = std::move(to_load_.front());
             to_load_.pop_front();
             lock.unlock();
             std::vector<std::uint8_t> raw;
             obs::audio::DecodedPcm sound;
             if (load_audio_file(next.name, raw) && obs::audio::decode_wav_pcm(raw.data(), raw.size(), sound)) {
+                next.pcm->sample_rate = sound.sample_rate;
+                next.pcm->channels = sound.channels;
                 next.pcm->samples = std::move(sound.samples);
                 next.pcm->samples16 = std::move(sound.samples16);
             }
             next.pcm->ready->store(true, std::memory_order_release);
+            next.pcm.reset();
             lock.lock();
+            forget_idle_sounds();
         }
     }
 
-    // Channels, rate and length of an Ogg Vorbis file, from its first and last page.
-    static bool read_ogg_format(const std::vector<std::uint8_t>& raw, Source& src) {
-        const std::uint8_t* d = raw.data();
-        const std::size_t n = raw.size();
+    static constexpr std::size_t kOggPage = 65536U;  // none is longer than 65307 bytes
+
+    // Channels, rate and length of an Ogg Vorbis file, from its first and last page: one is at the start of
+    // `start`, the other in `end`.
+    static bool read_ogg_format(const std::vector<std::uint8_t>& start, const std::vector<std::uint8_t>& end, Source& src) {
+        const std::uint8_t* d = start.data();
+        const std::size_t n = start.size();
+        src.music = false;
         if (n < 58U || std::memcmp(d, "OggS", 4U) != 0) return false;
         const std::size_t id = 27U + d[26];  // the identification packet follows the page header
         if (id + 16U > n || std::memcmp(d + id, "\x01vorbis", 7U) != 0) return false;
@@ -293,13 +328,15 @@ private:
         };
         src.channels = d[id + 11U];
         src.sample_rate = rd32(id + 12U);
-        for (std::size_t o = n - 27U; o > 0U; --o) {
+        d = end.data();
+        for (std::size_t o = end.size() < 27U ? 0U : end.size() - 26U; o-- > 0U;) {
             if (std::memcmp(d + o, "OggS", 4U) == 0) {
                 src.frames = rd32(o + 6U);
+                src.music = src.channels != 0U && src.sample_rate != 0U;
                 break;
             }
         }
-        return src.channels != 0U && src.sample_rate != 0U;
+        return src.music;
     }
 
     void remove_source(GuestAddr va) {
@@ -348,53 +385,59 @@ private:
         return obj;
     }
 
-    std::shared_ptr<const obs::audio::DecodedPcm> load_or_cache_pcm(const std::string& path) {
-        {
-            std::lock_guard<std::mutex> lock(cache_mu_);
-            if (auto it = pcm_cache_.find(path); it != pcm_cache_.end()) {
-                if (!it->second->is_ready()) {  // before all others: somebody waits for it
-                    const auto at = std::find_if(to_load_.begin(), to_load_.end(), [&](const Load& l) { return l.name == path; });
-                    if (at != to_load_.end()) std::rotate(to_load_.begin(), at, at + 1);
-                }
-                return it->second;
-            }
-            if (auto it = music_cache_.find(path); it != music_cache_.end()) {
-                if (auto music = it->second.lock()) return music;
-            }
+    // A sound effect. Never waits for the disk if `read_start` is there: the voice begins when the sound is loaded.
+    Pcm load_or_cache_pcm(const std::string& name) {
+        std::lock_guard<std::mutex> lock(cache_mu_);
+        if (const auto it = pcm_cache_.find(name); it != pcm_cache_.end()) {
+            it->second.used = ++uses_;
+            return it->second.pcm;
         }
         if (!load_audio_file) return nullptr;
-        std::vector<std::uint8_t> raw;
-        if (!load_audio_file(path, raw) || raw.empty()) return nullptr;
-
         auto pcm = std::make_shared<obs::audio::DecodedPcm>();
-        bool ok = obs::audio::decode_wav_pcm(raw.data(), raw.size(), *pcm);
-        if (!ok && decode_ogg_vorbis && raw.size() > 4U && std::memcmp(raw.data(), "OggS", 4U) == 0) {
-            // A track takes a second or more to decode and tens of MiB: decode off the game thread,
-            // and keep it only while something plays it.
-            pcm->ready = std::make_shared<std::atomic<bool>>(false);
-            pcm->cancelled = cancelled_;
-            std::lock_guard<std::mutex> lock(cache_mu_);
-            music_cache_[path] = pcm;
-            // Those of earlier tracks are done, and a thread that nobody joined keeps its memory.
-            std::erase_if(decode_threads_, [](auto& t) {
-                if (!t.second->load(std::memory_order_acquire)) return false;
-                t.first.join();
-                return true;
-            });
-            decode_threads_.emplace_back(std::thread([decode = decode_ogg_vorbis, pcm, raw = std::move(raw)]() {
-                // A whole track takes seconds of processor time: the game goes first.
-                (void)obs::platform::android_perf::lower_current_thread_priority();
-                if (!decode(raw.data(), raw.size(), *pcm)) {
-                    pcm->samples.clear();
-                    pcm->samples16.clear();
-                }
-                pcm->ready->store(true, std::memory_order_release);
-            }), pcm->ready);
+        if (!read_start) {
+            std::vector<std::uint8_t> raw;
+            if (!load_audio_file(name, raw) || !obs::audio::decode_wav_pcm(raw.data(), raw.size(), *pcm)) return nullptr;
+            keep(name, pcm);
             return pcm;
         }
-        if (!ok) return nullptr;
+        pcm->ready = std::make_shared<std::atomic<bool>>(false);
+        keep(name, pcm);
+        to_load_.push_back({name, pcm});
+        if (!load_thread_.joinable()) load_thread_ = std::thread([this] { load_sounds(); });
+        load_cv_.notify_one();
+        return pcm;
+    }
+
+    // A track is several MiB to read, takes seconds to decode and tens of MiB then: a thread does it while the
+    // track plays already, and it is kept only while something plays it.
+    Pcm load_music(const std::string& name, const Source& src) {
+        if (!load_audio_file || !decode_ogg_vorbis) return nullptr;
         std::lock_guard<std::mutex> lock(cache_mu_);
-        pcm_cache_[path] = pcm;
+        if (const auto it = music_cache_.find(name); it != music_cache_.end()) {
+            if (auto music = it->second.lock()) return music;
+        }
+        constexpr std::size_t kMost = 80U << 20U;  // 160 MiB: 15 minutes of stereo at 44.1 kHz
+        const std::size_t length = static_cast<std::size_t>(src.frames) * src.channels;
+        auto pcm = std::make_shared<obs::audio::DecodedPcm>();
+        pcm->growing = std::make_shared<obs::audio::GrowingPcm>(length == 0U ? kMost : std::min(length + 16384U, kMost));
+        pcm->ready = std::make_shared<std::atomic<bool>>(false);
+        pcm->cancelled = cancelled_;
+        music_cache_[name] = pcm;
+        // Those of earlier tracks are done, and a thread that nobody joined keeps its memory.
+        std::erase_if(decode_threads_, [](auto& t) {
+            if (!t.second->load(std::memory_order_acquire)) return false;
+            t.first.join();
+            return true;
+        });
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        decode_threads_.emplace_back(std::thread([this, name, pcm, finished]() mutable {
+            std::vector<std::uint8_t> raw;
+            if (load_audio_file(name, raw)) (void)decode_ogg_vorbis(raw.data(), raw.size(), *pcm);
+            pcm->growing->done.store(true, std::memory_order_release);
+            pcm->ready->store(true, std::memory_order_release);
+            pcm.reset();
+            finished->store(true, std::memory_order_release);
+        }), finished);
         return pcm;
     }
 
@@ -658,7 +701,8 @@ private:
     std::condition_variable load_cv_;
     std::thread load_thread_;
     std::vector<CombatHapticPulse> pulses_;  // with `mu_`
-    std::unordered_map<std::string, std::shared_ptr<const obs::audio::DecodedPcm>> pcm_cache_;
+    std::unordered_map<std::string, Kept> pcm_cache_;  // sound effects; with `cache_mu_`
+    std::uint64_t uses_ = 0U;
 };
 
 }  // namespace obs::recomp::shim

@@ -204,6 +204,9 @@ void test_coui_file_names() {
     CHECK(archive.read_start("sounds/long.wav", 100U, out) == wave.size() && text() == wave.substr(0U, 100U));
     CHECK(archive.read_start("sounds/long.wav", 1U << 20U, out) == wave.size() && text() == wave);
 #endif
+    CHECK(archive.read_end("gfx/a..b.png", 2U, out) == 4U && text() == "ts");
+    CHECK(archive.read_end("gfx/a..b.png", 9U, out) == 4U && text() == "dots");
+    CHECK(archive.read_end("sounds/long.wav", 100U, out) == 0U);  // compressed
     CHECK(archive.read_start("sounds/none.wav", 100U, out) == 0U);
     CHECK(archive.read_start("ui/mods/style.css", 100U, out) == 0U);
     std::filesystem::remove_all(root, ec);

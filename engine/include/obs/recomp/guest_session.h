@@ -217,6 +217,9 @@ public:
         irrklang_->read_start = [this](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
             return coui_archive_.read_start(path, want, out);
         };
+        irrklang_->read_end = [this](const std::string& path, std::size_t want, std::vector<std::uint8_t>& out) {
+            return coui_archive_.read_end(path, want, out);
+        };
 #ifdef __ANDROID__
         irrklang_->decode_ogg_vorbis = obs::audio::decode_ogg_android;
 #endif

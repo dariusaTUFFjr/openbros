@@ -12,11 +12,17 @@
 //      1-finger drag -> left-button camera pan, 2-finger tap -> RMB, 2-finger pinch -> wheel),
 //      `Win32Shim` `PeekMessageW` / `GetAsyncKeyState` bridge, and Issue #16 Unicode JSON codec.
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "obs/audio/stereo_mixer.h"
@@ -276,6 +282,86 @@ void test_wav_mixer_haptics_and_irrklang() {
     CHECK(events.empty());  // told once
     call_vtable(rt, cpu, s2, 0x70U, {0U, 0U});
     call_vtable(rt, cpu, s2, 0x08U, {});
+
+    // Sounds are read when they are first heard, not on the thread of the game, and only some are kept.
+    {
+        obs::audio::StereoMixer mix(48000U);
+        std::mutex mu;
+        std::vector<std::string> read;
+        std::atomic<bool> let_music_go{false};
+        std::atomic<bool> read_by_game{false};
+        const auto game = std::this_thread::get_id();
+        const auto ogg = make_ogg_header(44100U, 44100U);
+        obs::recomp::shim::IrrKlangShim lazy(rt, heap, mix);
+        lazy.max_idle_sound_bytes = 4096U * 3U / 2U;  // one and a half of these
+        lazy.load_audio_file = [&](const std::string& name, std::vector<std::uint8_t>& out) {
+            if (std::this_thread::get_id() == game) read_by_game = true;
+            const std::lock_guard<std::mutex> lock(mu);
+            read.push_back(name);
+            out = name.ends_with(".ogg") ? ogg : wav;
+            return true;
+        };
+        lazy.read_start = [&](const std::string& name, std::size_t want, std::vector<std::uint8_t>& out) {
+            const auto& all = name.ends_with(".ogg") ? ogg : wav;
+            out.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(std::min(want, all.size())));
+            return all.size();
+        };
+        lazy.read_end = lazy.read_start;
+        lazy.decode_ogg_vorbis = [&](const std::uint8_t*, std::size_t, obs::audio::DecodedPcm& out) {
+            const std::vector<std::int16_t> second(88200U, 8000);
+            out.sample_rate = 44100U;
+            out.channels = 2U;
+            CHECK(out.growing->append(second.data(), 44100U));
+            out.ready->store(true);
+            while (!let_music_go) std::this_thread::yield();
+            CHECK(out.growing->append(second.data(), 44100U));
+            return true;
+        };
+        const auto wait_for = [&](auto done) {
+            for (int i = 0; i < 5000 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return done();
+        };
+        const auto times_read = [&](const std::string& name) {
+            const std::lock_guard<std::mutex> lock(mu);
+            return std::count(read.begin(), read.end(), name);
+        };
+        std::vector<float> out(2048U);
+        const auto audible = [&] {
+            mix.render(out.data(), 1024U);
+            return std::any_of(out.begin(), out.end(), [](float s) { return s != 0.0f; });
+        };
+        CHECK(lazy.bind_iat(iat_page + 4U, "createIrrKlangDevice"));
+        cpu.gpr[4] -= 4U;
+        arena.write<std::uint32_t>(cpu.gpr[4], 0x0040DEADU);
+        rt.hooks()->import_call(&cpu, iat_page + 4U);
+        const std::uint32_t engine = cpu.gpr[0];
+        const auto name_of = [&](const char* name) { return heap.alloc_cstr(name); };
+        const auto play_name = [&](const char* name) { call_vtable(rt, cpu, engine, 0x08U, {name_of(name), 0U, 0U, 0U, 0U, 0U}); };
+        for (const char* n : {"a.wav", "b.wav", "c.wav", "t.ogg"}) {
+            call_vtable(rt, cpu, engine, 0x28U, {name_of(n), 0U, 1U});
+            CHECK(cpu.gpr[0] != 0U);
+        }
+        CHECK(read.empty());  // looked at only
+        const auto play_out = [&](const char* name) {
+            play_name(name);
+            CHECK(wait_for(audible));
+            CHECK(wait_for([&] { (void)audible(); return mix.active_voice_count() == 0U; }));
+        };
+        play_out("a.wav");
+        play_out("a.wav");
+        CHECK(times_read("a.wav") == 1);
+        play_out("b.wav");
+        play_out("c.wav");  // no room for all: the oldest goes
+        play_out("c.wav");
+        play_out("a.wav");
+        CHECK(times_read("a.wav") == 2 && times_read("c.wav") == 1);
+        play_name("t.ogg");
+        CHECK(wait_for(audible));  // although its decoder is not done
+        CHECK(!let_music_go);
+        let_music_go = true;
+        CHECK(wait_for([&] { (void)audible(); return mix.active_voice_count() == 0U; }));
+        CHECK(times_read("t.ogg") == 1 && !read_by_game);
+    }
 
     // 6. A sound on the map right of the listener is louder on the right.
     const std::uint32_t vec = heap.alloc(12U, true);
@@ -849,6 +935,39 @@ void test_input_hub_hex_gestures_and_unicode_labels() {
         pcm->ready->store(true);
         mix.render(buf.data(), 32U);
         CHECK(buf[10] > 0.0f);
+    }
+
+    // Music is heard while it is still decoded, waits where it catches up with that, and ends at its real end.
+    {
+        for (const bool quiet : {false, true}) {
+            obs::audio::StereoMixer mix(48000U);
+            if (quiet) mix.set_output_gain(0.0f);
+            auto pcm = std::make_shared<obs::audio::DecodedPcm>();
+            pcm->sample_rate = 48000U;
+            pcm->channels = 2U;
+            pcm->ready = std::make_shared<std::atomic<bool>>(false);
+            pcm->growing = std::make_shared<obs::audio::GrowingPcm>(400U);
+            const std::uint32_t voice = mix.play(pcm);
+            std::array<float, 256> buf{};
+            const auto heard = [&] {
+                mix.render(buf.data(), 128U);
+                return static_cast<int>(std::count_if(buf.begin(), buf.end(), [](float s) { return s != 0.0f; })) / 2;
+            };
+            const std::vector<std::int16_t> part(200U, 8000);
+            CHECK(heard() == 0 && !mix.is_finished(voice));
+            CHECK(pcm->growing->append(part.data(), part.size()));
+            pcm->ready->store(true);
+            const int first = heard();
+            CHECK(heard() == 0 && !mix.is_finished(voice));
+            CHECK(pcm->growing->append(part.data(), part.size()));
+            const int second = heard();
+            CHECK(!mix.is_finished(voice));
+            CHECK(!pcm->growing->append(part.data(), 2U));  // full
+            pcm->growing->done.store(true);
+            const int last = heard();
+            CHECK(first + second + last == (quiet ? 0 : 200) && (quiet || first >= 99));
+            CHECK(heard() == 0 && mix.is_finished(voice));
+        }
     }
 
     // 6. Win32Shim PeekMessageW & GetAsyncKeyState wired to InputHub.
