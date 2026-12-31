@@ -13,6 +13,7 @@
 //      of a textured Battle Brothers sprite quad (including `GL_BGRA` swizzle, `glMapBuffer`,
 //      `glGetTexLevelParameteriv`, `glPushAttrib`/`glPopAttrib`, and `glReadPixels` pixel check).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,11 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if defined(OBS_HAS_GLES32)
+#include <dlfcn.h>
+#include <GLES3/gl32.h>
+#endif
 
 #include "obs/graphics/aspect_scaler.h"
 #include "obs/graphics/gles32_backend.h"
@@ -33,6 +39,20 @@
 #include "obs/recomp/shim_opengl32.h"
 #include "obs/recomp/shim_win32.h"
 #include "obs/recomp/teb32.h"
+
+#if defined(OBS_HAS_GLES32)
+// Some phones hand out memory as it was left. The driver here clears it, so this stands in for such a phone.
+void GL_APIENTRY glTexImage2D(GLenum target, GLint level, GLint internal_format, GLsizei width, GLsizei height,
+                              GLint border, GLenum format, GLenum type, const void* pixels) {
+    static const auto real = reinterpret_cast<decltype(&glTexImage2D)>(dlsym(RTLD_NEXT, "glTexImage2D"));
+    std::vector<std::uint32_t> left_over;
+    if (pixels == nullptr && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+        left_over.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 0xC0FFEE99U);
+        pixels = left_over.data();
+    }
+    real(target, level, internal_format, width, height, border, format, type, pixels);
+}
+#endif
 
 namespace {
 
@@ -576,6 +596,32 @@ void test_end_to_end_guest_gles32_render() {
             glDeleteTextures(2, ids);
             for (const GLuint id : ids) gl.erase_texture_meta(id);
             CHECK(glGetError() == GL_NO_ERROR);
+        }
+
+        // The game draws pictures that it never filled, and expects them to be empty.
+        {
+            GLuint id = 0;
+            GLuint fbo = 0;
+            glGenTextures(1, &id);
+            glGenFramebuffers(1, &fbo);
+            gl.bind_texture(GL_TEXTURE_2D, id);
+            gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, 48, 40, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            gl.bind_framebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
+            CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            std::vector<std::uint32_t> seen(48U * 40U, 1U);
+            glReadPixels(0, 0, 48, 40, GL_RGBA, GL_UNSIGNED_BYTE, seen.data());
+            CHECK(std::all_of(seen.begin(), seen.end(), [](std::uint32_t p) { return p == 0U; }));
+            // The other kinds that the game asks for, and rows that are longer than the picture.
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 100);
+            gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, 48, 40, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            gl.tex_image_2d(GL_TEXTURE_2D, 0, 0x88F0 /* GL_DEPTH24_STENCIL8 */, 48, 40, 0, 0x84F9U, 0x84FAU, nullptr);
+            CHECK(glGetError() == GL_NO_ERROR);
+            gl.bind_framebuffer(GL_FRAMEBUFFER, 0U);
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &id);
+            gl.erase_texture_meta(id);
         }
 
         // The app leaves the screen and comes back: the context and its objects survive.

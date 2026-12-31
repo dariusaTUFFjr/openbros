@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -471,6 +473,8 @@ public:
             if (gl_int == GL_DEPTH24_STENCIL8 && gl_type != GL_UNSIGNED_INT_24_8) gl_type = GL_UNSIGNED_INT_24_8;
             if (gl_int == GL_RGBA8 && gl_fmt == 0x80E1U /* GL_BGRA */) gl_fmt = GL_RGBA;
         }
+        const auto empty = pixels == nullptr ? empty_pixels(width, height) : nullptr;
+        if (empty != nullptr) upload_ptr = empty.get();
         glTexImage2D(target, level, gl_int, width, height, 0, gl_fmt, gl_type, upload_ptr);
         if (const GLenum err = glGetError(); err != GL_NO_ERROR) {
             std::fprintf(stderr, "[gl] glTexImage2D err=0x%x target=0x%x int=0x%x %dx%d fmt=0x%x type=0x%x\n",
@@ -534,6 +538,23 @@ public:
     }
 
 #if defined(OBS_HAS_GLES32)
+    struct Free {
+        void operator()(void* p) const noexcept { std::free(p); }
+    };
+
+    // The game never fills some of the pictures that it draws, among them one over the whole screen. Drivers on a PC
+    // give it cleared memory; on some phones it holds what was there before, seen as coloured blocks.
+    static std::unique_ptr<void, Free> empty_pixels(std::int32_t width, std::int32_t height) {
+        GLint buffer = 0;
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &buffer);
+        if (width <= 0 || height <= 0 || buffer != 0) return nullptr;  // with a buffer, null is a place in it
+        GLint row = 0;
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+        // Enough for every format and alignment. What the driver does not read takes no memory.
+        const std::size_t row_bytes = static_cast<std::size_t>(std::max(width, row)) * 16U + 8U;
+        return std::unique_ptr<void, Free>(std::calloc(static_cast<std::size_t>(height), row_bytes));
+    }
+
     TexMeta* bound_meta() {
         if (active_tex_unit_ >= bound_tex_2d_.size()) return nullptr;
         const auto it = tex_meta_.find(bound_tex_2d_[active_tex_unit_]);
