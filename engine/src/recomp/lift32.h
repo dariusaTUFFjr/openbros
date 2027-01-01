@@ -32,7 +32,8 @@ struct CodeTarget {
     std::string features;
 };
 
-CodeTarget portable_android_target();
+CodeTarget portable_android_target();  // ARMv8.2 with LRCPC
+CodeTarget armv8_0_android_target();   // any ARM64 processor; its modules export `obs_runs_on_armv8_0`
 void set_code_target(const CodeTarget& target);
 
 // Links ELF objects into an import-free shared object using embedded LLD (`ld.lld -shared -z defs`).

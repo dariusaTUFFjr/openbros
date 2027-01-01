@@ -169,5 +169,6 @@ of desktop WebKit/ICU/Renoir DLLs.
   hashes `BattleBrothers.exe`, `msvcp140.dll`, and `vcruntime140.dll`; the app checks and imports the
   result (`PreparedZipManifest.kt`). The app also has the translator (`PhoneTranslator.kt`) and makes the same files on the
   device. Each file ends with a hash of the code it was made from, so that preparing again only translates parts
-  that changed (`module_reuse.cpp`). Android 10+ (API 29) on an ARM64
-  processor of ARMv8.1 with LSE and LRCPC, about 2018 or later.
+  that changed (`module_reuse.cpp`). Android 10+ (API 29) on ARM64.
+  The PC makes code for processors with LSE and LRCPC, about 2018 or later; on an older one the app's
+  translator makes ARMv8.0 code, and the app refuses modules that were not made for it.

@@ -89,6 +89,10 @@ CodeTarget portable_android_target() {
     return {"aarch64-unknown-linux-android", "generic", "+v8.2a,+rcpc"};
 }
 
+CodeTarget armv8_0_android_target() {
+    return {"aarch64-unknown-linux-android", "generic", "+v8a"};
+}
+
 void set_code_target(const CodeTarget& target) {
     std::lock_guard<std::mutex> lock(g_target_m);
     g_target_set = true;
