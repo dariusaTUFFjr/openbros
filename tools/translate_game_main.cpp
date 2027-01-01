@@ -34,17 +34,15 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "Usage: %s <game folder> --cache <folder> [--reuse <folder>] [--opt 0..2] [--jobs n]\n", argv[0]);
         return 1;
     }
-    if (!obs::platform::processor_is_new_enough()) {  // before minutes of work for nothing
-        std::fprintf(stderr, "ERROR: %s\n", obs::platform::kProcessorTooOld);
-        return 3;
-    }
     std::error_code ec;
     std::filesystem::create_directories(options.dir, ec);
     if (ec) {
         std::fprintf(stderr, "ERROR: cannot make %s\n", options.dir.c_str());
         return 1;
     }
-    obs::recomp::set_code_target(obs::recomp::portable_android_target());
+    obs::recomp::set_code_target(obs::platform::processor_has_lse_and_rcpc()
+                                     ? obs::recomp::portable_android_target()
+                                     : obs::recomp::armv8_0_android_target());
 
     std::vector<obs::recomp::GameImage> images(std::size(obs::recomp::kGameImages));
     std::vector<const obs::recomp::GameImage*> all;

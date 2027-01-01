@@ -391,10 +391,7 @@ public:
             if (error) *error = "No pre-translated batch_*.so files found in " + cache_dir;
             return false;
         }
-        if (!obs::platform::processor_is_new_enough()) {
-            if (error) *error = obs::platform::kProcessorTooOld;
-            return false;
-        }
+        const bool new_processor = obs::platform::processor_has_lse_and_rcpc();
         for (const auto& p : so_files) {
             auto lc = std::make_unique<LoadedCode>();
             std::string dl_err;
@@ -416,6 +413,10 @@ public:
                              " does not match this game copy or this version of OpenBros. "
                              "Prepare the game again: Prepare Here in Game Files, or prepare_for_phone on a PC.";
                 }
+                return false;
+            }
+            if (!new_processor && lc->symbol("obs_runs_on_armv8_0") == nullptr) {
+                if (error) *error = obs::platform::kPreparedForNewerProcessor;
                 return false;
             }
             owner->batches_expected = info->count;

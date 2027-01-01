@@ -109,8 +109,8 @@ This is a beta. Expect problems, and export saves you care about.
 
 **You need**
 
-- An ARM64 device with Android 10 or newer and a processor from about 2018 or later, with room for a second copy
-  of the game's data
+- An ARM64 device with Android 10 or newer, with room for a second copy of the game's data. With a processor from
+  before about 2018, prepare the game on the device: a zip prepared on a PC is for newer ones
 - The DRM-free GOG version of Battle Brothers, installed on a PC or copied from one
 
 **1. Install the launcher**

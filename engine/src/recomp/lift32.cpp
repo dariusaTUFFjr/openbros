@@ -966,6 +966,13 @@ struct Pe32Translator::Impl {
         new llvm::GlobalVariable(*mod, i32, true, llvm::GlobalValue::ExternalLinkage,
                                  llvm::ConstantInt::get(i32, kTranslatorVersion), "obs_translator_version");
     }
+
+    // Modules without it, also those of older translators, need LSE and LRCPC.
+    void emit_runs_on_armv8_0() {
+        auto* i32 = llvm::Type::getInt32Ty(*ctx);
+        new llvm::GlobalVariable(*mod, i32, true, llvm::GlobalValue::ExternalLinkage,
+                                 llvm::ConstantInt::get(i32, 1U), "obs_runs_on_armv8_0");
+    }
 };
 
 Pe32Translator::Pe32Translator(const ImageInfo32& image) : impl_(std::make_unique<Impl>()) {
@@ -1014,6 +1021,7 @@ bool Pe32Translator::emit_object(int opt_level, std::vector<char>& object,
     }
     impl_->emit_dispatch_table();
     impl_->emit_translator_version();
+    if (t.features == armv8_0_android_target().features) impl_->emit_runs_on_armv8_0();
     if (timings != nullptr) {
         *timings = TranslateTimings{};
         timings->lift_ms = impl_->total_lift_ms;

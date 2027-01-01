@@ -218,6 +218,64 @@ void test_reuse(const obs::recomp::GameImage& image) {
     fs::remove_all(root);
 }
 
+// The instructions of LSE and LRCPC in the code of a module.
+std::size_t count_newer_instructions(const std::string& path) {
+    std::vector<std::uint8_t> elf;
+    CHECK(read_file(path, elf));
+    const auto get = [&](std::size_t at, auto value) {
+        CHECK(at + sizeof(value) <= elf.size());
+        if (at + sizeof(value) <= elf.size()) std::memcpy(&value, elf.data() + at, sizeof(value));
+        return value;
+    };
+    const auto headers = static_cast<std::size_t>(get(32U, std::uint64_t{0}));
+    const std::size_t count = get(56U, std::uint16_t{0});
+    std::size_t found = 0U;
+    for (std::size_t i = 0U; i < count; ++i) {
+        const std::size_t h = headers + i * 56U;
+        if (get(h, std::uint32_t{0}) != 1U || (get(h + 4U, std::uint32_t{0}) & 1U) == 0U) continue;  // PT_LOAD, PF_X
+        const auto begin = static_cast<std::size_t>(get(h + 8U, std::uint64_t{0}));
+        const auto size = static_cast<std::size_t>(get(h + 32U, std::uint64_t{0}));
+        for (std::size_t at = begin; at + 4U <= begin + size; at += 4U) {
+            const std::uint32_t op = get(at, std::uint32_t{0});
+            const bool atomic = (op & 0x3F200C00U) == 0x38200000U;  // LDADD, SWP, ... and LDAPR
+            const bool cas = (op & 0x3FA07C00U) == 0x08A07C00U;
+            const bool casp = (op & 0xBFA07C00U) == 0x08207C00U;
+            if (atomic || cas || casp) ++found;
+        }
+    }
+    return found;
+}
+
+// Older processors get code without the instructions that they do not have, and it says so.
+void test_armv8_0(const obs::recomp::GameImage& image) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "openbros_armv8_0_test";
+    fs::remove_all(root);
+    const auto translate = [&](const char* folder, const obs::recomp::CodeTarget& target) {
+        obs::recomp::set_code_target(target);
+        obs::recomp::TranslateOptions options;
+        options.dir = (root / folder).string();
+        options.opt_level = 1;
+        options.arm64 = true;
+        fs::create_directories(options.dir);
+        CHECK(obs::recomp::translate_game({&image}, options));
+        return obs::recomp::module_path(options, image.tag, 0U);
+    };
+    const auto says_so = [](const std::string& path) {
+        std::vector<std::uint8_t> bytes;
+        CHECK(read_file(path, bytes));
+        return std::string(bytes.begin(), bytes.end()).find("obs_runs_on_armv8_0") != std::string::npos;
+    };
+    const std::string newer = translate("newer", obs::recomp::portable_android_target());
+    const std::string older = translate("older", obs::recomp::armv8_0_android_target());
+    CHECK(count_newer_instructions(newer) > 0U);
+    CHECK(!says_so(newer));
+    CHECK(count_newer_instructions(older) == 0U);
+    CHECK(says_so(older));
+    obs::recomp::set_code_target({});
+    fs::remove_all(root);
+}
+
 int main() {
 #ifndef OPENBROS_RECOMP_CORPUS32_EXE
     std::printf("recomp32_llvm_test: OPENBROS_RECOMP_CORPUS32_EXE not configured; skipping\n");
@@ -253,6 +311,7 @@ int main() {
         image.mapped = exe_mapped;
         image.content_hash = 1U;
         test_reuse(image);
+        test_armv8_0(image);
     }
 
     obs::recomp::GuestArena arena;
